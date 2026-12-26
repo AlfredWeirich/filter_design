@@ -1,8 +1,10 @@
 # filter_design
 
-![Filter Design Dashboard](assets/Filter.png)
+![Filter Design Dashboard](https://raw.githubusercontent.com/AlfredWeirich/filter_design/master/assets/Filter.png)
 <sub><em>(created with Cartesius and Chifit)</em></sub>
 
+[![Crates.io](https://img.shields.io/crates/v/filter_design.svg)](https://crates.io/crates/filter_design)
+[![Docs.rs](https://docs.rs/filter_design/badge.svg)](https://docs.rs/filter_design)
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#lizenz)
 
@@ -32,7 +34,7 @@ Von den normierten analogen Tiefpass-Prototypen ($\Omega_c = 1\,\text{rad/s}$) �
   - 5-Parameter-Multi-Channel-Impedanzfit (Re/Im) für Lautsprecher-Treiber inkl. $1\sigma$-Fehlern & $\chi^2_\nu$ (`guess_driver_from_measurement`, `fit_driver_impedance`) sowie 2-Parameter-Zobel-Tuning (`tune_zobel`).
   - Nachoptimierung realer 3-Wege-Weichen (`optimize_crossover`, `ParamSelector::CAPACITORS_AND_RESISTORS` für E-Reihen-Retuning bei eingefrorenen Spulen, weicher Impedanz-Boden).
   - Parametrisches digitales Peaking-EQ-Fitting (`fit_parametric_eq`, bis zu 5 Sektionen).
-- **Interaktive Visualisierung in `examples/`:** 5 fertige [`cartesius`](https://crates.io/crates/cartesius)-Dashboards mit nativem GUI-Fenster, Browser-Export (`--browser`) und HTML-Export (`--save-html`).
+- **Interaktive Visualisierung in `examples/`:** 6 fertige [`cartesius`](https://crates.io/crates/cartesius)-Dashboards mit nativem GUI-Fenster, Browser-Export (`--browser`), HTML-Export (`--save-html`) und SVG-Schaltplan (`--save-svg`).
 
 ---
 
@@ -148,7 +150,7 @@ fn demo() -> filter_design::FilterResult<()> {
 
 ## Beispiele (`examples/`)
 
-Alle 5 Beispiele nutzen [`cartesius`](https://crates.io/crates/cartesius) und unterstützen drei Ausgabemodi:
+Alle 6 Beispiele nutzen [`cartesius`](https://crates.io/crates/cartesius) und unterstützen drei Ausgabemodi (LC-Beispiele zusätzlich `-- --save-svg out.svg`):
 - **Standard:** interaktives `iced`-Fenster (`cargo run --example <name>`)
 - **Browser-Export:** nicht-blockierend als HTML5/SVG öffnen (`-- --browser`)
 - **HTML-Datei speichern:** direkt auf Platte schreiben (`-- --save-html out.html`)
@@ -160,6 +162,7 @@ Alle 5 Beispiele nutzen [`cartesius`](https://crates.io/crates/cartesius) und un
 | `03_lc_losses_and_eseries` | 50-Ω-Chebyshev-I-LC-Bandpass: Ideal vs. E24-Normwerte vs. reale Verluste ($S_{21}$, Durchlass-Zoom, $|Z_{\text{in}}|$/$S_{11}$, Bauteilverluste). |
 | `04_three_way_speaker_crossover` | Reale 3-Wege-LR4-Lautsprecherweiche ($450\,\text{Hz} / 3{,}5\,\text{kHz}$, $20\,\text{V}_{\text{rms}}$): Pegel/Summe, Verstärker- & Zweigströme, interne Bauteilströme mit Spitzenmarkern, $|Z_{\text{in}}|$ & Verlustleistung. |
 | `05_chifit_driver_and_crossover_opt` *(Feature `fitting`)* | 5-Parameter-Treiber-Impedanzfit ($\pm 1\sigma$), Nyquist-Zobel-Kompensation sowie 3-Wege-L/C-Nachoptimierung ab E12-Startwerten Vorher vs. Nachher. |
+| `06_third_order_crossover` | Reale 3-Wege-Butterworth-Weiche **3. Ordnung** ($18\,\text{dB/Okt.}$, E24 T-Topologie `L–C–L` / `C–L–C`, $500\,\text{Hz} / 3{,}2\,\text{kHz}$): Schaltbild, Normal vs. verpolter Mitteltöner, $90^\circ$-Phasenquadratur, T-Glied-Ströme (`S1` vs. `S2` vs. `S3`), $|Z_{\text{in}}|$ & Verluste. |
 
 ```bash
 cargo run --example 04_three_way_speaker_crossover

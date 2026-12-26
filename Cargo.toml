@@ -2,8 +2,16 @@
 name = "filter_design"
 version = "0.2.0"
 edition = "2024"
-description = "Digital IIR (SOS, filtfilt) and real passive LC filter design, 3-way crossover simulation, and chifit optimization"
+rust-version = "1.88"
+authors = ["Alfred Weirich"]
+description = "Digital IIR (SOS, filtfilt) and real passive LC filter design, 3-way loudspeaker crossover current/loss simulation, schematics, and chifit optimization."
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/AlfredWeirich/filter_design"
+documentation = "https://docs.rs/filter_design"
+readme = "README.md"
+keywords = ["dsp", "filter", "iir", "lc-filter", "crossover"]
+categories = ["science", "multimedia::audio", "simulation", "mathematics", "algorithms"]
+exclude = [".github/*", ".tokensave/", "assets/*", "run_examples.sh"]
 
 [dependencies]
 num-complex = "0.4"
@@ -24,3 +32,7 @@ opt-level = 2
 [[example]]
 name = "05_chifit_driver_and_crossover_opt"
 required-features = ["fitting"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
