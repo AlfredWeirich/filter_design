@@ -10,7 +10,7 @@
 
 Entwurf, Analyse, Simulation und nichtlineare Optimierung **digitaler IIR-Filter** und **realer verlustbehafteter passiver LC-Filter** in reinem, sicherem Rust – ohne C-/Fortran-Abhängigkeiten.
 
-Von den normierten analogen Tiefpass-Prototypen ($\Omega_c = 1\,\text{rad/s}$) über die bilineare SOS-Pipeline bis hin zur realen **3-Wege-Lautsprecher-Frequenzweiche** inklusive Bauteilströmen, Verlustleistungen, Treiber-Identifikation (`chifit`) und interaktiven `cartesius`-Dashboards.
+Von den normierten analogen Tiefpass-Prototypen (Ω<sub>c</sub> = 1 rad/s) über die bilineare SOS-Pipeline bis hin zur realen **3-Wege-Lautsprecher-Frequenzweiche** inklusive Bauteilströmen, Verlustleistungen, Treiber-Identifikation (`chifit`) und interaktiven `cartesius`-Dashboards.
 
 ---
 
@@ -21,17 +21,17 @@ Von den normierten analogen Tiefpass-Prototypen ($\Omega_c = 1\,\text{rad/s}$) �
 - **Automatische Ordnungsbestimmung (`*ord`):** `buttord`, `cheb1ord`, `cheb2ord`, `ellipord` für analoge und vorgewarpte digitale Toleranzmasken.
 - **Digitale IIR-Pipeline:** Bilineare Transformation, `zpk2sos` mit Pol-Nullstellen-Paarung und Gain-Verteilung, `Biquad`, `SosFilter`, kausales Echtzeit-`StreamingSos` (*Direct Form II Transposed*) sowie allokationsarmes, nullphasiges `filtfilt` (`FiltfiltScratch`).
 - **Reale passive LC-Filter:**
-  - Einseitig (`VoltageSource`, $R_S = 0\,\Omega$) und beidseitig abgeschlossene (`DoublyTerminated`, $R_S, R_L$) Abzweigsynthese in **T-** (`TSeriesFirst`) und **Pi-Topologie** (`PiShuntFirst`).
-  - Geschlossene $g_k$-Formeln sowie allgemeine **Darlington-/Fujisawa-Synthese** inkl. Cauer-Sperrkreise.
-  - Verlustmodelle für Spulen ($R_{\text{DC}}$, $Q_L$, $C_p$) und Kondensatoren ($\text{ESR}$, $\tan\delta$, $\text{ESL}$), impedanzneutrale L-Pads, RC-Zobel-Glieder, **IEC-60063 E-Reihen** (`E6`..`E96`) sowie Lautsprecher-Schwingspulenmodelle (`SpeakerDriverLoad`, `DriverResonance::from_thiele_small`).
+  - Einseitig (`VoltageSource`, R<sub>S</sub> = 0 Ω) und beidseitig abgeschlossene (`DoublyTerminated`, R<sub>S</sub>, R<sub>L</sub>) Abzweigsynthese in **T-** (`TSeriesFirst`) und **Pi-Topologie** (`PiShuntFirst`).
+  - Geschlossene g<sub>k</sub>-Formeln sowie allgemeine **Darlington-/Fujisawa-Synthese** inkl. Cauer-Sperrkreise.
+  - Verlustmodelle für Spulen (R<sub>DC</sub>, Q<sub>L</sub>, C<sub>p</sub>) und Kondensatoren (ESR, tan δ, ESL), impedanzneutrale L-Pads, RC-Zobel-Glieder, **IEC-60063 E-Reihen** (`E6`..`E96`) sowie Lautsprecher-Schwingspulenmodelle (`SpeakerDriverLoad`, `DriverResonance::from_thiele_small`).
   - **Automatische Schaltbild-Generierung (`schematic`):** Jedes `LcFilter` und jede `MultiWayCrossover` liefert direkt ihren ASCII-/Unicode-Schaltplan inkl. Stückliste (`to_ascii_schematic`), einen Vektor-SVG-Export (`to_svg_schematic`) sowie ein anti-aliased RGB8-Bild (`render_schematic_rgb`) zur direkten Anzeige als `cartesius::RawImage`-Kachel (`--save-svg out.svg` in den LC-Examples).
 - **AC- & Transiente Netzwerksimulation (`sim`):**
-  - Zweistufiger AC-Solver (`solve_branch_from_source_hz`, `solve_branch_at_bus_hz`) mit auslöschungsfreier Vorwärtspropagation (auch exakt auf verlustfreien Cauer-Nullstellen) und rekursiver Zerlegung bis auf jedes Einzelbauteil ($V_{\text{rms}}$, $I_{\text{rms}}$, Phase, $P_{\text{loss}}$, $Q$).
+  - Zweistufiger AC-Solver (`solve_branch_from_source_hz`, `solve_branch_at_bus_hz`) mit auslöschungsfreier Vorwärtspropagation (auch exakt auf verlustfreien Cauer-Nullstellen) und rekursiver Zerlegung bis auf jedes Einzelbauteil (V<sub>rms</sub>, I<sub>rms</sub>, Phase, P<sub>loss</sub>, Q).
   - Paralleler Mehrwege-/**3-Wege-Weichen-Simulator** (`MultiWayCrossover`, `CrossoverWay`, `Polarity`, `design_midrange_bandpass_lc`) inkl. Gesamtimpedanz, Busspannung, Verstärkerstrom, polaritätsrichtiger komplexer Summe und Tellegen-Leistungsbilanz.
   - Zeitbereichs-Stromsimulation via hermitescher Radix-2-FFT (`simulate_branch_transient`, `MultiWayCrossover::simulate_transient`, `sine_wave`, `sine_burst`, `log_chirp`).
 - **Nichtlineare Optimierung & Extremwertsuche (`fit`, Feature `fitting` via [`chifit`](https://crates.io/crates/chifit)):**
-  - Exakte 1D-Extremwertsuche in $\ln f$ mit Brent-Verfeinerung (`find_min_over_freq`, `find_max_over_freq`, `min_total_impedance`, `max_component_current`, `max_component_loss`, `sum_response_ripple`, `passband_ripple_db`).
-  - 5-Parameter-Multi-Channel-Impedanzfit (Re/Im) für Lautsprecher-Treiber inkl. $1\sigma$-Fehlern & $\chi^2_\nu$ (`guess_driver_from_measurement`, `fit_driver_impedance`) sowie 2-Parameter-Zobel-Tuning (`tune_zobel`).
+  - Exakte 1D-Extremwertsuche in `ln(f)` mit Brent-Verfeinerung (`find_min_over_freq`, `find_max_over_freq`, `min_total_impedance`, `max_component_current`, `max_component_loss`, `sum_response_ripple`, `passband_ripple_db`).
+  - 5-Parameter-Multi-Channel-Impedanzfit (Re/Im) für Lautsprecher-Treiber inkl. 1σ-Fehlern & χ<sup>2</sup><sub>ν</sub> (`guess_driver_from_measurement`, `fit_driver_impedance`) sowie 2-Parameter-Zobel-Tuning (`tune_zobel`).
   - Nachoptimierung realer 3-Wege-Weichen (`optimize_crossover`, `ParamSelector::CAPACITORS_AND_RESISTORS` für E-Reihen-Retuning bei eingefrorenen Spulen, weicher Impedanz-Boden).
   - Parametrisches digitales Peaking-EQ-Fitting (`fit_parametric_eq`, bis zu 5 Sektionen).
 - **Interaktive Visualisierung in `examples/`:** 6 fertige [`cartesius`](https://crates.io/crates/cartesius)-Dashboards mit nativem GUI-Fenster, Browser-Export (`--browser`), HTML-Export (`--save-html`) und SVG-Schaltplan (`--save-svg`).
@@ -157,12 +157,12 @@ Alle 6 Beispiele nutzen [`cartesius`](https://crates.io/crates/cartesius) und un
 
 | Beispiel | Inhalt |
 | :--- | :--- |
-| `01_prototype_comparison` | Vergleich aller 6 Filterfamilien ($N=4, f_c=1\,\text{kHz}$): Betrag, entfaltete Phase, Gruppenlaufzeit und normierte Sprungantwort. |
+| `01_prototype_comparison` | Vergleich aller 6 Filterfamilien (N = 4, f<sub>c</sub> = 1 kHz): Betrag, entfaltete Phase, Gruppenlaufzeit und normierte Sprungantwort. |
 | `02_band_transforms_and_filtfilt` | Automatischer Maskenentwurf (`*ord`) für LP, HP, BP, BS sowie EKG-Testsignal mit `StreamingSos` vs. nullphasigem `filtfilt`. |
-| `03_lc_losses_and_eseries` | 50-Ω-Chebyshev-I-LC-Bandpass: Ideal vs. E24-Normwerte vs. reale Verluste ($S_{21}$, Durchlass-Zoom, $|Z_{\text{in}}|$/$S_{11}$, Bauteilverluste). |
-| `04_three_way_speaker_crossover` | Reale 3-Wege-LR4-Lautsprecherweiche ($450\,\text{Hz} / 3{,}5\,\text{kHz}$, $20\,\text{V}_{\text{rms}}$): Pegel/Summe, Verstärker- & Zweigströme, interne Bauteilströme mit Spitzenmarkern, $|Z_{\text{in}}|$ & Verlustleistung. |
-| `05_chifit_driver_and_crossover_opt` *(Feature `fitting`)* | 5-Parameter-Treiber-Impedanzfit ($\pm 1\sigma$), Nyquist-Zobel-Kompensation sowie 3-Wege-L/C-Nachoptimierung ab E12-Startwerten Vorher vs. Nachher. |
-| `06_third_order_crossover` | Reale 3-Wege-Butterworth-Weiche **3. Ordnung** ($18\,\text{dB/Okt.}$, E24 T-Topologie `L–C–L` / `C–L–C`, $500\,\text{Hz} / 3{,}2\,\text{kHz}$): Schaltbild, Normal vs. verpolter Mitteltöner, $90^\circ$-Phasenquadratur, T-Glied-Ströme (`S1` vs. `S2` vs. `S3`), $|Z_{\text{in}}|$ & Verluste. |
+| `03_lc_losses_and_eseries` | 50-Ω-Chebyshev-I-LC-Bandpass: Ideal vs. E24-Normwerte vs. reale Verluste (S<sub>21</sub>, Durchlass-Zoom, \|Z<sub>in</sub>\|/S<sub>11</sub>, Bauteilverluste). |
+| `04_three_way_speaker_crossover` | Reale 3-Wege-LR4-Lautsprecherweiche (450 Hz / 3,5 kHz, 20 V<sub>rms</sub>): Pegel/Summe, Verstärker- & Zweigströme, interne Bauteilströme mit Spitzenmarkern, \|Z<sub>in</sub>\| & Verlustleistung. |
+| `05_chifit_driver_and_crossover_opt` *(Feature `fitting`)* | 5-Parameter-Treiber-Impedanzfit (±1σ), Nyquist-Zobel-Kompensation sowie 3-Wege-L/C-Nachoptimierung ab E12-Startwerten Vorher vs. Nachher. |
+| `06_third_order_crossover` | Reale 3-Wege-Butterworth-Weiche **3. Ordnung** (18 dB/Okt., E24 T-Topologie `L–C–L` / `C–L–C`, 500 Hz / 3,2 kHz): Schaltbild, verpolter Mitteltöner (Standard) vs. unverpolt, 90°-Phasenquadratur, T-Glied-Ströme (`S1` vs. `S2` vs. `S3`), \|Z<sub>in</sub>\| & Verluste. |
 
 ```bash
 cargo run --example 04_three_way_speaker_crossover
