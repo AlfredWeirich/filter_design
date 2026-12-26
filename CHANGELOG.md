@@ -1,0 +1,57 @@
+# Changelog
+
+Alle wesentlichen Änderungen an `filter_design` werden in dieser Datei dokumentiert.
+
+Das Format folgt [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
+und die Versionierung richtet sich nach [Semantic Versioning](https://semver.org/lang/de/).
+
+## [0.2.0] - 2026-12-26
+
+### Hinzugefügt
+- **Phase 8 – Visualisierung mit `cartesius` & Dokumentation:**
+  - 5 interaktive Beispielprogramme in `examples/` (jeweils mit GUI via `cartesius::run_static`, `--browser`-Export und `--save-html <pfad>`):
+    - `01_prototype_comparison.rs`: Vergleich aller 6 Filterfamilien (Betrag, Phase, Gruppenlaufzeit, normierte Sprungantwort).
+    - `02_band_transforms_and_filtfilt.rs`: Automatischer Maskenentwurf (`*ord`) für LP/HP/BP/BS sowie EKG-Testsignal (`StreamingSos` vs. nullphasiges `filtfilt`).
+    - `03_lc_losses_and_eseries.rs`: 50-Ω-Chebyshev-I-LC-Bandpass (Ideal vs. E24 vs. reale Verluste, Dual-Y $|Z_{\text{in}}|$/$S_{11}$, thermische Bauteilverluste).
+    - `04_three_way_speaker_crossover.rs`: Synchronisiertes 2×2-Dashboard einer realen 3-Wege-LR4-Weiche ($20\,\text{V}_{\text{rms}}$) mit Zweig-/Gesamtströmen, internen Bauteilströmen, Spitzenmarkern, $|Z_{\text{in,total}}|$ und Verlustleistung (funktioniert sowohl mit als auch ohne Feature `fitting`).
+    - `05_chifit_driver_and_crossover_opt.rs` (`required-features = ["fitting"]`): 5-Parameter-Treiber-Impedanzfit ($\pm 1\sigma$), Nyquist-Zobel-Tuning und 3-Wege-L/C-Nachoptimierung ab E12-Startwerten.
+  - Ausführbare Doc-Tests in `src/lib.rs` (IIR-Maskenentwurf + `filtfilt`, passives E24-LC-Filter + Tellegen-Leistungsbilanz) sowie in `src/fit/mod.rs` (`find_min_over_freq`).
+  - Umfassende `README.md` und `CHANGELOG.md`.
+- **Phase 7 – `chifit`-Optimierung, Treiber-Identifikation & Extremwertsuche (Feature `fitting`):**
+  - `src/fit/mod.rs`: Log-Reparametrisierung ($\theta = \ln x > 0$), `dispatch_const_n!`-Makro (`N = 1..=16`) und gemeinsamer gewichteter Levenberg-Marquardt-Runner (`run_weighted_lm`).
+  - `src/fit/extrema.rs`: 1D-Extremwertsuche in $\ln f$ über Gitter + Brent-Verfeinerung (`find_min_over_freq`, `find_max_over_freq`, `min_input_impedance`, `min_total_impedance`, `max_amp_current`, `max_component_current`, `max_component_loss`, `passband_ripple_db`, `sum_response_ripple`).
+  - `src/fit/driver_id.rs`: Robuste Startwertschätzung (`guess_driver_from_measurement`), 5-Parameter-WLS-Impedanzfit (`fit_driver_impedance`) mit $1\sigma$-Fehlern & $\chi^2_\nu$ sowie 2-Parameter-Zobel-Tuning (`tune_zobel`).
+  - `src/fit/crossover_opt.rs`: Multi-Channel-Weichen-Nachoptimierung (`optimize_crossover`, `free_params`, `ParamSelector`) inkl. E-Reihen-Retuning bei eingefrorenen Spulen, weichem Impedanz-Boden (`z_freqs_hz`) und relativen $1\sigma$-Sensitivitäten.
+  - `src/fit/eq_fit.rs`: Parametrisches digitales Peaking-EQ-Fitting (`fit_parametric_eq`, `EqSection`, 1..=5 RBJ-Biquads).
+- `Cargo.toml`: Optionale Abhängigkeit `chifit` hinter Default-Feature `fitting`, `[profile.test] opt-level = 2` und `[[example]]` mit `required-features = ["fitting"]` für Beispiel 05.
+
+### Geändert
+- `src/sim/crossover.rs`: Test-Fixture `sample_lossy_three_way` für interne Tests in `src/fit/crossover_opt.rs` als `pub(crate)` freigegeben.
+- Manifest-Warnung `unused dependency chifit` durch Einbindung von `src/fit` vollständig behoben.
+
+## [0.1.0] - 2026-12-26
+
+### Hinzugefügt
+- **Phase 1 – Mathematisches Fundament & ZPK-Kern:**
+  - Domänenspezifischer Fehlertyp `FilterError` (`thiserror`) & `FilterResult<T>` in `src/error.rs`.
+  - Vollständige und unvollständige elliptische Integrale (AGM, Carlson-RF) sowie reelle/komplexe Jacobi-elliptische Funktionen in `src/math/elliptic_fn.rs`.
+  - Polynomarithmetik (`Poly`) mit Horner-Auswertung, Division mit Rest, Gerad-/Ungerad-Zerlegung und Aberth-Ehrlich-Wurzelsuche in `src/math/poly.rs`.
+  - `AnalogZpk`, `DigitalZpk`, analytische Gruppenlaufzeit und Phasen-Unwrapping (`unwrap_phase_rad`, `unwrap_phase_deg`) in `src/zpk.rs`.
+- **Phase 2 – Analoge Tiefpass-Prototypen (`src/prototypes/`):**
+  - `FilterFamily`, `BesselNorm` und `prototype_zpk` für Butterworth (`buttap`), Chebyshev I (`cheb1ap`), Chebyshev II (`cheb2ap`), Elliptisch/Cauer (`ellipap`, `elliptic_selectivity_k`), Bessel-Thomson (`besselap`) und Linkwitz-Riley (`linkwitz_riley_ap`).
+- **Phase 3 – Frequenztransformationen & Automatische Ordnungsbestimmung:**
+  - `FilterBand`, `lp2lp_zpk`, `lp2hp_zpk`, `lp2bp_zpk`, `lp2bs_zpk`, `allpass_1st_order_zpk`, `allpass_2nd_order_zpk`, `transform_analog_zpk`, `design_analog_zpk` in `src/transform.rs`.
+  - `BandEdgesSpec`, `FilterMaskSpec`, `OrderFamily`, `OrderEstimate`, `estimate_filter_order`, `buttord`, `cheb1ord`, `cheb2ord`, `ellipord` und `design_analog_from_mask` in `src/order.rs`.
+- **Phase 4 – Digitale IIR-Filter (`src/digital/`):**
+  - `Biquad` (Jury-Stabilitätstest, Frequenzgang, Gruppenlaufzeit, `steady_state_zi`), `bilinear_zpk`, `design_digital_zpk`, `design_digital_allpass_1st_zpk`, `zpk2sos` (Pol-Nullstellen-Paarung & Gain-Verteilung).
+  - `SosFilter`, kausales Echtzeit-`StreamingSos` (*Direct Form II Transposed*) und allokationsarmes nullphasiges `filtfilt` (`FiltfiltScratch`).
+- **Phase 5 – Reale passive LC-Filter (`src/lc/`):**
+  - `LcTopology`, `StagePlacement`, `TerminationSpec` (`VoltageSource`, `DoublyTerminated`, `chebyshev1_even_matched`).
+  - `synthesize_normalized_lowpass` (geschlossene $g_k$-Formeln + Darlington-/Fujisawa-Synthese) und `scale_normalized_ladder` für `LP`, `HP`, `BP`, `BS` (korrigierte Bandstop-$g_k$-Skalierung).
+  - `RealInductor` ($R_{\text{DC}}, Q_L, C_p$), `RealCapacitor` ($\text{ESR}, \tan\delta, \text{ESL}$), `PassiveComponent`, `TwoTerminal`, `LPadAttenuator`, `ESeries` (`E6`..`E96`), `DriverResonance`, `SpeakerDriverLoad` und `LoadModel`.
+  - `LcFilter` mit `design`, `design_from_mask`, `quantized`, `with_inductor_losses`, `with_capacitor_losses`, `with_load`, `append_lpad`, `append_zobel`, `eval_port_hz`, `s21_transducer_db_hz` und `s11_return_loss_db_hz`.
+- **Phase 6 – AC- & Transiente Strom-/Leistungssimulation (`src/sim/`):**
+  - Zweistufiger AC-Zweig-Solver (`ac_branch.rs`) mit auslöschungsfreier Vorwärtspropagation und rekursiver `TwoTerminal`-Zerlegung bis auf Bauteilebene.
+  - Paralleler Mehrwege- und 3-Wege-Weichen-Simulator (`crossover.rs`: `Polarity`, `MidrangeBandpassKind`, `design_midrange_bandpass_lc`, `CrossoverWay`, `MultiWayCrossover`, `CrossoverAcSnapshot`, `CrossoverSweepResult`).
+  - FFT-basierte Zeitbereichs-Stromsimulation (`transient.rs`: Radix-2 Cooley-Tukey, `TransientConfig`, `simulate_branch_transient`, `MultiWayCrossover::simulate_transient`, `sine_wave`, `sine_burst`, `log_chirp`).
+  - Erweiterung von `FilterError` (`WayIndexOutOfBounds`, `ComponentNotFound`) sowie `LcFilter`-Hilfsmethoden (`prefix_labels_in_place`, `with_label_prefix`, `component_labels`, `cascade`, `simulate_ac_hz`) und `log_freq_grid`.

@@ -1,6 +1,26 @@
 [package]
 name = "filter_design"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
+description = "Digital IIR (SOS, filtfilt) and real passive LC filter design, 3-way crossover simulation, and chifit optimization"
+license = "MIT OR Apache-2.0"
 
 [dependencies]
+num-complex = "0.4"
+thiserror = "2.0"
+chifit = { path = "../261212_chifit", optional = true }
+
+[features]
+default = ["fitting"]
+fitting = ["dep:chifit"]
+
+[dev-dependencies]
+approx = "0.5"
+cartesius = { path = "../261212_cartesius" }
+
+[profile.test]
+opt-level = 2
+
+[[example]]
+name = "05_chifit_driver_and_crossover_opt"
+required-features = ["fitting"]

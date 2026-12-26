@@ -1,0 +1,153 @@
+//! Frequenz- und Impedanzskalierung normierter LC-Prototypstufen auf reale
+//! `LP`-, `HP`-, `BP`- und `BS`-Abzweigschaltungen.
+
+use core::f64::consts::TAU;
+
+use crate::error::{FilterError, FilterResult};
+use crate::lc::LadderStage;
+use crate::lc::components::{PassiveComponent, RealCapacitor, RealInductor, TwoTerminal};
+use crate::lc::synthesis::{NormBranch, NormLadderStage};
+use crate::transform::{FilterBand, band_edges_to_w0_bw_rad};
+
+/// Skaliert eine normierte Tiefpass-Abzweigschaltung ($R_{\text{ref}} = 1\,\Omega, \Omega_c = 1\,\text{rad/s}$)
+/// auf Ziel-Bezugsimpedanz `r0_ohm` und Ziel-Frequenzband [`FilterBand`].
+pub fn scale_normalized_ladder(
+    norm_stages: &[NormLadderStage],
+    r0_ohm: f64,
+    band: FilterBand,
+) -> FilterResult<Vec<LadderStage>> {
+    if !r0_ohm.is_finite() || r0_ohm <= 0.0 {
+        return Err(FilterError::InvalidComponentValue {
+            name: "r0_ohm",
+            value: r0_ohm,
+        });
+    }
+    if matches!(band, FilterBand::Allpass { .. }) {
+        return Err(FilterError::SynthesisFailed(
+            "Allpass erfordert Kreuzglied-/Brückentopologie statt Abzweig-Ladder".into(),
+        ));
+    }
+
+    let mut stages = Vec::with_capacity(norm_stages.len());
+    for (idx, st) in norm_stages.iter().enumerate() {
+        let n = idx + 1;
+        let branch = match st.branch {
+            NormBranch::Inductor(g_l) => {
+                scale_norm_inductor(g_l, &format!("S{n}_L"), r0_ohm, band)?
+            }
+            NormBranch::Capacitor(g_c) => {
+                scale_norm_capacitor(g_c, &format!("S{n}_C"), r0_ohm, band)?
+            }
+            NormBranch::SeriesLc { l, c } => TwoTerminal::Series(vec![
+                scale_norm_inductor(l, &format!("S{n}_TrapL"), r0_ohm, band)?,
+                scale_norm_capacitor(c, &format!("S{n}_TrapC"), r0_ohm, band)?,
+            ]),
+            NormBranch::ParallelLc { l, c } => TwoTerminal::Parallel(vec![
+                scale_norm_inductor(l, &format!("S{n}_TankL"), r0_ohm, band)?,
+                scale_norm_capacitor(c, &format!("S{n}_TankC"), r0_ohm, band)?,
+            ]),
+        };
+
+        stages.push(LadderStage {
+            placement: st.placement,
+            branch,
+        });
+    }
+
+    Ok(stages)
+}
+
+fn scale_norm_inductor(
+    g_l: f64,
+    label: &str,
+    r0: f64,
+    band: FilterBand,
+) -> FilterResult<TwoTerminal> {
+    match band {
+        FilterBand::Lowpass { cutoff_hz } => {
+            let wc = validate_cutoff_rad(cutoff_hz)?;
+            let l = RealInductor::ideal(label, (g_l * r0) / wc)?;
+            Ok(TwoTerminal::Element(PassiveComponent::Inductor(l)))
+        }
+        FilterBand::Highpass { cutoff_hz } => {
+            let wc = validate_cutoff_rad(cutoff_hz)?;
+            let c = RealCapacitor::ideal(label, 1.0 / (g_l * wc * r0))?;
+            Ok(TwoTerminal::Element(PassiveComponent::Capacitor(c)))
+        }
+        FilterBand::Bandpass { low_hz, high_hz } => {
+            let (w0, bw) = band_edges_to_w0_bw_rad(low_hz, high_hz)?;
+            let w0_sq = w0 * w0;
+            let l = RealInductor::ideal(format!("{label}_L"), (g_l * r0) / bw)?;
+            let c = RealCapacitor::ideal(format!("{label}_C"), bw / (g_l * r0 * w0_sq))?;
+            Ok(TwoTerminal::Series(vec![
+                TwoTerminal::Element(PassiveComponent::Inductor(l)),
+                TwoTerminal::Element(PassiveComponent::Capacitor(c)),
+            ]))
+        }
+        FilterBand::Bandstop { low_hz, high_hz } => {
+            let (w0, bw) = band_edges_to_w0_bw_rad(low_hz, high_hz)?;
+            let w0_sq = w0 * w0;
+            // Z_BS = R0 * g_L * (B*s) / (s^2 + w0^2) = (1/(s*L) + s*C)^-1
+            let l = RealInductor::ideal(format!("{label}_L"), (g_l * bw * r0) / w0_sq)?;
+            let c = RealCapacitor::ideal(format!("{label}_C"), 1.0 / (g_l * bw * r0))?;
+            Ok(TwoTerminal::Parallel(vec![
+                TwoTerminal::Element(PassiveComponent::Inductor(l)),
+                TwoTerminal::Element(PassiveComponent::Capacitor(c)),
+            ]))
+        }
+        FilterBand::Allpass { .. } => Err(FilterError::SynthesisFailed(
+            "Allpass wird in scale_norm_inductor nicht unterstützt".into(),
+        )),
+    }
+}
+
+fn scale_norm_capacitor(
+    g_c: f64,
+    label: &str,
+    r0: f64,
+    band: FilterBand,
+) -> FilterResult<TwoTerminal> {
+    match band {
+        FilterBand::Lowpass { cutoff_hz } => {
+            let wc = validate_cutoff_rad(cutoff_hz)?;
+            let c = RealCapacitor::ideal(label, g_c / (wc * r0))?;
+            Ok(TwoTerminal::Element(PassiveComponent::Capacitor(c)))
+        }
+        FilterBand::Highpass { cutoff_hz } => {
+            let wc = validate_cutoff_rad(cutoff_hz)?;
+            let l = RealInductor::ideal(label, r0 / (g_c * wc))?;
+            Ok(TwoTerminal::Element(PassiveComponent::Inductor(l)))
+        }
+        FilterBand::Bandpass { low_hz, high_hz } => {
+            let (w0, bw) = band_edges_to_w0_bw_rad(low_hz, high_hz)?;
+            let w0_sq = w0 * w0;
+            let c = RealCapacitor::ideal(format!("{label}_C"), g_c / (r0 * bw))?;
+            let l = RealInductor::ideal(format!("{label}_L"), (r0 * bw) / (g_c * w0_sq))?;
+            Ok(TwoTerminal::Parallel(vec![
+                TwoTerminal::Element(PassiveComponent::Capacitor(c)),
+                TwoTerminal::Element(PassiveComponent::Inductor(l)),
+            ]))
+        }
+        FilterBand::Bandstop { low_hz, high_hz } => {
+            let (w0, bw) = band_edges_to_w0_bw_rad(low_hz, high_hz)?;
+            let w0_sq = w0 * w0;
+            // Y_BS = (g_C / R0) * (B*s) / (s^2 + w0^2) = (s*L + 1/(s*C))^-1
+            let c = RealCapacitor::ideal(format!("{label}_C"), (g_c * bw) / (r0 * w0_sq))?;
+            let l = RealInductor::ideal(format!("{label}_L"), r0 / (g_c * bw))?;
+            Ok(TwoTerminal::Series(vec![
+                TwoTerminal::Element(PassiveComponent::Capacitor(c)),
+                TwoTerminal::Element(PassiveComponent::Inductor(l)),
+            ]))
+        }
+        FilterBand::Allpass { .. } => Err(FilterError::SynthesisFailed(
+            "Allpass wird in scale_norm_capacitor nicht unterstützt".into(),
+        )),
+    }
+}
+
+fn validate_cutoff_rad(cutoff_hz: f64) -> FilterResult<f64> {
+    if !cutoff_hz.is_finite() || cutoff_hz <= 0.0 {
+        return Err(FilterError::InvalidAnalogFrequency(cutoff_hz));
+    }
+    Ok(TAU * cutoff_hz)
+}

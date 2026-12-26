@@ -1,0 +1,674 @@
+//! Exakter zweistufiger AC-Netzwerk-Solver für ein einzelnes passives [`LcFilter`].
+//!
+//! Berechnet für eine gegebene Frequenz `freq_hz` und komplexe Speisespannung sämtliche
+//! Stufen-Knotenspannungen, Zweigströme sowie – durch rekursive Zerlegung der
+//! [`TwoTerminal`]-Bäume – Spannung, Strom, Wirkverlustleistung ($P$) und Blindleistung ($Q$)
+//! jedes einzelnen physikalischen Bauteils (`L`, `C`, `R`).
+
+use core::f64::consts::{SQRT_2, TAU};
+use num_complex::Complex64;
+
+use crate::error::{FilterError, FilterResult};
+use crate::lc::{LcFilter, PassiveComponent, StagePlacement, TwoTerminal};
+
+/// Physikalische Bauteilkategorie eines simulierten Zweipol-Elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComponentKind {
+    /// Induktivität / Spule (`L`).
+    Inductor,
+    /// Kapazität / Kondensator (`C`).
+    Capacitor,
+    /// Rein ohmscher Widerstand (`R`).
+    Resistor,
+}
+
+impl From<&PassiveComponent> for ComponentKind {
+    fn from(value: &PassiveComponent) -> Self {
+        match value {
+            PassiveComponent::Inductor(_) => Self::Inductor,
+            PassiveComponent::Capacitor(_) => Self::Capacitor,
+            PassiveComponent::Resistor { .. } => Self::Resistor,
+        }
+    }
+}
+
+/// Komplexe AC-Zustandsgrößen eines einzelnen passiven Bauteils bei einer Frequenz.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComponentAcState {
+    /// Eindeutige Bauteilbezeichnung (z. B. `"S1_L"`, `"Zobel_C"`).
+    pub label: String,
+    /// Physikalische Bauteilart (`L`, `C` oder `R`).
+    pub kind: ComponentKind,
+    /// Komplexe Bauteilimpedanz $Z_k(j\omega)$ in $\Omega$.
+    pub impedance: Complex64,
+    /// Komplexer Effektivwert der Spannung über dem Bauteil in $\text{V}_{\text{rms}}$.
+    pub voltage_rms: Complex64,
+    /// Komplexer Effektivwert des Stroms durch das Bauteil in $\text{A}_{\text{rms}}$.
+    pub current_rms: Complex64,
+    /// Umgesetzte Wirkverlustleistung $P_{\text{loss},k} = |I_{k,\text{rms}}|^2 \operatorname{Re}\{Z_k\}$ in $\text{W}$.
+    pub real_power_watts: f64,
+    /// Blindleistung $Q_k = |I_{k,\text{rms}}|^2 \operatorname{Im}\{Z_k\}$ in $\text{var}$.
+    pub reactive_power_var: f64,
+}
+
+impl ComponentAcState {
+    /// Effektivstrom $|I_{\text{rms}}|$ in $\text{A}$.
+    #[inline]
+    pub fn current_rms_amp(&self) -> f64 {
+        self.current_rms.norm()
+    }
+
+    /// Spitzenstrom $\hat{I} = \sqrt{2}\,|I_{\text{rms}}|$ in $\text{A}$.
+    #[inline]
+    pub fn current_peak_amp(&self) -> f64 {
+        SQRT_2 * self.current_rms.norm()
+    }
+
+    /// Stromphase $\angle I$ in Grad ($^\circ$).
+    #[inline]
+    pub fn current_phase_deg(&self) -> f64 {
+        self.current_rms.arg().to_degrees()
+    }
+
+    /// Effektivspannung $|V_{\text{rms}}|$ in $\text{V}$.
+    #[inline]
+    pub fn voltage_rms_volt(&self) -> f64 {
+        self.voltage_rms.norm()
+    }
+
+    /// Spitzenspannung $\hat{V} = \sqrt{2}\,|V_{\text{rms}}|$ in $\text{V}$.
+    #[inline]
+    pub fn voltage_peak_volt(&self) -> f64 {
+        SQRT_2 * self.voltage_rms.norm()
+    }
+
+    /// Spannungsphase $\angle V$ in Grad ($^\circ$).
+    #[inline]
+    pub fn voltage_phase_deg(&self) -> f64 {
+        self.voltage_rms.arg().to_degrees()
+    }
+}
+
+/// Komplexe Knoten- und Zweiggrößen einer einzelnen Ladder-Stufe (`Series` oder `Shunt`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageAcState {
+    /// Nullbasierter Index der Stufe innerhalb von `LcFilter::stages`.
+    pub stage_index: usize,
+    /// Einbaulage (Längs- oder Querzweig).
+    pub placement: StagePlacement,
+    /// Komplexe Gesamtimpedanz des Stufenzweigs in $\Omega$.
+    pub z_branch: Complex64,
+    /// Knotenspannung links der Stufe (quellenseitig) in $\text{V}_{\text{rms}}$.
+    pub v_left_rms: Complex64,
+    /// Knotenspannung rechts der Stufe (lastseitig) in $\text{V}_{\text{rms}}$.
+    pub v_right_rms: Complex64,
+    /// Spannung über dem Stufenzweig in $\text{V}_{\text{rms}}$.
+    pub v_branch_rms: Complex64,
+    /// Strom in die Stufe hinein (quellenseitig) in $\text{A}_{\text{rms}}$.
+    pub i_left_rms: Complex64,
+    /// Strom aus der Stufe hinaus (lastseitig) in $\text{A}_{\text{rms}}$.
+    pub i_right_rms: Complex64,
+    /// Strom durch den Stufenzweig in $\text{A}_{\text{rms}}$.
+    pub i_branch_rms: Complex64,
+}
+
+/// Vollständiges AC-Simulationsergebnis eines einzelnen [`LcFilter`] bei einer Frequenz.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BranchAcSnapshot {
+    /// Ausgewertete Frequenz in $\text{Hz}$.
+    pub freq_hz: f64,
+    /// Leerlauf-Quellenspannung (EMK) in $\text{V}_{\text{rms}}$.
+    pub v_source_rms: Complex64,
+    /// Klemmenspannung am Filtereingang (nach $R_S$) in $\text{V}_{\text{rms}}$.
+    pub v_in_rms: Complex64,
+    /// Eingangsstrom in den Filterzweig in $\text{A}_{\text{rms}}$.
+    pub i_in_rms: Complex64,
+    /// Komplexe Zweig-Eingangsimpedanz $Z_{\text{in}}(j\omega)$ in $\Omega$.
+    pub z_in: Complex64,
+    /// Komplexe Lastimpedanz $Z_{\text{load}}(j\omega)$ in $\Omega$.
+    pub z_load: Complex64,
+    /// Spannung an der Abschlusslast in $\text{V}_{\text{rms}}$.
+    pub v_load_rms: Complex64,
+    /// Strom durch die Abschlusslast in $\text{A}_{\text{rms}}$.
+    pub i_load_rms: Complex64,
+    /// Verlustleistung im Quelleninnenwiderstand $R_S$ in $\text{W}$.
+    pub p_source_resistor_watts: f64,
+    /// Am Filtereingang (ohne $R_S$) aufgenommene Wirkleistung in $\text{W}$.
+    pub p_in_watts: f64,
+    /// Am Filtereingang (ohne $R_S$) ausgetauschte Blindleistung in $\text{var}$.
+    pub q_in_var: f64,
+    /// In der Abschlusslast umgesetzte Wirkleistung in $\text{W}$.
+    pub p_load_watts: f64,
+    /// In der Abschlusslast umgesetzte Blindleistung in $\text{var}$.
+    pub q_load_var: f64,
+    /// Summe der Wirkverlustleistungen aller Filterbauteile in $\text{W}$.
+    pub p_loss_components_watts: f64,
+    /// Stufenweise Knoten- und Zweiggrößen in Reihenfolge von Quelle zu Last.
+    pub stages: Vec<StageAcState>,
+    /// Bauteilweise Spannungen, Ströme und Verlustleistungen.
+    pub components: Vec<ComponentAcState>,
+}
+
+impl BranchAcSnapshot {
+    /// Sucht die AC-Zustandsdaten eines Bauteils anhand seines Labels.
+    pub fn component(&self, label: &str) -> Option<&ComponentAcState> {
+        self.components.iter().find(|c| c.label == label)
+    }
+
+    /// Komplexes Spannungsübertragungsverhältnis $V_{\text{load}} / V_{\text{source}}$.
+    pub fn transfer_ratio(&self) -> Complex64 {
+        if self.v_source_rms.norm_sqr() <= 1e-60 {
+            Complex64::new(0.0, 0.0)
+        } else {
+            self.v_load_rms / self.v_source_rms
+        }
+    }
+
+    /// Wirkungsgrad $\eta = P_{\text{load}} / P_{\text{in}}$ bezogen auf die Filter-Eingangsklemme (`0..=1`).
+    pub fn efficiency(&self) -> f64 {
+        if self.p_in_watts > 0.0 {
+            (self.p_load_watts / self.p_in_watts).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Löst einen Filterzweig für eine fest aufgeprägte Klemmenspannung `v_in_rms` ($\text{V}_{\text{rms}}$)
+/// direkt am Filtereingang (d. h. ohne $R_S$; verwendet vom parallelen Mehrwege-Bus-Solver).
+pub fn solve_branch_at_bus_hz(
+    filter: &LcFilter,
+    freq_hz: f64,
+    v_in_rms: Complex64,
+) -> FilterResult<BranchAcSnapshot> {
+    validate_inputs(freq_hz, v_in_rms)?;
+    let omega = TAU * freq_hz;
+    let (z_load, z_stage, z_after, z_in) = backward_impedances(filter, omega);
+
+    let i_in = if z_in.norm_sqr() <= 1e-60 {
+        if v_in_rms.norm_sqr() <= 1e-60 {
+            Complex64::new(0.0, 0.0)
+        } else {
+            return Err(FilterError::SynthesisFailed(
+                "Kurzschluss (Z_in = 0 Ω) direkt an idealer Bus-Spannungsquelle".into(),
+            ));
+        }
+    } else {
+        v_in_rms / z_in
+    };
+
+    forward_solve(
+        filter,
+        freq_hz,
+        omega,
+        v_in_rms,
+        v_in_rms,
+        i_in,
+        0.0,
+        z_load,
+        &z_stage,
+        &z_after,
+        z_in,
+    )
+}
+
+/// Löst einen Filterzweig für eine Leerlauf-Quellenspannung (EMK) `v_source_rms` ($\text{V}_{\text{rms}}$)
+/// über den in `filter.termination` hinterlegten Quellenwiderstand $R_S$.
+pub fn solve_branch_from_source_hz(
+    filter: &LcFilter,
+    freq_hz: f64,
+    v_source_rms: Complex64,
+) -> FilterResult<BranchAcSnapshot> {
+    validate_inputs(freq_hz, v_source_rms)?;
+    let r_s = filter.termination.source_ohm();
+    if r_s == 0.0 {
+        return solve_branch_at_bus_hz(filter, freq_hz, v_source_rms);
+    }
+
+    let omega = TAU * freq_hz;
+    let (z_load, z_stage, z_after, z_in) = backward_impedances(filter, omega);
+
+    let (v_in, i_in) = if z_in.norm_sqr() <= 1e-60 {
+        (Complex64::new(0.0, 0.0), v_source_rms / r_s)
+    } else {
+        let y_in = Complex64::new(1.0, 0.0) / z_in;
+        let v_bus = v_source_rms / (Complex64::new(1.0, 0.0) + y_in * r_s);
+        let i_bus = v_bus * y_in;
+        (v_bus, i_bus)
+    };
+    let p_source_resistor_watts = i_in.norm_sqr() * r_s;
+
+    forward_solve(
+        filter,
+        freq_hz,
+        omega,
+        v_source_rms,
+        v_in,
+        i_in,
+        p_source_resistor_watts,
+        z_load,
+        &z_stage,
+        &z_after,
+        z_in,
+    )
+}
+
+/// Führt einen Frequenz-Sweep für ein einzelnes [`LcFilter`] über `freqs_hz` aus.
+pub fn simulate_branch_sweep(
+    filter: &LcFilter,
+    freqs_hz: &[f64],
+    v_source_rms: Complex64,
+) -> FilterResult<Vec<BranchAcSnapshot>> {
+    let mut out = Vec::with_capacity(freqs_hz.len());
+    for &f in freqs_hz {
+        out.push(solve_branch_from_source_hz(filter, f, v_source_rms)?);
+    }
+    Ok(out)
+}
+
+fn validate_inputs(freq_hz: f64, v_rms: Complex64) -> FilterResult<()> {
+    if !freq_hz.is_finite() || freq_hz <= 0.0 {
+        return Err(FilterError::InvalidAnalogFrequency(freq_hz));
+    }
+    if !v_rms.re.is_finite() || !v_rms.im.is_finite() {
+        return Err(FilterError::InvalidComponentValue {
+            name: "v_rms",
+            value: v_rms.norm(),
+        });
+    }
+    Ok(())
+}
+
+/// Pass 1: Berechnet rechts-nach-links alle Stufen- und Restimpedanzen.
+fn backward_impedances(
+    filter: &LcFilter,
+    omega: f64,
+) -> (Complex64, Vec<Complex64>, Vec<Complex64>, Complex64) {
+    let n = filter.stages.len();
+    let z_load = filter.load.impedance(omega);
+    let mut z_stage = vec![Complex64::new(0.0, 0.0); n];
+    let mut z_after = vec![Complex64::new(0.0, 0.0); n];
+    let mut z_acc = z_load;
+
+    for m in (0..n).rev() {
+        let zb = filter.stages[m].branch.impedance(omega);
+        z_stage[m] = zb;
+        z_after[m] = z_acc;
+        z_acc = match filter.stages[m].placement {
+            StagePlacement::Series => zb + z_acc,
+            StagePlacement::Shunt => parallel_z(zb, z_acc),
+        };
+    }
+
+    (z_load, z_stage, z_after, z_acc)
+}
+
+/// Pass 2: Propagiert Spannungen und Ströme links-nach-rechts auslöschungsfrei bis auf Bauteilebene.
+#[allow(clippy::too_many_arguments)]
+fn forward_solve(
+    filter: &LcFilter,
+    freq_hz: f64,
+    omega: f64,
+    v_source_rms: Complex64,
+    v_in_rms: Complex64,
+    i_in_rms: Complex64,
+    p_source_resistor_watts: f64,
+    z_load: Complex64,
+    z_stage: &[Complex64],
+    z_after: &[Complex64],
+    z_in: Complex64,
+) -> FilterResult<BranchAcSnapshot> {
+    let n = filter.stages.len();
+    let mut stages = Vec::with_capacity(n);
+    let mut components = Vec::new();
+
+    let mut v_curr = v_in_rms;
+    let mut i_curr = i_in_rms;
+
+    for m in 0..n {
+        let placement = filter.stages[m].placement;
+        let zb = z_stage[m];
+        let za = z_after[m];
+        let v_left = v_curr;
+        let i_left = i_curr;
+
+        let (v_branch, v_right, i_branch, i_right) = match placement {
+            StagePlacement::Series => {
+                let z_tot = zb + za;
+                let max_z = zb.norm().max(za.norm());
+                let (vb, vr) = if i_curr.norm_sqr() > 0.0 && z_tot.norm() <= 1e-8 * max_z {
+                    // Vermeidet Auslöschung nahe verlustfreier Serienresonanz.
+                    (i_curr * zb, i_curr * za)
+                } else if z_tot.norm_sqr() > 1e-60 {
+                    // Auslöschungsfreier Spannungsteiler: vb + vr == v_left auf Maschinengenauigkeit.
+                    (v_curr * (zb / z_tot), v_curr * (za / z_tot))
+                } else {
+                    (i_curr * zb, Complex64::new(0.0, 0.0))
+                };
+                (vb, vr, i_curr, i_curr)
+            }
+            StagePlacement::Shunt => {
+                if zb.norm_sqr() <= 1e-60 {
+                    // Exakter Shunt-Kurzschluss (z. B. verlustfreier Cauer-Seriensperrkreis auf Nullstelle).
+                    (
+                        Complex64::new(0.0, 0.0),
+                        Complex64::new(0.0, 0.0),
+                        i_curr,
+                        Complex64::new(0.0, 0.0),
+                    )
+                } else if za.norm_sqr() <= 1e-60 {
+                    // Kurzschluss weiter rechts im Zweig.
+                    (
+                        Complex64::new(0.0, 0.0),
+                        Complex64::new(0.0, 0.0),
+                        Complex64::new(0.0, 0.0),
+                        i_curr,
+                    )
+                } else {
+                    // Erfasst auch innere Blind-Kreisströme bei Parallelresonanz (Y_stage + Y_after == 0).
+                    (v_curr, v_curr, v_curr / zb, v_curr / za)
+                }
+            }
+        };
+
+        decompose_two_terminal(
+            &filter.stages[m].branch,
+            omega,
+            v_branch,
+            i_branch,
+            &mut components,
+        );
+
+        stages.push(StageAcState {
+            stage_index: m,
+            placement,
+            z_branch: zb,
+            v_left_rms: v_left,
+            v_right_rms: v_right,
+            v_branch_rms: v_branch,
+            i_left_rms: i_left,
+            i_right_rms: i_right,
+            i_branch_rms: i_branch,
+        });
+
+        v_curr = v_right;
+        i_curr = i_right;
+    }
+
+    let v_load_rms = v_curr;
+    let i_load_rms = if z_load.norm_sqr() <= 1e-60 {
+        i_curr
+    } else {
+        v_load_rms / z_load
+    };
+
+    let s_in = v_in_rms * i_in_rms.conj();
+    let s_load = i_load_rms.norm_sqr() * z_load;
+    let p_loss_components_watts = components.iter().map(|c| c.real_power_watts).sum();
+
+    Ok(BranchAcSnapshot {
+        freq_hz,
+        v_source_rms,
+        v_in_rms,
+        i_in_rms,
+        z_in,
+        z_load,
+        v_load_rms,
+        i_load_rms,
+        p_source_resistor_watts,
+        p_in_watts: s_in.re,
+        q_in_var: s_in.im,
+        p_load_watts: s_load.re.max(0.0),
+        q_load_var: s_load.im,
+        p_loss_components_watts,
+        stages,
+        components,
+    })
+}
+
+/// Zerlegt einen beliebigen [`TwoTerminal`]-Zweipol rekursiv in die Ströme und Spannungen
+/// aller enthaltenen Einzelbauteile.
+fn decompose_two_terminal(
+    branch: &TwoTerminal,
+    omega: f64,
+    v_across: Complex64,
+    i_through: Complex64,
+    out: &mut Vec<ComponentAcState>,
+) {
+    match branch {
+        TwoTerminal::Element(comp) => {
+            let z = comp.impedance(omega);
+            let i_sq = i_through.norm_sqr();
+            out.push(ComponentAcState {
+                label: comp.label().to_owned(),
+                kind: ComponentKind::from(comp),
+                impedance: z,
+                voltage_rms: v_across,
+                current_rms: i_through,
+                real_power_watts: (i_sq * z.re).max(0.0),
+                reactive_power_var: i_sq * z.im,
+            });
+        }
+        TwoTerminal::Series(children) => {
+            let mut z_sum = Complex64::new(0.0, 0.0);
+            let mut max_z = 0.0_f64;
+            let mut z_children = Vec::with_capacity(children.len());
+            for ch in children {
+                let zc = ch.impedance(omega);
+                z_sum += zc;
+                max_z = max_z.max(zc.norm());
+                z_children.push(zc);
+            }
+
+            let use_voltage_divider = z_sum.norm_sqr() > 1e-60
+                && (v_across.norm_sqr() > 0.0 || i_through.norm_sqr() == 0.0)
+                && !(i_through.norm_sqr() > 0.0 && z_sum.norm() <= 1e-8 * max_z);
+
+            for (ch, zc) in children.iter().zip(z_children) {
+                let v_child = if use_voltage_divider {
+                    v_across * (zc / z_sum)
+                } else {
+                    // Insbesondere für kurzgeschlossene Cauer-Seriensperrkreise (v_across == 0, i_through != 0).
+                    i_through * zc
+                };
+                decompose_two_terminal(ch, omega, v_child, i_through, out);
+            }
+        }
+        TwoTerminal::Parallel(children) => {
+            let mut z_children = Vec::with_capacity(children.len());
+            let mut n_short = 0usize;
+            for ch in children {
+                let zc = ch.impedance(omega);
+                if zc.norm_sqr() <= 1e-60 {
+                    n_short += 1;
+                }
+                z_children.push(zc);
+            }
+
+            if n_short > 0 {
+                let i_short = i_through / (n_short as f64);
+                for (ch, zc) in children.iter().zip(z_children) {
+                    let i_child = if zc.norm_sqr() <= 1e-60 {
+                        i_short
+                    } else {
+                        Complex64::new(0.0, 0.0)
+                    };
+                    decompose_two_terminal(ch, omega, Complex64::new(0.0, 0.0), i_child, out);
+                }
+            } else {
+                for (ch, zc) in children.iter().zip(z_children) {
+                    let i_child = v_across / zc;
+                    decompose_two_terminal(ch, omega, v_across, i_child, out);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn parallel_z(z1: Complex64, z2: Complex64) -> Complex64 {
+    if z1.norm_sqr() <= 1e-60 || z2.norm_sqr() <= 1e-60 {
+        return Complex64::new(0.0, 0.0);
+    }
+    let y = Complex64::new(1.0, 0.0) / z1 + Complex64::new(1.0, 0.0) / z2;
+    if y.norm_sqr() <= 1e-60 {
+        Complex64::new(1e30, 0.0)
+    } else {
+        Complex64::new(1.0, 0.0) / y
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lc::{LcTopology, LoadModel, SpeakerDriverLoad, TerminationSpec};
+    use crate::prototypes::FilterFamily;
+    use crate::transform::FilterBand;
+    use approx::assert_abs_diff_eq;
+
+    #[test]
+    fn ac_solver_matches_eval_port_hz_for_vs_and_dt() {
+        let cases = [
+            (
+                TerminationSpec::VoltageSource { load_ohm: 8.0 },
+                FilterFamily::Butterworth,
+                4,
+                FilterBand::Lowpass { cutoff_hz: 800.0 },
+            ),
+            (
+                TerminationSpec::DoublyTerminated {
+                    source_ohm: 50.0,
+                    load_ohm: 50.0,
+                },
+                FilterFamily::Elliptic {
+                    ripple_db: 1.0,
+                    stopband_atten_db: 45.0,
+                },
+                5,
+                FilterBand::Bandpass {
+                    low_hz: 500.0,
+                    high_hz: 3_000.0,
+                },
+            ),
+        ];
+
+        for (term, family, order, band) in cases {
+            let mut filter =
+                LcFilter::design(family, order, band, term, LcTopology::TSeriesFirst).unwrap();
+            filter = filter
+                .with_inductor_losses(0.25, Some(50.0))
+                .unwrap()
+                .with_capacitor_losses(0.05, 0.002)
+                .unwrap();
+            let v_src = Complex64::new(12.0, -3.5);
+
+            for i in 0..40 {
+                let f = 25.0 * 800.0_f64.powf(i as f64 / 39.0);
+                let (h_ref, z_ref) = filter.eval_port_hz(f);
+                let snap = solve_branch_from_source_hz(&filter, f, v_src).unwrap();
+                let h_got = snap.transfer_ratio();
+                assert!((h_got - h_ref).norm() < 1e-12);
+                assert!((snap.z_in - z_ref).norm() / z_ref.norm().max(1.0) < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn kcl_kvl_and_tellegen_hold_on_lossy_cauer_bandpass_with_zobel() {
+        let mut filter = LcFilter::design(
+            FilterFamily::Elliptic {
+                ripple_db: 0.5,
+                stopband_atten_db: 40.0,
+            },
+            3,
+            FilterBand::Bandpass {
+                low_hz: 450.0,
+                high_hz: 3_500.0,
+            },
+            TerminationSpec::VoltageSource { load_ohm: 8.0 },
+            LcTopology::TSeriesFirst,
+        )
+        .unwrap()
+        .with_inductor_losses(0.3, Some(45.0))
+        .unwrap()
+        .with_capacitor_losses(0.04, 0.001)
+        .unwrap();
+
+        let driver = SpeakerDriverLoad::new(6.8, 0.6e-3, None).unwrap();
+        let (rz, cz) = driver.recommended_zobel().unwrap();
+        filter.append_zobel(rz, cz).unwrap();
+        filter = filter.with_load(LoadModel::SpeakerDriver(driver));
+
+        let v_src = Complex64::new(20.0, 0.0);
+        for i in 0..80 {
+            let f = 20.0 * 1_000.0_f64.powf(i as f64 / 79.0);
+            let snap = filter.simulate_ac_hz(f, v_src).unwrap();
+
+            for st in &snap.stages {
+                match st.placement {
+                    StagePlacement::Series => {
+                        assert!((st.i_left_rms - st.i_branch_rms).norm() < 1e-12);
+                        assert!((st.i_left_rms - st.i_right_rms).norm() < 1e-12);
+                        assert!(
+                            (st.v_left_rms - (st.v_branch_rms + st.v_right_rms)).norm() < 1e-12
+                        );
+                    }
+                    StagePlacement::Shunt => {
+                        assert!((st.v_left_rms - st.v_branch_rms).norm() < 1e-12);
+                        assert!((st.v_left_rms - st.v_right_rms).norm() < 1e-12);
+                        assert!(
+                            (st.i_left_rms - (st.i_branch_rms + st.i_right_rms)).norm() < 1e-12
+                        );
+                    }
+                }
+            }
+
+            let p_total = snap.p_loss_components_watts + snap.p_load_watts;
+            let rel_err = (snap.p_in_watts - p_total).abs() / snap.p_in_watts.max(1e-12);
+            assert!(
+                rel_err < 1e-11,
+                "Tellegen-Fehler bei f={f:.1} Hz: rel_err={rel_err:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn lossless_cauer_shunt_trap_handles_exact_transmission_zero_without_nan() {
+        let lp = LcFilter::design(
+            FilterFamily::Elliptic {
+                ripple_db: 1.0,
+                stopband_atten_db: 40.0,
+            },
+            3,
+            FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+            TerminationSpec::VoltageSource { load_ohm: 8.0 },
+            LcTopology::TSeriesFirst,
+        )
+        .unwrap();
+
+        // Resonanzfrequenz des ersten Shunt-Seriensperrkreises bestimmen.
+        let mut trap_l = None;
+        let mut trap_c = None;
+        for st in &lp.stages {
+            if let TwoTerminal::Series(children) = &st.branch {
+                for ch in children {
+                    if let TwoTerminal::Element(PassiveComponent::Inductor(l)) = ch {
+                        trap_l = Some(l.henry);
+                    }
+                    if let TwoTerminal::Element(PassiveComponent::Capacitor(c)) = ch {
+                        trap_c = Some(c.farad);
+                    }
+                }
+            }
+        }
+        let f_zero = 1.0 / (TAU * (trap_l.unwrap() * trap_c.unwrap()).sqrt());
+        let snap = solve_branch_from_source_hz(&lp, f_zero, Complex64::new(10.0, 0.0)).unwrap();
+
+        assert!(snap.v_load_rms.norm() < 1e-10);
+        assert!(snap.i_in_rms.norm().is_finite() && snap.i_in_rms.norm() > 0.0);
+        assert_abs_diff_eq!(snap.p_load_watts, 0.0, epsilon = 1e-12);
+        for c in &snap.components {
+            assert!(c.voltage_rms.re.is_finite() && c.voltage_rms.im.is_finite());
+            assert!(c.current_rms.re.is_finite() && c.current_rms.im.is_finite());
+        }
+    }
+}
