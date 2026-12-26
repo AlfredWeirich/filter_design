@@ -99,7 +99,7 @@ pub use fit::{
 pub use lc::{
     DriverResonance, ESeries, LPadAttenuator, LadderStage, LcFilter, LcTopology, LoadModel,
     PassiveComponent, RealCapacitor, RealInductor, SpeakerDriverLoad, StagePlacement,
-    TerminationSpec, TwoTerminal,
+    TerminationSpec, TwoTerminal, format_si,
 };
 pub use order::{
     BandEdgesSpec, FilterMaskSpec, OrderEstimate, OrderFamily, buttord, cheb1ord, cheb2ord,

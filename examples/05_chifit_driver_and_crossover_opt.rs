@@ -8,13 +8,14 @@
 //! - Interaktives Fenster: `cargo run --example 05_chifit_driver_and_crossover_opt`
 //! - Browser-Export:       `cargo run --example 05_chifit_driver_and_crossover_opt -- --browser`
 //! - HTML-Datei speichern: `cargo run --example 05_chifit_driver_and_crossover_opt -- --save-html out.html`
+//! - SVG-Schaltplan (opt): `cargo run --example 05_chifit_driver_and_crossover_opt -- --save-svg out.svg`
 
 use core::f64::consts::TAU;
 use std::error::Error;
 
 use cartesius::{
-    ChartTheme, GridItem, LegendPosition, MultiChart, PointData, Series, SeriesStyle, SingleChart,
-    TickFormat, run_static,
+    ChartTheme, GridItem, LegendPosition, MultiChart, PointData, RawImage, Series, SeriesStyle,
+    SingleChart, TickFormat, run_static,
 };
 use filter_design::{
     CrossoverOptConfig, CrossoverWay, DriverFitConfig, DriverResonance, ESeries, FilterBand,
@@ -393,16 +394,32 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_legend_position(LegendPosition::UpperRight)
         .with_linked_x_group("opt_f");
 
+    let c_schem_before = RawImage::try_new(
+        "5. Schaltbild VORHER (E12-Startwerte)",
+        1360,
+        880,
+        xo_before.render_schematic_rgb(1360, 880, true)?,
+    )?;
+    let c_schem_after = RawImage::try_new(
+        "6. Schaltbild NACHHER (chifit-optimiert)",
+        1360,
+        880,
+        xo_after.render_schematic_rgb(1360, 880, true)?,
+    )?;
+
     let grid = MultiChart::new(vec![
         GridItem::from(c_bode),
         GridItem::from(c_nyquist),
         GridItem::from(c_sum),
         GridItem::from(c_imp),
+        GridItem::from(c_schem_before),
+        GridItem::from(c_schem_after),
     ])
-    .with_columns(2)
+    .with_columns(3)
     .with_theme(ChartTheme::dark());
 
-    dispatch_output(TITLE, grid)
+    let svg = xo_after.to_svg_schematic(true);
+    dispatch_output(TITLE, grid, Some(&svg))
 }
 
 fn build_e12_three_way(woofer_drv: &SpeakerDriverLoad) -> Result<MultiWayCrossover, Box<dyn Error>> {
@@ -472,8 +489,21 @@ fn build_e12_three_way(woofer_drv: &SpeakerDriverLoad) -> Result<MultiWayCrossov
     )?)
 }
 
-fn dispatch_output(title: &'static str, grid: MultiChart) -> Result<(), Box<dyn Error>> {
+fn dispatch_output(
+    title: &'static str,
+    grid: MultiChart,
+    svg: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--save-svg") {
+        let path = args
+            .get(pos + 1)
+            .ok_or("Nach --save-svg fehlt der Ausgabepfad")?;
+        let content = svg.ok_or("Kein SVG-Schaltplan verfügbar")?;
+        std::fs::write(path, content)?;
+        println!("SVG-Schaltplan gespeichert: {path}");
+        return Ok(());
+    }
     if let Some(pos) = args.iter().position(|a| a == "--save-html") {
         let path = args
             .get(pos + 1)

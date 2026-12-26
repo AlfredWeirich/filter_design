@@ -1,35 +1,46 @@
 //! Flaggschiff-Simulation einer realen, verlustbehafteten 3-Wege-Lautsprecher-Frequenzweiche
 //! (Linkwitz-Riley LR4, fc1 = 450 Hz, fc2 = 3,5 kHz) an einer 20-V_rms-Endstufe (50 W @ 8 Ω).
 //!
-//! Visualisiert in einem synchronisierten 2×2-Dashboard (`linked_x_group = "audio"`):
-//! 1. Zweig-Spannungspegel & komplexe Gesamtsumme (`dB`)
-//! 2. Verstärker-Gesamtstrom & Zweigströme (`A`) + Stromphase (`°`) als Dual-Y-Diagramm
-//! 3. Interne Bauteilströme im Filter (`A`) inkl. markierter Spitzenwerte
-//! 4. Gesamtimpedanz `|Z_in,total|` (`Ω`) mit Minimum + thermische Verlustleistung (`W`)
+//! Visualisiert in einem synchronisierten 2×3-Dashboard:
+//! 1. Automatisch generiertes Schaltbild der 3-Wege-Weiche (`cartesius::RawImage`)
+//! 2. Zweig-Spannungspegel & komplexe Gesamtsumme (`dB`)
+//! 3. Verstärker-Gesamtstrom & Zweigströme (`A`) + Stromphase (`°`) als Dual-Y-Diagramm
+//! 4. Interne Bauteilströme im Filter (`A`) inkl. markierter Spitzenwerte
+//! 5. Gesamtimpedanz `|Z_in,total|` (`Ω`) mit Minimum + thermische Verlustleistung (`W`)
+//! 6. Transiente Zeitbereichs-Ströme (`450 Hz`-Sinus-Burst via FFT-Simulation)
 //!
 //! Aufruf:
 //! - Interaktives Fenster: `cargo run --example 04_three_way_speaker_crossover`
 //! - Browser-Export:       `cargo run --example 04_three_way_speaker_crossover -- --browser`
 //! - HTML-Datei speichern: `cargo run --example 04_three_way_speaker_crossover -- --save-html out.html`
+//! - SVG-Schaltplan:       `cargo run --example 04_three_way_speaker_crossover -- --save-svg out.svg`
 
 use std::error::Error;
 
 use cartesius::{
-    ChartTheme, GridItem, LegendPosition, MultiChart, PointData, Series, SeriesStyle, SingleChart,
-    TickFormat, run_static,
+    ChartTheme, GridItem, LegendPosition, MultiChart, PointData, RawImage, Series, SeriesStyle,
+    SingleChart, TickFormat, run_static,
 };
 use filter_design::{
     CrossoverWay, DriverResonance, FilterBand, FilterFamily, LcFilter, LcTopology, LoadModel,
-    MidrangeBandpassKind, MultiWayCrossover, SpeakerDriverLoad, TerminationSpec,
-    design_midrange_bandpass_lc, log_freq_grid,
+    MidrangeBandpassKind, MultiWayCrossover, SpeakerDriverLoad, TerminationSpec, TransientConfig,
+    design_midrange_bandpass_lc, log_freq_grid, sine_burst,
 };
 
 const TITLE: &str = "3-Wege-Lautsprecherweiche (LR4, 450 Hz / 3,5 kHz) @ 20 V_rms";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let xo = build_realistic_three_way()?;
+    println!("{}", xo.to_ascii_schematic());
     let freqs = log_freq_grid(20.0, 20_000.0, 320)?;
     let sweep = xo.simulate_sweep(&freqs)?;
+
+    let c_schematic = RawImage::try_new(
+        "1. Schaltbild: 3-Wege-Lautsprecherweiche (LR4)",
+        1360,
+        880,
+        xo.render_schematic_rgb(1360, 880, true)?,
+    )?;
 
     // --- Kachel 1: Zweigpegel & komplexe Gesamtsumme (dB) ---
     let wf_db = sweep.way_gain_db(0)?;
@@ -53,7 +64,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         )
     };
 
-    let c_levels = SingleChart::new("1. Zweig-Spannungspegel & Komplexe Summe")
+    let c_levels = SingleChart::new("2. Zweig-Spannungspegel & Komplexe Summe")
         .series(vec![
             to_db_series("Tieftöner (LP)", &wf_db, [66, 165, 245], 2),
             to_db_series("Mitteltöner (BP, -3 dB)", &mid_db, [102, 187, 106], 2),
@@ -93,7 +104,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         )
     };
 
-    let c_currents = SingleChart::new("2. Verstärker- & Zweigströme (Dual-Y)")
+    let c_currents = SingleChart::new("3. Verstärker- & Zweigströme (Dual-Y)")
         .series(vec![
             to_amp_series("|I_amp| gesamt", &i_amp, [236, 239, 241], 2),
             to_amp_series("|I_Woofer|", &i_wf, [66, 165, 245], 2),
@@ -213,7 +224,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_points(peak_markers),
     );
 
-    let c_components = SingleChart::new("3. Interne Bauteilströme & Spitzenmarker")
+    let c_components = SingleChart::new("4. Interne Bauteilströme & Spitzenmarker")
         .series(comp_series)
         .log_scale(true, false)
         .try_with_x_range(20.0, 20_000.0)?
@@ -234,7 +245,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "\nGesamtimpedanz-Minimum: {z_min:.2} Ω @ {f_zmin:.1} Hz | Max. Verstärkerstrom: {i_amp_max:.2} A_rms @ {f_imax:.1} Hz"
     );
 
-    let c_z_loss = SingleChart::new("4. Gesamtimpedanz |Z_in| & Thermische Verlustleistung")
+    let c_z_loss = SingleChart::new("5. Gesamtimpedanz |Z_in| & Thermische Verlustleistung")
         .series(vec![
             Series::new(
                 "|Z_in,total| (Ω)",
@@ -298,16 +309,53 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_legend_position(LegendPosition::UpperRight)
         .with_linked_x_group("audio");
 
+    // --- Kachel 6: Transiente Zeitbereichs-Ströme (450-Hz-Sinus-Burst @ 48 kHz) ---
+    let fs_tr = 48_000.0;
+    let n_tr = 1_200usize; // 25 ms
+    let burst = sine_burst(450.0, core::f64::consts::SQRT_2 * 20.0, 6, n_tr, fs_tr)?;
+    let tr = xo.simulate_transient(&burst, TransientConfig::new(fs_tr)?)?;
+    let to_tr_series = |name: &str, data: &[f64], color: [u8; 3], width: u32| {
+        Series::new(
+            name,
+            SeriesStyle::Line {
+                width,
+                color: Some(color),
+            },
+        )
+        .with_points(
+            tr.time_s
+                .iter()
+                .zip(data)
+                .map(|(&t, &i)| PointData::new((1_000.0 * t) as f32, i as f32)),
+        )
+    };
+    let c_transient = SingleChart::new("6. Transiente Ströme (450-Hz-Burst, 20 V_rms)")
+        .series(vec![
+            to_tr_series("i_amp(t)", &tr.i_amp, [236, 239, 241], 2),
+            to_tr_series("i_Woofer(t)", &tr.ways[0].i_in, [66, 165, 245], 2),
+            to_tr_series("i_Midrange(t)", &tr.ways[1].i_in, [102, 187, 106], 2),
+            to_tr_series("i_Tweeter(t)", &tr.ways[2].i_in, [255, 167, 38], 1),
+        ])
+        .try_with_x_range(0.0, 25.0)?
+        .x_label("Zeit")
+        .y_label("Momentanstrom")
+        .with_x_tick_format(TickFormat::unit_fixed(0, " ms"))
+        .with_y_tick_format(TickFormat::unit_fixed(1, " A"))
+        .with_legend_position(LegendPosition::UpperRight);
+
     let grid = MultiChart::new(vec![
+        GridItem::from(c_schematic),
         GridItem::from(c_levels),
         GridItem::from(c_currents),
         GridItem::from(c_components),
         GridItem::from(c_z_loss),
+        GridItem::from(c_transient),
     ])
-    .with_columns(2)
+    .with_columns(3)
     .with_theme(ChartTheme::dark());
 
-    dispatch_output(TITLE, grid)
+    let svg = xo.to_svg_schematic(true);
+    dispatch_output(TITLE, grid, Some(&svg))
 }
 
 fn build_realistic_three_way() -> Result<MultiWayCrossover, Box<dyn Error>> {
@@ -465,8 +513,21 @@ fn find_comp_p_max(
     Ok(loss_curve.iter().copied().fold(0.0_f64, f64::max))
 }
 
-fn dispatch_output(title: &'static str, grid: MultiChart) -> Result<(), Box<dyn Error>> {
+fn dispatch_output(
+    title: &'static str,
+    grid: MultiChart,
+    svg: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--save-svg") {
+        let path = args
+            .get(pos + 1)
+            .ok_or("Nach --save-svg fehlt der Ausgabepfad")?;
+        let content = svg.ok_or("Kein SVG-Schaltplan verfügbar")?;
+        std::fs::write(path, content)?;
+        println!("SVG-Schaltplan gespeichert: {path}");
+        return Ok(());
+    }
     if let Some(pos) = args.iter().position(|a| a == "--save-html") {
         let path = args
             .get(pos + 1)

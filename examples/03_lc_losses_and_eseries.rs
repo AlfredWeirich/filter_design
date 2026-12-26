@@ -1,16 +1,18 @@
 //! Passives Chebyshev-I-LC-Bandpassfilter (50 Ω beidseitig abgeschlossen):
-//! Vergleich zwischen idealen Bauteilen, E24-Normwerten und realen verlustbehafteten E24-Bauteilen.
+//! Vergleich zwischen idealen Bauteilen, E24-Normwerten und realen verlustbehafteten E24-Bauteilen
+//! inklusive automatisch generiertem Schaltbild (ASCII, SVG & `cartesius::RawImage`).
 //!
 //! Aufruf:
 //! - Interaktives Fenster: `cargo run --example 03_lc_losses_and_eseries`
 //! - Browser-Export:       `cargo run --example 03_lc_losses_and_eseries -- --browser`
 //! - HTML-Datei speichern: `cargo run --example 03_lc_losses_and_eseries -- --save-html out.html`
+//! - SVG-Schaltplan:       `cargo run --example 03_lc_losses_and_eseries -- --save-svg out.svg`
 
 use std::error::Error;
 
 use cartesius::{
-    ChartTheme, GridItem, LegendPosition, MultiChart, PointData, Series, SeriesStyle, SingleChart,
-    TickFormat, run_static,
+    ChartTheme, GridItem, LegendPosition, MultiChart, PointData, RawImage, Series, SeriesStyle,
+    SingleChart, TickFormat, run_static,
 };
 use filter_design::{
     ESeries, FilterBand, FilterFamily, LcFilter, LcTopology, PassiveComponent, TerminationSpec,
@@ -43,8 +45,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_inductor_losses(0.35, Some(45.0))?
         .with_capacitor_losses(0.03, 0.001)?;
 
-    // Stückliste Ideal vs. E24 ausgeben.
-    println!("=== Stückliste Chebyshev-I BP (N = 5, 450..3500 Hz, 50 Ω) ===");
+    // Schaltplan + Stückliste (Ideal vs. E24) ausgeben.
+    println!("{}", e24_lossy.to_ascii_schematic());
+    println!("=== Vergleich Ideal vs. E24 (Chebyshev-I BP, N = 5, 450..3500 Hz, 50 Ω) ===");
     println!(
         "{:<14} {:>14} {:>14} {:>9}",
         "Bauteil", "Ideal", "E24", "Abw."
@@ -88,7 +91,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         }))
     };
 
-    let c_wide = SingleChart::new("1. Transmission S₂₁(f) – Breitband")
+    let c_schematic = RawImage::try_new(
+        "1. Schaltbild: E24-LC-Bandpass (real)",
+        1200,
+        720,
+        e24_lossy.render_schematic_rgb(1200, 720, true)?,
+    )?;
+
+    let c_wide = SingleChart::new("2. Transmission S₂₁(f) – Breitband")
         .series(vec![
             s21_series("Ideal (Q = ∞)", &ideal, &freqs, [102, 187, 106]),
             s21_series("E24 (verlustfrei)", &e24, &freqs, [66, 165, 245]),
@@ -104,7 +114,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_legend_position(LegendPosition::LowerLeft)
         .with_linked_x_group("lc_f");
 
-    let c_zoom = SingleChart::new("2. Durchlassbereich-Zoom (Ripple & Einfügedämpfung)")
+    let c_zoom = SingleChart::new("3. Durchlassbereich-Zoom (Ripple & Einfügedämpfung)")
         .series(vec![
             s21_series("Ideal", &ideal, &pass_freqs, [102, 187, 106]),
             s21_series("E24 (verlustfrei)", &e24, &pass_freqs, [66, 165, 245]),
@@ -145,7 +155,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         PointData::new(hz as f32, db as f32)
     }));
 
-    let c_imp = SingleChart::new("3. Eingangsimpedanz |Z_in(f)| & Reflexion S₁₁(f)")
+    let c_imp = SingleChart::new("4. Eingangsimpedanz |Z_in(f)| & Reflexion S₁₁(f)")
         .series(vec![
             zin_series("|Z_in| Ideal", &ideal, [102, 187, 106]),
             zin_series("|Z_in| E24 real", &e24_lossy, [239, 83, 80]),
@@ -218,7 +228,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
 
-    let c_loss = SingleChart::new("4. Thermische Bauteilverluste bei 10 V_rms (E24 real)")
+    let c_loss = SingleChart::new("5. Thermische Bauteilverluste bei 10 V_rms (E24 real)")
         .series(loss_series)
         .log_scale(true, false)
         .try_with_x_range(100.0, 15_000.0)?
@@ -229,16 +239,53 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_legend_position(LegendPosition::UpperRight)
         .with_linked_x_group("lc_f");
 
+    let phase_series = |name: &str, f: &LcFilter, color: [u8; 3]| {
+        let mut raw: Vec<f64> = freqs
+            .iter()
+            .map(|&hz| f.transfer_function_hz(hz).arg().to_degrees())
+            .collect();
+        filter_design::unwrap_phase_deg(&mut raw);
+        Series::new(
+            name,
+            SeriesStyle::Line {
+                width: 2,
+                color: Some(color),
+            },
+        )
+        .with_points(
+            freqs
+                .iter()
+                .zip(raw)
+                .map(|(&hz, deg)| PointData::new(hz as f32, deg as f32)),
+        )
+    };
+    let c_phase = SingleChart::new("6. Entfalteter Phasengang ∠H(f)")
+        .series(vec![
+            phase_series("Ideal", &ideal, [102, 187, 106]),
+            phase_series("E24 real", &e24_lossy, [239, 83, 80]),
+        ])
+        .log_scale(true, false)
+        .try_with_x_range(100.0, 15_000.0)?
+        .x_label("Frequenz")
+        .y_label("Phase")
+        .with_x_tick_format(TickFormat::si(0, "Hz"))
+        .with_y_tick_format(TickFormat::unit_fixed(0, "°"))
+        .with_legend_position(LegendPosition::LowerLeft)
+        .with_linked_x_group("lc_f");
+
     let grid = MultiChart::new(vec![
+        GridItem::from(c_schematic),
         GridItem::from(c_wide),
         GridItem::from(c_zoom),
         GridItem::from(c_imp),
         GridItem::from(c_loss),
+        GridItem::from(c_phase),
     ])
-    .with_columns(2)
+    .with_columns(3)
     .with_theme(ChartTheme::dark());
 
-    dispatch_output(TITLE, grid)
+    let svg_opt = e24_lossy.to_svg_schematic(true);
+    dispatch_output(TITLE, grid, Some(&svg_opt))
 }
 
 fn component_value_and_unit(c: &PassiveComponent) -> (String, f64, &'static str) {
@@ -249,8 +296,21 @@ fn component_value_and_unit(c: &PassiveComponent) -> (String, f64, &'static str)
     }
 }
 
-fn dispatch_output(title: &'static str, grid: MultiChart) -> Result<(), Box<dyn Error>> {
+fn dispatch_output(
+    title: &'static str,
+    grid: MultiChart,
+    svg: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--save-svg") {
+        let path = args
+            .get(pos + 1)
+            .ok_or("Nach --save-svg fehlt der Ausgabepfad")?;
+        let content = svg.ok_or("Kein SVG-Schaltplan verfügbar")?;
+        std::fs::write(path, content)?;
+        println!("SVG-Schaltplan gespeichert: {path}");
+        return Ok(());
+    }
     if let Some(pos) = args.iter().position(|a| a == "--save-html") {
         let path = args
             .get(pos + 1)

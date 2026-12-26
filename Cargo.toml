@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 num-complex = "0.4"
 thiserror = "2.0"
-chifit = { path = "../261212_chifit", optional = true }
+chifit = { version = "0.3.4", optional = true }
 
 [features]
 default = ["fitting"]
@@ -16,7 +16,7 @@ fitting = ["dep:chifit"]
 
 [dev-dependencies]
 approx = "0.5"
-cartesius = { path = "../261212_cartesius" }
+cartesius = "0.3.10"
 
 [profile.test]
 opt-level = 2

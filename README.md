@@ -22,16 +22,17 @@ Von den normierten analogen Tiefpass-Prototypen ($\Omega_c = 1\,\text{rad/s}$) �
   - Einseitig (`VoltageSource`, $R_S = 0\,\Omega$) und beidseitig abgeschlossene (`DoublyTerminated`, $R_S, R_L$) Abzweigsynthese in **T-** (`TSeriesFirst`) und **Pi-Topologie** (`PiShuntFirst`).
   - Geschlossene $g_k$-Formeln sowie allgemeine **Darlington-/Fujisawa-Synthese** inkl. Cauer-Sperrkreise.
   - Verlustmodelle für Spulen ($R_{\text{DC}}$, $Q_L$, $C_p$) und Kondensatoren ($\text{ESR}$, $\tan\delta$, $\text{ESL}$), impedanzneutrale L-Pads, RC-Zobel-Glieder, **IEC-60063 E-Reihen** (`E6`..`E96`) sowie Lautsprecher-Schwingspulenmodelle (`SpeakerDriverLoad`, `DriverResonance::from_thiele_small`).
+  - **Automatische Schaltbild-Generierung (`schematic`):** Jedes `LcFilter` und jede `MultiWayCrossover` liefert direkt ihren ASCII-/Unicode-Schaltplan inkl. Stückliste (`to_ascii_schematic`), einen Vektor-SVG-Export (`to_svg_schematic`) sowie ein anti-aliased RGB8-Bild (`render_schematic_rgb`) zur direkten Anzeige als `cartesius::RawImage`-Kachel (`--save-svg out.svg` in den LC-Examples).
 - **AC- & Transiente Netzwerksimulation (`sim`):**
   - Zweistufiger AC-Solver (`solve_branch_from_source_hz`, `solve_branch_at_bus_hz`) mit auslöschungsfreier Vorwärtspropagation (auch exakt auf verlustfreien Cauer-Nullstellen) und rekursiver Zerlegung bis auf jedes Einzelbauteil ($V_{\text{rms}}$, $I_{\text{rms}}$, Phase, $P_{\text{loss}}$, $Q$).
   - Paralleler Mehrwege-/**3-Wege-Weichen-Simulator** (`MultiWayCrossover`, `CrossoverWay`, `Polarity`, `design_midrange_bandpass_lc`) inkl. Gesamtimpedanz, Busspannung, Verstärkerstrom, polaritätsrichtiger komplexer Summe und Tellegen-Leistungsbilanz.
   - Zeitbereichs-Stromsimulation via hermitescher Radix-2-FFT (`simulate_branch_transient`, `MultiWayCrossover::simulate_transient`, `sine_wave`, `sine_burst`, `log_chirp`).
-- **Nichtlineare Optimierung & Extremwertsuche (`fit`, Feature `fitting` via [`chifit`](../261212_chifit)):**
+- **Nichtlineare Optimierung & Extremwertsuche (`fit`, Feature `fitting` via [`chifit`](https://crates.io/crates/chifit)):**
   - Exakte 1D-Extremwertsuche in $\ln f$ mit Brent-Verfeinerung (`find_min_over_freq`, `find_max_over_freq`, `min_total_impedance`, `max_component_current`, `max_component_loss`, `sum_response_ripple`, `passband_ripple_db`).
   - 5-Parameter-Multi-Channel-Impedanzfit (Re/Im) für Lautsprecher-Treiber inkl. $1\sigma$-Fehlern & $\chi^2_\nu$ (`guess_driver_from_measurement`, `fit_driver_impedance`) sowie 2-Parameter-Zobel-Tuning (`tune_zobel`).
   - Nachoptimierung realer 3-Wege-Weichen (`optimize_crossover`, `ParamSelector::CAPACITORS_AND_RESISTORS` für E-Reihen-Retuning bei eingefrorenen Spulen, weicher Impedanz-Boden).
   - Parametrisches digitales Peaking-EQ-Fitting (`fit_parametric_eq`, bis zu 5 Sektionen).
-- **Interaktive Visualisierung in `examples/`:** 5 fertige [`cartesius`](../261212_cartesius)-Dashboards mit nativem GUI-Fenster, Browser-Export (`--browser`) und HTML-Export (`--save-html`).
+- **Interaktive Visualisierung in `examples/`:** 5 fertige [`cartesius`](https://crates.io/crates/cartesius)-Dashboards mit nativem GUI-Fenster, Browser-Export (`--browser`) und HTML-Export (`--save-html`).
 
 ---
 
@@ -61,15 +62,15 @@ In `Cargo.toml` einbinden (benötigt **Rust Edition 2024**):
 ```toml
 [dependencies]
 # Vollumfang inkl. chifit-Optimierung und Brent-Extremwertsuche:
-filter_design = { path = "../261226_filter_design" }
+filter_design = "0.2"
 
 # Minimaler Build ohne chifit (DSP, LC-Synthese & Simulation):
-# filter_design = { path = "../261226_filter_design", default-features = false }
+# filter_design = { version = "0.2", default-features = false }
 ```
 
 | Feature | Standard | Bedeutung |
 | :--- | :---: | :--- |
-| `fitting` | ja | Aktiviert das Modul `fit` und die optionale Abhängigkeit [`chifit`](../261212_chifit). |
+| `fitting` | ja | Aktiviert das Modul `fit` und die optionale Abhängigkeit [`chifit`](https://crates.io/crates/chifit). |
 
 ---
 
@@ -147,7 +148,7 @@ fn demo() -> filter_design::FilterResult<()> {
 
 ## Beispiele (`examples/`)
 
-Alle 5 Beispiele nutzen [`cartesius`](../261212_cartesius) und unterstützen drei Ausgabemodi:
+Alle 5 Beispiele nutzen [`cartesius`](https://crates.io/crates/cartesius) und unterstützen drei Ausgabemodi:
 - **Standard:** interaktives `iced`-Fenster (`cargo run --example <name>`)
 - **Browser-Export:** nicht-blockierend als HTML5/SVG öffnen (`-- --browser`)
 - **HTML-Datei speichern:** direkt auf Platte schreiben (`-- --save-html out.html`)

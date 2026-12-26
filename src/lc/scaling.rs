@@ -33,18 +33,18 @@ pub fn scale_normalized_ladder(
         let n = idx + 1;
         let branch = match st.branch {
             NormBranch::Inductor(g_l) => {
-                scale_norm_inductor(g_l, &format!("S{n}_L"), r0_ohm, band)?
+                scale_norm_inductor(g_l, &format!("S{n}_"), r0_ohm, band)?
             }
             NormBranch::Capacitor(g_c) => {
-                scale_norm_capacitor(g_c, &format!("S{n}_C"), r0_ohm, band)?
+                scale_norm_capacitor(g_c, &format!("S{n}_"), r0_ohm, band)?
             }
             NormBranch::SeriesLc { l, c } => TwoTerminal::Series(vec![
-                scale_norm_inductor(l, &format!("S{n}_TrapL"), r0_ohm, band)?,
-                scale_norm_capacitor(c, &format!("S{n}_TrapC"), r0_ohm, band)?,
+                scale_norm_inductor(l, &format!("S{n}_Trap1_"), r0_ohm, band)?,
+                scale_norm_capacitor(c, &format!("S{n}_Trap2_"), r0_ohm, band)?,
             ]),
             NormBranch::ParallelLc { l, c } => TwoTerminal::Parallel(vec![
-                scale_norm_inductor(l, &format!("S{n}_TankL"), r0_ohm, band)?,
-                scale_norm_capacitor(c, &format!("S{n}_TankC"), r0_ohm, band)?,
+                scale_norm_inductor(l, &format!("S{n}_Tank1_"), r0_ohm, band)?,
+                scale_norm_capacitor(c, &format!("S{n}_Tank2_"), r0_ohm, band)?,
             ]),
         };
 
@@ -59,26 +59,26 @@ pub fn scale_normalized_ladder(
 
 fn scale_norm_inductor(
     g_l: f64,
-    label: &str,
+    prefix: &str,
     r0: f64,
     band: FilterBand,
 ) -> FilterResult<TwoTerminal> {
     match band {
         FilterBand::Lowpass { cutoff_hz } => {
             let wc = validate_cutoff_rad(cutoff_hz)?;
-            let l = RealInductor::ideal(label, (g_l * r0) / wc)?;
+            let l = RealInductor::ideal(format!("{prefix}L"), (g_l * r0) / wc)?;
             Ok(TwoTerminal::Element(PassiveComponent::Inductor(l)))
         }
         FilterBand::Highpass { cutoff_hz } => {
             let wc = validate_cutoff_rad(cutoff_hz)?;
-            let c = RealCapacitor::ideal(label, 1.0 / (g_l * wc * r0))?;
+            let c = RealCapacitor::ideal(format!("{prefix}C"), 1.0 / (g_l * wc * r0))?;
             Ok(TwoTerminal::Element(PassiveComponent::Capacitor(c)))
         }
         FilterBand::Bandpass { low_hz, high_hz } => {
             let (w0, bw) = band_edges_to_w0_bw_rad(low_hz, high_hz)?;
             let w0_sq = w0 * w0;
-            let l = RealInductor::ideal(format!("{label}_L"), (g_l * r0) / bw)?;
-            let c = RealCapacitor::ideal(format!("{label}_C"), bw / (g_l * r0 * w0_sq))?;
+            let l = RealInductor::ideal(format!("{prefix}L"), (g_l * r0) / bw)?;
+            let c = RealCapacitor::ideal(format!("{prefix}C"), bw / (g_l * r0 * w0_sq))?;
             Ok(TwoTerminal::Series(vec![
                 TwoTerminal::Element(PassiveComponent::Inductor(l)),
                 TwoTerminal::Element(PassiveComponent::Capacitor(c)),
@@ -88,8 +88,8 @@ fn scale_norm_inductor(
             let (w0, bw) = band_edges_to_w0_bw_rad(low_hz, high_hz)?;
             let w0_sq = w0 * w0;
             // Z_BS = R0 * g_L * (B*s) / (s^2 + w0^2) = (1/(s*L) + s*C)^-1
-            let l = RealInductor::ideal(format!("{label}_L"), (g_l * bw * r0) / w0_sq)?;
-            let c = RealCapacitor::ideal(format!("{label}_C"), 1.0 / (g_l * bw * r0))?;
+            let l = RealInductor::ideal(format!("{prefix}L"), (g_l * bw * r0) / w0_sq)?;
+            let c = RealCapacitor::ideal(format!("{prefix}C"), 1.0 / (g_l * bw * r0))?;
             Ok(TwoTerminal::Parallel(vec![
                 TwoTerminal::Element(PassiveComponent::Inductor(l)),
                 TwoTerminal::Element(PassiveComponent::Capacitor(c)),
@@ -103,26 +103,26 @@ fn scale_norm_inductor(
 
 fn scale_norm_capacitor(
     g_c: f64,
-    label: &str,
+    prefix: &str,
     r0: f64,
     band: FilterBand,
 ) -> FilterResult<TwoTerminal> {
     match band {
         FilterBand::Lowpass { cutoff_hz } => {
             let wc = validate_cutoff_rad(cutoff_hz)?;
-            let c = RealCapacitor::ideal(label, g_c / (wc * r0))?;
+            let c = RealCapacitor::ideal(format!("{prefix}C"), g_c / (wc * r0))?;
             Ok(TwoTerminal::Element(PassiveComponent::Capacitor(c)))
         }
         FilterBand::Highpass { cutoff_hz } => {
             let wc = validate_cutoff_rad(cutoff_hz)?;
-            let l = RealInductor::ideal(label, r0 / (g_c * wc))?;
+            let l = RealInductor::ideal(format!("{prefix}L"), r0 / (g_c * wc))?;
             Ok(TwoTerminal::Element(PassiveComponent::Inductor(l)))
         }
         FilterBand::Bandpass { low_hz, high_hz } => {
             let (w0, bw) = band_edges_to_w0_bw_rad(low_hz, high_hz)?;
             let w0_sq = w0 * w0;
-            let c = RealCapacitor::ideal(format!("{label}_C"), g_c / (r0 * bw))?;
-            let l = RealInductor::ideal(format!("{label}_L"), (r0 * bw) / (g_c * w0_sq))?;
+            let c = RealCapacitor::ideal(format!("{prefix}C"), g_c / (r0 * bw))?;
+            let l = RealInductor::ideal(format!("{prefix}L"), (r0 * bw) / (g_c * w0_sq))?;
             Ok(TwoTerminal::Parallel(vec![
                 TwoTerminal::Element(PassiveComponent::Capacitor(c)),
                 TwoTerminal::Element(PassiveComponent::Inductor(l)),
@@ -132,8 +132,8 @@ fn scale_norm_capacitor(
             let (w0, bw) = band_edges_to_w0_bw_rad(low_hz, high_hz)?;
             let w0_sq = w0 * w0;
             // Y_BS = (g_C / R0) * (B*s) / (s^2 + w0^2) = (s*L + 1/(s*C))^-1
-            let c = RealCapacitor::ideal(format!("{label}_C"), (g_c * bw) / (r0 * w0_sq))?;
-            let l = RealInductor::ideal(format!("{label}_L"), r0 / (g_c * bw))?;
+            let c = RealCapacitor::ideal(format!("{prefix}C"), (g_c * bw) / (r0 * w0_sq))?;
+            let l = RealInductor::ideal(format!("{prefix}L"), r0 / (g_c * bw))?;
             Ok(TwoTerminal::Series(vec![
                 TwoTerminal::Element(PassiveComponent::Capacitor(c)),
                 TwoTerminal::Element(PassiveComponent::Inductor(l)),

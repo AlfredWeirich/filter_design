@@ -5,6 +5,7 @@ pub mod components;
 pub mod eseries;
 pub mod load;
 pub mod scaling;
+pub mod schematic;
 pub mod synthesis;
 pub mod topology;
 
@@ -12,6 +13,10 @@ pub use components::{LPadAttenuator, PassiveComponent, RealCapacitor, RealInduct
 pub use eseries::ESeries;
 pub use load::{DriverResonance, LoadModel, SpeakerDriverLoad};
 pub use scaling::scale_normalized_ladder;
+pub use schematic::{
+    crossover_render_schematic_rgb, crossover_to_ascii_schematic, crossover_to_svg_schematic,
+    format_si, lc_render_schematic_rgb, lc_to_ascii_schematic, lc_to_svg_schematic,
+};
 pub use synthesis::{NormBranch, NormLadderStage, synthesize_normalized_lowpass};
 pub use topology::{LcTopology, StagePlacement, TerminationSpec};
 
@@ -229,6 +234,27 @@ impl LcFilter {
         v_source_rms: Complex64,
     ) -> FilterResult<crate::sim::BranchAcSnapshot> {
         crate::sim::solve_branch_from_source_hz(self, freq_hz, v_source_rms)
+    }
+
+    /// Erzeugt einen mehrzeiligen Unicode-/ASCII-Schaltplan inklusive Stückliste (BOM).
+    pub fn to_ascii_schematic(&self) -> String {
+        schematic::lc_to_ascii_schematic(self)
+    }
+
+    /// Rendert dieses Filter als eigenständigen Vektor-SVG-Schaltplan.
+    pub fn to_svg_schematic(&self, dark_theme: bool) -> String {
+        schematic::lc_to_svg_schematic(self, dark_theme)
+    }
+
+    /// Rendert dieses Filter als anti-aliased RGB8-Bild (`width * height * 3` Bytes)
+    /// zur direkten Anzeige als `cartesius::RawImage`-Kachel.
+    pub fn render_schematic_rgb(
+        &self,
+        width: u32,
+        height: u32,
+        dark_theme: bool,
+    ) -> FilterResult<Vec<u8>> {
+        schematic::lc_render_schematic_rgb(self, width, height, dark_theme)
     }
 
     /// Hängt ein impedanzneutrales L-Pad zur Pegelabsenkung unmittelbar vor die Last an.

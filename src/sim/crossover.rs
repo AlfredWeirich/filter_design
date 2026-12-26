@@ -298,6 +298,27 @@ impl MultiWayCrossover {
             snapshots,
         })
     }
+
+    /// Erzeugt einen mehrzeiligen Unicode-/ASCII-Schaltplan aller parallelen Weichenzweige inkl. Stückliste.
+    pub fn to_ascii_schematic(&self) -> String {
+        crate::lc::schematic::crossover_to_ascii_schematic(self)
+    }
+
+    /// Rendert die komplette parallele Mehrwege-Weiche als eigenständigen Vektor-SVG-Schaltplan.
+    pub fn to_svg_schematic(&self, dark_theme: bool) -> String {
+        crate::lc::schematic::crossover_to_svg_schematic(self, dark_theme)
+    }
+
+    /// Rendert die komplette parallele Mehrwege-Weiche als anti-aliased RGB8-Bild
+    /// (`width * height * 3` Bytes) zur direkten Anzeige als `cartesius::RawImage`-Kachel.
+    pub fn render_schematic_rgb(
+        &self,
+        width: u32,
+        height: u32,
+        dark_theme: bool,
+    ) -> FilterResult<Vec<u8>> {
+        crate::lc::schematic::crossover_render_schematic_rgb(self, width, height, dark_theme)
+    }
 }
 
 /// Systemweiter AC-Zustand einer Mehrwege-Weiche bei einer einzelnen Frequenz.

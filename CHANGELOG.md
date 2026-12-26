@@ -5,6 +5,17 @@ Alle wesentlichen Änderungen an `filter_design` werden in dieser Datei dokument
 Das Format folgt [Keep a Changelog](https://keepachangelog.com/de/1.1.0/),
 und die Versionierung richtet sich nach [Semantic Versioning](https://semver.org/lang/de/).
 
+## [Unreleased]
+
+### Hinzugefügt
+- **Automatische Schaltbild-Generierung (`src/lc/schematic.rs`):**
+  - `to_ascii_schematic()`, `to_svg_schematic(dark_theme)` und `render_schematic_rgb(width, height, dark_theme)` direkt auf `LcFilter` und `MultiWayCrossover` (L-Glied-Gruppierung, Spulen-/Kondensator-/Widerstands-/Masse-/Lautsprechersymbole, Stückliste mit Verlustparametern, Anti-Aliased RGB8-Software-Rasterizer inkl. 5×7-Bitmap-Schrift mit `Ω`, `µ`, `°`, `±`, `−` und Umlauten).
+  - `format_si(val, unit)` auf Crate-Root re-exportiert.
+  - Examples `03`, `04` und `05` auf 2×3-`MultiChart`-Dashboards erweitert: eingebettetes Schaltbild als `cartesius::RawImage`-Kachel, ASCII-Schaltplan im Terminal, optionaler `--save-svg <pfad>`-Export; in Example `03` zusätzlich entfalteter Phasengang, in Example `04` zusätzlich transiente 450-Hz-Burst-Ströme (`simulate_transient`).
+
+### Behoben
+- **Physikalisch konsistente Bauteil-Labels nach Frequenztransformation (`src/lc/scaling.rs`):** Bei `Highpass`, `Bandpass` und `Bandstop` tragen Induktivitäten nun stets das Suffix `L` und Kapazitäten stets `C` (z. B. `S1_C`, `S2_L` beim Hochpass statt `S1_L`, `S2_C`); Cauer-Sperr-/Parallelsperrkreise nutzen `S{n}_Trap1_/Trap2_` bzw. `S{n}_Tank1_/Tank2_`.
+
 ## [0.2.0] - 2026-12-26
 
 ### Hinzugefügt
