@@ -1,5 +1,8 @@
 # filter_design
 
+![Filter Design Dashboard](assets/Filter.png)
+<br/><sub><em>(created with Cartesius and Chifit)</em></sub>
+
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#lizenz)
 
