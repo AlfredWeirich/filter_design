@@ -34,7 +34,7 @@ Von den normierten analogen Tiefpass-Prototypen (Ω<sub>c</sub> = 1 rad/s) über
   - 5-Parameter-Multi-Channel-Impedanzfit (Re/Im) für Lautsprecher-Treiber inkl. 1σ-Fehlern & χ<sup>2</sup><sub>ν</sub> (`guess_driver_from_measurement`, `fit_driver_impedance`) sowie 2-Parameter-Zobel-Tuning (`tune_zobel`).
   - Nachoptimierung realer 3-Wege-Weichen (`optimize_crossover`, `ParamSelector::CAPACITORS_AND_RESISTORS` für E-Reihen-Retuning bei eingefrorenen Spulen, weicher Impedanz-Boden).
   - Parametrisches digitales Peaking-EQ-Fitting (`fit_parametric_eq`, bis zu 5 Sektionen).
-- **Interaktive Visualisierung in `examples/`:** 6 fertige [`cartesius`](https://crates.io/crates/cartesius)-Dashboards mit nativem GUI-Fenster, Browser-Export (`--browser`), HTML-Export (`--save-html`) und SVG-Schaltplan (`--save-svg`).
+- **Interaktive Visualisierung in `examples/`:** 7 fertige [`cartesius`](https://crates.io/crates/cartesius)-Dashboards mit nativem GUI-Fenster, Browser-Export (`--browser`), HTML-Export (`--save-html`) und SVG-Schaltplan (`--save-svg`).
 
 ---
 
@@ -150,7 +150,7 @@ fn demo() -> filter_design::FilterResult<()> {
 
 ## Beispiele (`examples/`)
 
-Alle 6 Beispiele nutzen [`cartesius`](https://crates.io/crates/cartesius) und unterstützen drei Ausgabemodi (LC-Beispiele zusätzlich `-- --save-svg out.svg`):
+Alle 7 Beispiele nutzen [`cartesius`](https://crates.io/crates/cartesius) und unterstützen drei Ausgabemodi (LC-Beispiele zusätzlich `-- --save-svg out.svg`):
 - **Standard:** interaktives `iced`-Fenster (`cargo run --example <name>`)
 - **Browser-Export:** nicht-blockierend als HTML5/SVG öffnen (`-- --browser`)
 - **HTML-Datei speichern:** direkt auf Platte schreiben (`-- --save-html out.html`)
@@ -160,13 +160,14 @@ Alle 6 Beispiele nutzen [`cartesius`](https://crates.io/crates/cartesius) und un
 | `01_prototype_comparison` | Vergleich aller 6 Filterfamilien (N = 4, f<sub>c</sub> = 1 kHz): Betrag, entfaltete Phase, Gruppenlaufzeit und normierte Sprungantwort. |
 | `02_band_transforms_and_filtfilt` | Automatischer Maskenentwurf (`*ord`) für LP, HP, BP, BS sowie EKG-Testsignal mit `StreamingSos` vs. nullphasigem `filtfilt`. |
 | `03_lc_losses_and_eseries` | 50-Ω-Chebyshev-I-LC-Bandpass: Ideal vs. E24-Normwerte vs. reale Verluste (S<sub>21</sub>, Durchlass-Zoom, \|Z<sub>in</sub>\|/S<sub>11</sub>, Bauteilverluste). |
-| `04_three_way_speaker_crossover` | Reale 3-Wege-LR4-Lautsprecherweiche (450 Hz / 3,5 kHz, 20 V<sub>rms</sub>): Pegel/Summe, Verstärker- & Zweigströme, interne Bauteilströme mit Spitzenmarkern, \|Z<sub>in</sub>\| & Verlustleistung. |
+| `04_fourth_order_three_way_speaker_crossover` | Reale 3-Wege-LR4-Lautsprecherweiche (450 Hz / 3,5 kHz, 20 V<sub>rms</sub>): Pegel/Summe, Verstärker- & Zweigströme, interne Bauteilströme mit Spitzenmarkern, \|Z<sub>in</sub>\| & Verlustleistung. |
 | `05_chifit_driver_and_crossover_opt` *(Feature `fitting`)* | 5-Parameter-Treiber-Impedanzfit (±1σ), Nyquist-Zobel-Kompensation sowie 3-Wege-L/C-Nachoptimierung ab E12-Startwerten Vorher vs. Nachher. |
 | `06_third_order_crossover` | Reale 3-Wege-Butterworth-Weiche **3. Ordnung** (18 dB/Okt., E24 T-Topologie `L–C–L` / `C–L–C`, 500 Hz / 3,2 kHz): Schaltbild, verpolter Mitteltöner (Standard) vs. unverpolt, 90°-Phasenquadratur, T-Glied-Ströme (`S1` vs. `S2` vs. `S3`), \|Z<sub>in</sub>\| & Verluste. |
+| `07_second_order_crossover` | Reale 3-Wege-LR2-Weiche **2. Ordnung** (12 dB/Okt., E24 L-Topologie `L–C` / `C–L`, 500 Hz / 3,2 kHz): Schaltbild mit zwingend verpoltem Mitteltöner (180°-Gegenphase), Summenvergleich (verpolt vs. tiefe Auslöschung), 0°-Phasenabgleich, L-Glied-Ströme, \|Z<sub>in</sub>\| & Verluste. |
 
 ```bash
-cargo run --example 04_three_way_speaker_crossover
-cargo run --example 04_three_way_speaker_crossover -- --browser
+cargo run --example 04_fourth_order_three_way_speaker_crossover
+cargo run --example 04_fourth_order_three_way_speaker_crossover -- --browser
 cargo run --example 05_chifit_driver_and_crossover_opt -- --save-html /tmp/opt.html
 ```
 

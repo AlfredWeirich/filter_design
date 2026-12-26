@@ -10,10 +10,10 @@
 //! 6. Transiente Zeitbereichs-Ströme (`450 Hz`-Sinus-Burst via FFT-Simulation)
 //!
 //! Aufruf:
-//! - Interaktives Fenster: `cargo run --example 04_three_way_speaker_crossover`
-//! - Browser-Export:       `cargo run --example 04_three_way_speaker_crossover -- --browser`
-//! - HTML-Datei speichern: `cargo run --example 04_three_way_speaker_crossover -- --save-html out.html`
-//! - SVG-Schaltplan:       `cargo run --example 04_three_way_speaker_crossover -- --save-svg out.svg`
+//! - Interaktives Fenster: `cargo run --example 04_fourth_order_three_way_speaker_crossover`
+//! - Browser-Export:       `cargo run --example 04_fourth_order_three_way_speaker_crossover -- --browser`
+//! - HTML-Datei speichern: `cargo run --example 04_fourth_order_three_way_speaker_crossover -- --save-html out.html`
+//! - SVG-Schaltplan:       `cargo run --example 04_fourth_order_three_way_speaker_crossover -- --save-svg out.svg`
 
 use std::error::Error;
 
