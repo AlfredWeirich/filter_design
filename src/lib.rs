@@ -1,4 +1,5 @@
-//! Entwurf, Analyse, Simulation und Optimierung digitaler IIR-Filter und realer passiver LC-Filter.
+//! Entwurf, Analyse, Simulation und Optimierung analoger Filter, digitaler IIR-/FIR-Filter
+//! und realer passiver LC-Filter.
 //!
 //! # Module (Phase 1 bis 8)
 //! * [`error`]: Domänenspezifische Fehlertypen ([`FilterError`], [`FilterResult`]) auf Basis von `thiserror`.
@@ -7,7 +8,7 @@
 //! * [`prototypes`]: Normierte analoge Tiefpass-Prototypen (Butterworth, Chebyshev I/II, Elliptisch/Cauer, Bessel-Thomson, Linkwitz-Riley).
 //! * [`transform`]: Analoge Frequenztransformationen (`LP`, `HP`, `BP`, `BS`) und Allpass-Phasenkorrekturglieder.
 //! * [`order`]: Automatische Filterordnungsbestimmung (`buttord`, `cheb1ord`, `cheb2ord`, `ellipord`) analog und digital (vorgewarpt).
-//! * [`digital`]: Bilineare Transformation, `zpk2sos`, [`SosFilter`], [`StreamingSos`] (*Direct Form II Transposed*) und nullphasiges `filtfilt`.
+//! * [`digital`]: Digitale IIR-Filter (bilineare Transformation, `zpk2sos`, [`SosFilter`], [`StreamingSos`], `filtfilt`) und linearphasige FIR-Filter ([`FirFilter`], [`FirWindow`], [`kaiserord`], [`StreamingFir`]).
 //! * [`lc`]: Passive LC-Abzweigsynthese (`VoltageSource` & `DoublyTerminated`), Darlington-/Fujisawa-Synthese, reale Bauteilverluste, E-Reihen und Treiber-Lastmodelle.
 //! * [`sim`]: Zweistufiger AC-Netzwerk-Solver, parallele 3-Wege-Lautsprecherweichen-Simulation und FFT-basierte transiente Stromsimulation.
 //! * `fit` (Feature `fitting`): `chifit`-basierte Extremwertsuche, Treiber-Identifikation, Weichen-Nachoptimierung und EQ-Fitting.
@@ -82,8 +83,9 @@ pub mod transform;
 pub mod zpk;
 
 pub use digital::{
-    Biquad, FiltfiltScratch, SosFilter, StreamingSos, bilinear_zpk, design_digital_allpass_1st_zpk,
-    design_digital_zpk, zpk2sos,
+    Biquad, FiltfiltScratch, FirFilter, FirWindow, KaiserOrderEstimate, SosFilter, StreamingFir,
+    StreamingSos, bilinear_zpk, design_digital_allpass_1st_zpk, design_digital_zpk, kaiserord,
+    zpk2sos,
 };
 pub use error::{FilterError, FilterResult};
 #[cfg(feature = "fitting")]

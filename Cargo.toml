@@ -4,12 +4,12 @@ version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Alfred Weirich"]
-description = "Digital IIR (SOS, filtfilt) and real passive LC filter design, 3-way loudspeaker crossover current/loss simulation, schematics, and chifit optimization."
+description = "Analog, digital IIR/FIR (SOS, filtfilt, windowed-sinc/Kaiser), and real passive LC filter design, 3-way crossover simulation, schematics, and chifit optimization."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/AlfredWeirich/filter_design"
 documentation = "https://docs.rs/filter_design"
 readme = "README.md"
-keywords = ["dsp", "filter", "iir", "lc-filter", "crossover"]
+keywords = ["dsp", "filter", "iir", "fir", "lc-filter"]
 categories = ["science", "multimedia::audio", "simulation", "mathematics", "algorithms"]
 exclude = [".github/*", ".tokensave/", "assets/*", "run_examples.sh"]
 

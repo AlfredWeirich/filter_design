@@ -5,11 +5,15 @@ Alle wesentlichen Änderungen an `filter_design` werden in dieser Datei dokument
 ## [0.2.0] - 2026-12-26
 
 ### Hinzugefügt
+- **Linearphasige digitale FIR-Filter (`src/digital/fir.rs`):**
+  - `FirWindow` (`Rectangular`, `Hann`, `Hamming`, `Blackman`, `BlackmanHarris`, `Kaiser { beta }`) inkl. präziser `I_0`-Besselfunktion.
+  - `KaiserOrderEstimate`, `kaiserord`, `FirFilter` (Windowed-Sinc für `LP`, `HP`, `BP`, `BS` mit Typ-I-Prüfung, `design_kaiser`, `design_from_mask`, `filter_causal`, `filter_zero_phase` ohne Betragsquadrierung `|H|²`, konstante Gruppenlaufzeit) sowie Ringpuffer-basiertes `StreamingFir`.
+  - Beispiel `examples/08_fir_windowed_sinc.rs`: 2×2-`cartesius`-Dashboard (Fenstervergleich, Kaiser-Maskenentwurf LP/HP/BP/BS @ 60 dB, Gruppenlaufzeit FIR vs. elliptisches IIR, Zeitbereichs-Pulsvergleich).
 - **Automatische Schaltbild-Generierung (`src/lc/schematic.rs`):**
   - `to_ascii_schematic()`, `to_svg_schematic(dark_theme)` und `render_schematic_rgb(width, height, dark_theme)` direkt auf `LcFilter` und `MultiWayCrossover` (L-Glied-Gruppierung, Spulen-/Kondensator-/Widerstands-/Masse-/Lautsprechersymbole inkl. Polaritätsanzeige, Stückliste mit Verlustparametern, Anti-Aliased RGB8-Software-Rasterizer inkl. 5×7-Bitmap-Schrift mit `Ω`, `µ`, `°`, `±`, `−` und Umlauten).
   - `format_si(val, unit)` auf Crate-Root re-exportiert.
 - **Phase 8 – Visualisierung mit `cartesius` (`0.3.10`) & Dokumentation:**
-  - 7 interaktive Beispielprogramme in `examples/` (jeweils mit GUI via `cartesius::run_static`, `--browser`-Export und `--save-html <pfad>`, sowie `--save-svg <pfad>` in `03`..`07`):
+  - 8 interaktive Beispielprogramme in `examples/` (jeweils mit GUI via `cartesius::run_static`, `--browser`-Export und `--save-html <pfad>`, sowie `--save-svg <pfad>` in `03`..`07`):
     - `01_prototype_comparison.rs`: Vergleich aller 6 Filterfamilien (Betrag, Phase, Gruppenlaufzeit, normierte Sprungantwort).
     - `02_band_transforms_and_filtfilt.rs`: Automatischer Maskenentwurf (`*ord`) für LP/HP/BP/BS sowie EKG-Testsignal (`StreamingSos` vs. nullphasiges `filtfilt`).
     - `03_lc_losses_and_eseries.rs`: 2×3-Dashboard eines 50-Ω-Chebyshev-I-LC-Bandpasses (Schaltbild als `RawImage`, Ideal vs. E24 vs. reale Verluste, entfaltete Phase, Dual-Y |Z<sub>in</sub>|/S<sub>11</sub>, thermische Bauteilverluste).

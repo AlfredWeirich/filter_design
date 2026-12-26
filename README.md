@@ -8,7 +8,7 @@
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#lizenz)
 
-Entwurf, Analyse, Simulation und nichtlineare Optimierung **digitaler IIR-Filter** und **realer verlustbehafteter passiver LC-Filter** in reinem, sicherem Rust – ohne C-/Fortran-Abhängigkeiten.
+Entwurf, Analyse, Simulation und nichtlineare Optimierung **analoger Filter**, **digitaler IIR- und FIR-Filter** sowie **realer verlustbehafteter passiver LC-Filter** in reinem, sicherem Rust – ohne C-/Fortran-Abhängigkeiten.
 
 Von den normierten analogen Tiefpass-Prototypen (Ω<sub>c</sub> = 1 rad/s) über die bilineare SOS-Pipeline bis hin zur realen **3-Wege-Lautsprecher-Frequenzweiche** inklusive Bauteilströmen, Verlustleistungen, Treiber-Identifikation (`chifit`) und interaktiven `cartesius`-Dashboards.
 
@@ -20,7 +20,7 @@ Von den normierten analogen Tiefpass-Prototypen (Ω<sub>c</sub> = 1 rad/s) über
 - [Installation & Feature-Flags](#installation--feature-flags)
 - [Nutzungsanleitung](#nutzungsanleitung)
   - [1. Analoge Filter, Familien & automatische Ordnungsbestimmung (`*ord`)](#1-analoge-filter-familien--automatische-ordnungsbestimmung-ord)
-  - [2. Digitale IIR-Filter (`SosFilter`, Echtzeit-`StreamingSos` & `filtfilt`)](#2-digitale-iir-filter-sosfilter-echtzeit-streamingsos--filtfilt)
+  - [2. Digitale Filter (IIR `SosFilter`/`filtfilt` & linearphasige FIR `FirFilter`)](#2-digitale-filter-iir-sosfilterfiltfilt--linearphasige-fir-firfilter)
   - [3. Reale passive LC-Filter (`LcFilter`, E-Reihen, Verluste & S-Parameter)](#3-reale-passive-lc-filter-lcfilter-e-reihen-verluste--s-parameter)
   - [4. Schaltbilder & Stückliste (`to_ascii_schematic`, SVG & `cartesius`)](#4-schaltbilder--stückliste-to_ascii_schematic-svg--cartesius)
   - [5. Reale 3-Wege-Lautsprecher-Frequenzweiche (AC- & Zeitbereich)](#5-reale-3-wege-lautsprecher-frequenzweiche-ac---zeitbereich)
@@ -39,6 +39,7 @@ Von den normierten analogen Tiefpass-Prototypen (Ω<sub>c</sub> = 1 rad/s) über
 - **Alle Frequenzbänder:** Tiefpass (`LP`), Hochpass (`HP`), Bandpass (`BP`), Bandsperre/Notch (`BS`) sowie Allpass 1. und 2. Ordnung.
 - **Automatische Ordnungsbestimmung (`*ord`):** `buttord`, `cheb1ord`, `cheb2ord`, `ellipord` für analoge und vorgewarpte digitale Toleranzmasken.
 - **Digitale IIR-Pipeline:** Bilineare Transformation, `zpk2sos` mit Pol-Nullstellen-Paarung und Gain-Verteilung, `Biquad`, `SosFilter`, kausales Echtzeit-`StreamingSos` (*Direct Form II Transposed*) sowie allokationsarmes, nullphasiges `filtfilt` (`FiltfiltScratch`).
+- **Linearphasige digitale FIR-Filter (`digital::fir`):** Windowed-Sinc-Synthese (`FirFilter`) für `LP`, `HP`, `BP`, `BS` mit 6 Fenstern (`Rectangular`, `Hann`, `Hamming`, `Blackman`, `BlackmanHarris`, `Kaiser`), automatische Ordnungsabschätzung (`kaiserord`, `design_from_mask`), Echtzeit-Ringpuffer (`StreamingFir`) sowie nullphasige Offline-Filterung (`filter_zero_phase`) ohne Betragsquadrierung `|H|²`.
 - **Reale passive LC-Filter:**
   - Einseitig (`VoltageSource`, R<sub>S</sub> = 0 Ω) und beidseitig abgeschlossene (`DoublyTerminated`, R<sub>S</sub>, R<sub>L</sub>) Abzweigsynthese in **T-** (`TSeriesFirst`) und **Pi-Topologie** (`PiShuntFirst`).
   - Geschlossene g<sub>k</sub>-Formeln sowie allgemeine **Darlington-/Fujisawa-Synthese** inkl. Cauer-Sperrkreise.
@@ -53,7 +54,7 @@ Von den normierten analogen Tiefpass-Prototypen (Ω<sub>c</sub> = 1 rad/s) über
   - 5-Parameter-Multi-Channel-Impedanzfit (Re/Im) für Lautsprecher-Treiber inkl. 1σ-Fehlern & χ<sup>2</sup><sub>ν</sub> (`guess_driver_from_measurement`, `fit_driver_impedance`) sowie 2-Parameter-Zobel-Tuning (`tune_zobel`).
   - Nachoptimierung realer 3-Wege-Weichen (`optimize_crossover`, `ParamSelector::CAPACITORS_AND_RESISTORS` für E-Reihen-Retuning bei eingefrorenen Spulen, weicher Impedanz-Boden).
   - Parametrisches digitales Peaking-EQ-Fitting (`fit_parametric_eq`, bis zu 5 Sektionen).
-- **Interaktive Visualisierung in `examples/`:** 7 fertige [`cartesius`](https://crates.io/crates/cartesius)-Dashboards mit nativem GUI-Fenster, Browser-Export (`--browser`), HTML-Export (`--save-html`) und SVG-Schaltplan (`--save-svg`).
+- **Interaktive Visualisierung in `examples/`:** 8 fertige [`cartesius`](https://crates.io/crates/cartesius)-Dashboards mit nativem GUI-Fenster, Browser-Export (`--browser`), HTML-Export (`--save-html`) und SVG-Schaltplan (`--save-svg`).
 
 ---
 
@@ -64,7 +65,10 @@ flowchart TD
     Spec["Spezifikation (Ordnung N oder Toleranzmaske *ord)"] --> Proto["Analoge Prototypen (Ωc = 1 rad/s)<br/>Butterworth | Chebyshev I/II | Elliptisch | Bessel | Linkwitz-Riley"]
     Proto --> Transform["Frequenztransformation<br/>LP | HP | BP | BS | Allpass"]
     Transform --> Bilinear["Bilineare Transformation → zpk2sos"]
-    Bilinear --> Digital["Digitale Verarbeitung<br/>StreamingSos (DF-II-T) & filtfilt"]
+    Bilinear --> Digital["Digitale IIR-Verarbeitung<br/>StreamingSos (DF-II-T) & filtfilt"]
+
+    Spec --> Fir["Linearphasige FIR-Filter<br/>Windowed-Sinc, Kaiser (kaiserord)<br/>StreamingFir & filter_zero_phase"]
+    Fir --> Examples
 
     Proto --> LcSynth["LC-Synthese (g_k & Darlington/Fujisawa)<br/>VoltageSource & DoublyTerminated"]
     LcSynth --> RealLc["Skalierung, E6..E96, Verluste,<br/>L-Pad, Zobel & SpeakerDriverLoad"]
@@ -181,7 +185,9 @@ Analog zu `ellipord` stehen `buttord`, `cheb1ord`, `cheb2ord` sowie das allgemei
 
 ---
 
-### 2. Digitale IIR-Filter (`SosFilter`, Echtzeit-`StreamingSos` & `filtfilt`)
+### 2. Digitale Filter (IIR `SosFilter`/`filtfilt` & linearphasige FIR `FirFilter`)
+
+#### 2.1 IIR-Filter (`SosFilter`, Echtzeit-`StreamingSos` & `filtfilt`)
 
 Digitale Filter werden intern über die bilineare Transformation und `zpk2sos` in kaskadierte Biquads (*Second-Order Sections*) zerlegt, sodass auch hohe Ordnungen und schmale Bandpässe numerisch stabil bleiben.
 
@@ -251,6 +257,70 @@ fn main() -> FilterResult<()> {
 > **Wichtige Hinweise zu `filtfilt`:**
 > - Die Signallänge muss mindestens `sos.default_padlen() + 1` Samples betragen (`default_padlen = 3 * (2 * num_sections + 1)`), sonst liefert die Funktion `FilterError::SignalTooShort`.
 > - Durch Vorwärts- und Rückwärtsdurchlauf wird der Betragsgang quadriert (`|H|²`, doppelte Flankensteilheit, keine Phasenverschiebung).
+
+#### 2.2 Linearphasige FIR-Filter (`FirFilter`, `FirWindow`, `kaiserord` & `StreamingFir`)
+
+Wenn eine **exakt konstante Gruppenlaufzeit** (lineare Phase) ohne Überschwinger-Asymmetrie oder eine garantiert bedingungslose Stabilität gefragt ist, eignen sich die nicht-rekursiven FIR-Filter in `digital::fir`:
+
+```rust
+use core::f64::consts::TAU;
+use filter_design::{
+    BandEdgesSpec, FilterBand, FilterMaskSpec, FilterResult, FirFilter, FirWindow, kaiserord,
+};
+
+fn main() -> FilterResult<()> {
+    let fs = 48_000.0;
+
+    // 1. Direkter Windowed-Sinc-Entwurf (z. B. Blackman, 81 Taps LP @ 2,5 kHz).
+    let lp = FirFilter::design(
+        81,
+        FilterBand::Lowpass { cutoff_hz: 2_500.0 },
+        fs,
+        FirWindow::Blackman,
+    )?;
+    assert!(lp.is_linear_phase());
+    assert_eq!(lp.linear_phase_delay_samples(), Some(40.0));
+    println!(
+        "FIR LP: {} Taps | |H(0 Hz)| = {:.2} dB | |H(8 kHz)| = {:.1} dB",
+        lp.num_taps(),
+        lp.magnitude_db_at(0.0, fs)?,
+        lp.magnitude_db_at(8_000.0, fs)?,
+    );
+
+    // 2. Automatische Ordnungs- und β-Schätzung (kaiserord) & Maskenentwurf:
+    let est = kaiserord(60.0, 1_500.0, fs)?;
+    println!("kaiserord(60 dB, 1.5 kHz): {} Taps, β = {:.2}", est.num_taps, est.beta);
+
+    let spec = FilterMaskSpec {
+        edges: BandEdgesSpec::Lowpass {
+            pass_hz: 1_500.0,
+            stop_hz: 3_000.0,
+        },
+        gpass_db: 0.5,
+        gstop_db: 60.0,
+        sample_rate_hz: Some(fs),
+    };
+    let (_k_est, fir_bp) = FirFilter::design_from_mask(&spec)?;
+
+    // 3. Kausales Echtzeit-Streaming (Ringpuffer) & nullphasiges filter_zero_phase:
+    let signal: Vec<f64> = (0..320)
+        .map(|n| {
+            let t = (n as f64) / fs;
+            (TAU * 400.0 * t).sin() + 0.4 * (TAU * 12_000.0 * t).sin()
+        })
+        .collect();
+    let mut stream = fir_bp.streaming();
+    let mut causal_out = vec![0.0; signal.len()];
+    stream.process_into(&signal, &mut causal_out)?;
+
+    // Exakte Nullphase OHNE Betragsquadrierung (im Gegensatz zu IIR-filtfilt):
+    let zero_phase = fir_bp.filter_zero_phase(&signal)?;
+    assert_eq!(zero_phase.len(), signal.len());
+    Ok(())
+}
+```
+
+> **Hinweis zu Hochpass / Bandsperre:** Für `FilterBand::Highpass` und `FilterBand::Bandstop` verlangt `FirFilter::design` eine **ungerade** Tap-Zahl (Typ-I-Linearphase), damit die Verstärkung bei Nyquist nicht auf `0` gezwungen wird. `design_kaiser` und `design_from_mask` runden automatisch auf eine ungerade Tap-Zahl auf.
 
 ---
 
@@ -658,7 +728,7 @@ Weitere zentrale Varianten sind u. a. `InvalidOrder`, `InvalidSampleRate`, `Inva
 
 ## Beispiele (`examples/`)
 
-Alle 7 Beispiele nutzen [`cartesius`](https://crates.io/crates/cartesius) und unterstützen drei Ausgabemodi (LC-Beispiele zusätzlich `-- --save-svg out.svg`):
+Alle 8 Beispiele nutzen [`cartesius`](https://crates.io/crates/cartesius) und unterstützen drei Ausgabemodi (LC-Beispiele zusätzlich `-- --save-svg out.svg`):
 - **Standard:** interaktives `iced`-Fenster (`cargo run --example <name>`)
 - **Browser-Export:** nicht-blockierend als HTML5/SVG öffnen (`-- --browser`)
 - **HTML-Datei speichern:** direkt auf Platte schreiben (`-- --save-html out.html`)
@@ -672,6 +742,7 @@ Alle 7 Beispiele nutzen [`cartesius`](https://crates.io/crates/cartesius) und un
 | `05_chifit_driver_and_crossover_opt` *(Feature `fitting`)* | 5-Parameter-Treiber-Impedanzfit (±1σ), Nyquist-Zobel-Kompensation sowie 3-Wege-L/C-Nachoptimierung ab E12-Startwerten Vorher vs. Nachher. |
 | `06_third_order_crossover` | Reale 3-Wege-Butterworth-Weiche **3. Ordnung** (18 dB/Okt., E24 T-Topologie `L–C–L` / `C–L–C`, 500 Hz / 3,2 kHz): Schaltbild, verpolter Mitteltöner (Standard) vs. unverpolt, 90°-Phasenquadratur, T-Glied-Ströme (`S1` vs. `S2` vs. `S3`), \|Z<sub>in</sub>\| & Verluste. |
 | `07_second_order_crossover` | Reale 3-Wege-LR2-Weiche **2. Ordnung** (12 dB/Okt., E24 L-Topologie `L–C` / `C–L`, 500 Hz / 3,2 kHz): Schaltbild mit zwingend verpoltem Mitteltöner (180°-Gegenphase), Summenvergleich (verpolt vs. tiefe Auslöschung), 0°-Phasenabgleich, L-Glied-Ströme, \|Z<sub>in</sub>\| & Verluste. |
+| `08_fir_windowed_sinc` | Linearphasige **FIR-Filter** (48 kHz): Fenstervergleich (Rectangular bis Kaiser/Blackman-Harris), automatischer Kaiser-Maskenentwurf (LP/HP/BP/BS @ 60 dB), Gruppenlaufzeit FIR vs. elliptisches IIR sowie Zeitbereichs-Pulsvergleich (`StreamingFir`, `filter_zero_phase`, IIR). |
 
 ```bash
 cargo run --example 04_fourth_order_three_way_speaker_crossover
@@ -691,7 +762,7 @@ cargo run --example 05_chifit_driver_and_crossover_opt -- --save-html /tmp/opt.h
 | `prototypes` | Normierte Tiefpass-Prototypen für alle 6 Filterfamilien. |
 | `transform` | Analoge Frequenztransformationen (`lp2lp`, `lp2hp`, `lp2bp`, `lp2bs`) & Allpass 1./2. Ordnung. |
 | `order` | Automatische Ordnungsbestimmung (`buttord`, `cheb1ord`, `cheb2ord`, `ellipord`). |
-| `digital` | `bilinear_zpk`, `zpk2sos`, `Biquad`, `SosFilter`, `StreamingSos`, `filtfilt`. |
+| `digital` | IIR (`bilinear_zpk`, `zpk2sos`, `Biquad`, `SosFilter`, `StreamingSos`, `filtfilt`) & linearphasige FIR (`FirFilter`, `FirWindow`, `kaiserord`, `StreamingFir`). |
 | `lc` | `LcFilter`, Synthese (`VoltageSource` / `DoublyTerminated`), Skalierung, `RealInductor`/`RealCapacitor`, `ESeries`, `LPadAttenuator`, `SpeakerDriverLoad`. |
 | `sim` | AC-Zweig-Solver (`ac_branch`), parallele Mehrwege-Weiche (`crossover`), FFT-Zeitbereich (`transient`), `log_freq_grid`. |
 | `fit` *(Feature `fitting`)* | Brent-Extremwertsuche (`extrema`), Treiber-Fit & Zobel-Tuning (`driver_id`), Weichen-Optimierung (`crossover_opt`), EQ-Fitting (`eq_fit`). |

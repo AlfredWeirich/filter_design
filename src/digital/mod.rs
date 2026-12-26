@@ -1,15 +1,20 @@
-//! Digitale IIR-Filterpipeline: Bilineare Transformation, optimale Biquad-Faktorisierung
-//! (`zpk2sos`), Echtzeit-Streaming (*Direct Form II Transposed*) und nullphasiges `filtfilt`.
+//! Digitale IIR- und FIR-Filterpipeline:
+//! * **IIR:** Bilineare Transformation, optimale Biquad-Faktorisierung (`zpk2sos`),
+//!   Echtzeit-Streaming (*Direct Form II Transposed*) und nullphasiges `filtfilt`.
+//! * **FIR:** Linearphasige Windowed-Sinc-Synthese ([`FirFilter`], [`FirWindow`], [`kaiserord`]),
+//!   Echtzeit-[`StreamingFir`] und nullphasiges `filter_zero_phase`.
 
 pub mod bilinear;
 pub mod biquad;
 pub mod filtfilt;
+pub mod fir;
 pub mod sos;
 pub mod zpk2sos;
 
 pub use bilinear::{bilinear_zpk, design_digital_allpass_1st_zpk, design_digital_zpk};
 pub use biquad::Biquad;
 pub use filtfilt::FiltfiltScratch;
+pub use fir::{FirFilter, FirWindow, KaiserOrderEstimate, StreamingFir, kaiserord};
 pub use sos::{SosFilter, StreamingSos};
 pub use zpk2sos::zpk2sos;
 
