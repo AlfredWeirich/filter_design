@@ -1,6 +1,6 @@
 [package]
 name = "filter-design-lsp"
-version.workspace = true
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -13,7 +13,7 @@ keywords = ["crossover", "loudspeaker", "lc-filter", "audio", "simulation"]
 categories = ["science", "multimedia::audio", "simulation", "algorithms"]
 
 [dependencies]
-filter-design = { version = "0.2.0", path = "../filter-design" }
+filter-design = { version = "0.2", path = "../filter-design" }
 num-complex.workspace = true
 chifit = { workspace = true, optional = true }
 
