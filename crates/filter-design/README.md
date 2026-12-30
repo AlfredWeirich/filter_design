@@ -1,5 +1,8 @@
 # filter_design
 
+![Filter Design Dashboard](https://raw.githubusercontent.com/AlfredWeirich/filter_design/master/assets/Filter.png)
+<sub><em>(created with Cartesius and Chifit)</em></sub>
+
 [![Crates.io](https://img.shields.io/crates/v/filter_design.svg)](https://crates.io/crates/filter_design)
 [![Docs.rs](https://docs.rs/filter_design/badge.svg)](https://docs.rs/filter_design)
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)

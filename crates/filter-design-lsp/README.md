@@ -1,6 +1,6 @@
 # filter_design_lsp
 
-![Filter Design Dashboard](https://raw.githubusercontent.com/AlfredWeirich/filter_design/master/assets/Filter.png)
+![Filter Design Dashboard](https://raw.githubusercontent.com/AlfredWeirich/filter_design/master/assets/lsp_3rd_order.png)
 <sub><em>(created with Cartesius and Chifit)</em></sub>
 
 [![Crates.io](https://img.shields.io/crates/v/filter_design_lsp.svg)](https://crates.io/crates/filter_design_lsp)
