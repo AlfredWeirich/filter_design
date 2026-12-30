@@ -1,12 +1,12 @@
 [package]
-name = "filter-design-lsp"
+name = "filter_design_lsp"
 version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-documentation = "https://docs.rs/filter-design-lsp"
+documentation = "https://docs.rs/filter_design_lsp"
 readme = "README.md"
 description = "Passive LC filter synthesis (Darlington/Fujisawa), losses, E-series, loudspeaker driver models, 2-/3-way crossover AC/transient simulation, schematics, and chifit optimization."
 keywords = ["crossover", "loudspeaker", "lc-filter", "audio", "simulation"]

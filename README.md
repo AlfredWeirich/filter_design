@@ -15,7 +15,7 @@ Cargo-Workspace für Entwurf, Analyse, Simulation und nichtlineare Optimierung *
 | Crate (crates.io) | Pfad | Inhalt & Default-Features | README |
 | :--- | :--- | :--- | :--- |
 | **`filter_design`** | `crates/filter-design` | Analoge ZPK-Prototypen (6 Familien), `*ord`-Ordnungsschätzung, Frequenztransformationen, digitale IIR (`SosFilter`, `StreamingSos`, `filtfilt`), linearphasige FIR (`FirFilter`, `FirWindow`, `kaiserord`, `StreamingFir`), `log_freq_grid`. Optional (`features = ["fitting"]`): Brent-Extremwertsuche & parametrisches EQ-Fitting. | [crates/filter-design/README.md](crates/filter-design/README.md) |
-| **`filter-design-lsp`** | `crates/filter-design-lsp` | Passive LC-Abzweigsynthese (Darlington/Fujisawa, T/Pi, E6..E96, Verluste), Lautsprecher-Treibermodelle, Zobel/L-Pad, 2-/3-Wege-Weichensimulation (AC & FFT-Zeitbereich), automatische Schaltbilder (ASCII/SVG/`RawImage`) und `chifit`-Optimierung (`default = ["fitting"]`). Re-exportiert die benötigten Typen aus `filter_design`. | [crates/filter-design-lsp/README.md](crates/filter-design-lsp/README.md) |
+| **`filter_design_lsp`** | `crates/filter-design-lsp` | Passive LC-Abzweigsynthese (Darlington/Fujisawa, T/Pi, E6..E96, Verluste), Lautsprecher-Treibermodelle, Zobel/L-Pad, 2-/3-Wege-Weichensimulation (AC & FFT-Zeitbereich), automatische Schaltbilder (ASCII/SVG/`RawImage`) und `chifit`-Optimierung (`default = ["fitting"]`). Re-exportiert die benötigten Typen aus `filter_design`. | [crates/filter-design-lsp/README.md](crates/filter-design-lsp/README.md) |
 
 ---
 
@@ -30,7 +30,7 @@ filter_design = "0.3"
 # filter_design = { version = "0.3", features = ["fitting"] }
 
 # Passive LC-Filter, Schaltbilder & 2-/3-Wege-Lautsprecherweichen (inkl. chifit):
-filter-design-lsp = "0.2"
+filter_design_lsp = "0.2"
 ```
 
 ---
@@ -44,7 +44,7 @@ Alle 8 Beispiele nutzen [`cartesius`](https://crates.io/crates/cartesius) (GUI, 
 - `02_band_transforms_and_filtfilt` — Maskenentwurf (`*ord`) für LP/HP/BP/BS & EKG-Testsignal (`StreamingSos` vs. `filtfilt`)
 - `03_fir_windowed_sinc` — Linearphasige FIR-Filter (Fenstervergleich, Kaiser-Maskenentwurf, Gruppenlaufzeit & Pulsvergleich)
 
-### `filter-design-lsp`
+### `filter_design_lsp`
 - `01_lc_losses_and_eseries` — 50-Ω-Chebyshev-I-LC-Bandpass (Ideal vs. E24 vs. Verluste)
 - `02_second_order_crossover` — Reale 3-Wege-LR2-Weiche **2. Ordnung** (12 dB/Okt., Mitteltöner verpolt)
 - `03_third_order_crossover` — Reale 3-Wege-Butterworth-Weiche **3. Ordnung** (18 dB/Okt., T-Topologie, Mitteltöner verpolt)
@@ -53,8 +53,8 @@ Alle 8 Beispiele nutzen [`cartesius`](https://crates.io/crates/cartesius) (GUI, 
 
 ```bash
 cargo run -p filter_design --example 03_fir_windowed_sinc
-cargo run -p filter-design-lsp --example 04_fourth_order_three_way_speaker_crossover
-cargo run -p filter-design-lsp --example 05_chifit_driver_and_crossover_opt -- --browser
+cargo run -p filter_design_lsp --example 04_fourth_order_three_way_speaker_crossover
+cargo run -p filter_design_lsp --example 05_chifit_driver_and_crossover_opt -- --browser
 ```
 
 ---
@@ -65,7 +65,7 @@ Wegen der Workspace-Abhängigkeit muss zuerst das Basis-Crate veröffentlicht we
 
 ```bash
 cargo publish -p filter_design
-cargo publish -p filter_design-lsp
+cargo publish -p filter_design_lsp
 ```
 
 ---

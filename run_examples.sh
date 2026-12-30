@@ -17,4 +17,4 @@ run_pkg_examples() {
 }
 
 run_pkg_examples filter_design crates/filter-design "$@"
-run_pkg_examples filter-design-lsp crates/filter-design-lsp "$@"
+run_pkg_examples filter_design_lsp crates/filter-design-lsp "$@"

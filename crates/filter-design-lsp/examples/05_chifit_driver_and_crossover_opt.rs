@@ -26,10 +26,10 @@
 //! 6. Rendered schematic AFTER optimization (`chifit`-tuned values).
 //!
 //! # Usage
-//! - Interactive window: `cargo run -p filter-design-lsp --example 05_chifit_driver_and_crossover_opt`
-//! - Open in browser:    `cargo run -p filter-design-lsp --example 05_chifit_driver_and_crossover_opt -- --browser`
-//! - Save static HTML:   `cargo run -p filter-design-lsp --example 05_chifit_driver_and_crossover_opt -- --save-html <path>`
-//! - Save SVG schematic: `cargo run -p filter-design-lsp --example 05_chifit_driver_and_crossover_opt -- --save-svg <path>`
+//! - Interactive window: `cargo run -p filter_design_lsp --example 05_chifit_driver_and_crossover_opt`
+//! - Open in browser:    `cargo run -p filter_design_lsp --example 05_chifit_driver_and_crossover_opt -- --browser`
+//! - Save static HTML:   `cargo run -p filter_design_lsp --example 05_chifit_driver_and_crossover_opt -- --save-html <path>`
+//! - Save SVG schematic: `cargo run -p filter_design_lsp --example 05_chifit_driver_and_crossover_opt -- --save-svg <path>`
 
 use core::f64::consts::TAU;
 use std::error::Error;

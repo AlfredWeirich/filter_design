@@ -25,10 +25,10 @@
 //! 6. Total input impedance `|Z_in(f)|` (with minimum marker) and thermal power dissipation (dual-Y).
 //!
 //! # Usage
-//! - Interactive window: `cargo run -p filter-design-lsp --example 02_second_order_crossover`
-//! - Open in browser:    `cargo run -p filter-design-lsp --example 02_second_order_crossover -- --browser`
-//! - Save static HTML:   `cargo run -p filter-design-lsp --example 02_second_order_crossover -- --save-html <path>`
-//! - Save SVG schematic: `cargo run -p filter-design-lsp --example 02_second_order_crossover -- --save-svg <path>`
+//! - Interactive window: `cargo run -p filter_design_lsp --example 02_second_order_crossover`
+//! - Open in browser:    `cargo run -p filter_design_lsp --example 02_second_order_crossover -- --browser`
+//! - Save static HTML:   `cargo run -p filter_design_lsp --example 02_second_order_crossover -- --save-html <path>`
+//! - Save SVG schematic: `cargo run -p filter_design_lsp --example 02_second_order_crossover -- --save-svg <path>`
 
 use std::error::Error;
 

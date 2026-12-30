@@ -1,10 +1,10 @@
-# filter-design-lsp
+# filter_design_lsp
 
 ![Filter Design Dashboard](https://raw.githubusercontent.com/AlfredWeirich/filter_design/master/assets/Filter.png)
 <sub><em>(created with Cartesius and Chifit)</em></sub>
 
-[![Crates.io](https://img.shields.io/crates/v/filter-design-lsp.svg)](https://crates.io/crates/filter-design-lsp)
-[![Docs.rs](https://docs.rs/filter-design-lsp/badge.svg)](https://docs.rs/filter-design-lsp)
+[![Crates.io](https://img.shields.io/crates/v/filter_design_lsp.svg)](https://crates.io/crates/filter_design_lsp)
+[![Docs.rs](https://docs.rs/filter_design_lsp/badge.svg)](https://docs.rs/filter_design_lsp)
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#lizenz)
 
@@ -55,10 +55,10 @@ In `Cargo.toml` einbinden (benötigt **Rust 1.88+, Edition 2024**):
 ```toml
 [dependencies]
 # Vollumfang inkl. chifit-Optimierung, Treiber-Fit & Brent-Extremwertsuche:
-filter-design-lsp = "0.2"
+filter_design_lsp = "0.2"
 
 # Minimaler Build ohne chifit (LC-Synthese, Schaltbilder & AC-/FFT-Simulation):
-# filter-design-lsp = { version = "0.2", default-features = false }
+# filter_design_lsp = { version = "0.2", default-features = false }
 
 # Falls du selbst komplexe Zahlen (z. B. für `simulate_ac_hz` oder `ImpedanceMeasurement`) nutzt:
 num-complex = "0.4"
@@ -330,9 +330,9 @@ Alle 5 Beispiele nutzen [`cartesius`](https://crates.io/crates/cartesius) und un
 | `05_chifit_driver_and_crossover_opt` *(Feature `fitting`)* | 5-Parameter-Treiber-Impedanzfit (±1σ), Nyquist-Zobel-Tuning und 3-Wege-L/C-Nachoptimierung ab E12-Startwerten. |
 
 ```bash
-cargo run -p filter-design-lsp --example 04_fourth_order_three_way_speaker_crossover
-cargo run -p filter-design-lsp --example 04_fourth_order_three_way_speaker_crossover -- --browser
-cargo run -p filter-design-lsp --example 05_chifit_driver_and_crossover_opt -- --save-html /tmp/opt.html
+cargo run -p filter_design_lsp --example 04_fourth_order_three_way_speaker_crossover
+cargo run -p filter_design_lsp --example 04_fourth_order_three_way_speaker_crossover -- --browser
+cargo run -p filter_design_lsp --example 05_chifit_driver_and_crossover_opt -- --save-html /tmp/opt.html
 ```
 
 ---

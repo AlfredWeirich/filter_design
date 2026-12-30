@@ -20,10 +20,10 @@
 //! Ideal-vs-E24 component deviation table.
 //!
 //! # Usage
-//! - Interactive window: `cargo run -p filter-design-lsp --example 01_lc_losses_and_eseries`
-//! - Open in browser:    `cargo run -p filter-design-lsp --example 01_lc_losses_and_eseries -- --browser`
-//! - Save static HTML:   `cargo run -p filter-design-lsp --example 01_lc_losses_and_eseries -- --save-html <path>`
-//! - Save SVG schematic: `cargo run -p filter-design-lsp --example 01_lc_losses_and_eseries -- --save-svg <path>`
+//! - Interactive window: `cargo run -p filter_design_lsp --example 01_lc_losses_and_eseries`
+//! - Open in browser:    `cargo run -p filter_design_lsp --example 01_lc_losses_and_eseries -- --browser`
+//! - Save static HTML:   `cargo run -p filter_design_lsp --example 01_lc_losses_and_eseries -- --save-html <path>`
+//! - Save SVG schematic: `cargo run -p filter_design_lsp --example 01_lc_losses_and_eseries -- --save-svg <path>`
 
 use std::error::Error;
 

@@ -7,7 +7,7 @@
 
 Entwurf, Analyse und Optimierung **analoger Filter** sowie **digitaler IIR- und FIR-Filter** in reinem, sicherem Rust – ohne C-/Fortran-Abhängigkeiten.
 
-> **Passive LC-Filter & Lautsprecher-Frequenzweichen:** Reale verlustbehaftete LC-Abzweigsynthese, E-Reihen, Schaltbilder (ASCII/SVG/`RawImage`), 2-/3-Wege-Weichensimulation sowie Treiber-/Weichen-Optimierung findest du im Begleit-Crate [`filter-design-lsp`](https://crates.io/crates/filter-design-lsp).
+> **Passive LC-Filter & Lautsprecher-Frequenzweichen:** Reale verlustbehaftete LC-Abzweigsynthese, E-Reihen, Schaltbilder (ASCII/SVG/`RawImage`), 2-/3-Wege-Weichensimulation sowie Treiber-/Weichen-Optimierung findest du im Begleit-Crate [`filter_design_lsp`](https://crates.io/crates/filter_design_lsp).
 
 ---
 

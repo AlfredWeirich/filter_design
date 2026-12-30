@@ -18,10 +18,10 @@
 //!    current sharing and post-burst reactive ringing right at the lower crossover frequency.
 //!
 //! # Usage
-//! - Interactive window: `cargo run -p filter-design-lsp --example 04_fourth_order_three_way_speaker_crossover`
-//! - Open in browser:    `cargo run -p filter-design-lsp --example 04_fourth_order_three_way_speaker_crossover -- --browser`
-//! - Save static HTML:   `cargo run -p filter-design-lsp --example 04_fourth_order_three_way_speaker_crossover -- --save-html <path>`
-//! - Save SVG schematic: `cargo run -p filter-design-lsp --example 04_fourth_order_three_way_speaker_crossover -- --save-svg <path>`
+//! - Interactive window: `cargo run -p filter_design_lsp --example 04_fourth_order_three_way_speaker_crossover`
+//! - Open in browser:    `cargo run -p filter_design_lsp --example 04_fourth_order_three_way_speaker_crossover -- --browser`
+//! - Save static HTML:   `cargo run -p filter_design_lsp --example 04_fourth_order_three_way_speaker_crossover -- --save-html <path>`
+//! - Save SVG schematic: `cargo run -p filter_design_lsp --example 04_fourth_order_three_way_speaker_crossover -- --save-svg <path>`
 
 use std::error::Error;
 

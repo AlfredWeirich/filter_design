@@ -4,7 +4,7 @@
 //! * [`eq_fit`]: Parametrisches digitales Biquad-EQ-Fitting (bis zu 5 Peaking-Sektionen).
 //!
 //! LC- und Lautsprecher-spezifische Optimierung (Treiber-Impedanzfit, Zobel-Tuning und
-//! 3-Wege-Weichen-Nachoptimierung) befindet sich im Begleit-Crate `filter-design-lsp`.
+//! 3-Wege-Weichen-Nachoptimierung) befindet sich im Begleit-Crate `filter_design_lsp`.
 //!
 //! # Beispiel (1D-Extremwertsuche mit Brent-Verfeinerung)
 //!

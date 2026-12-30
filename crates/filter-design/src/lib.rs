@@ -3,7 +3,7 @@
 //!
 //! Passive LC-Filter, reale Bauteilverluste, Lautsprecher-Treibermodelle, 2-/3-Wege-Weichen,
 //! Schaltbild-Generierung und Weichen-Optimierung befinden sich im Begleit-Crate
-//! **`filter-design-lsp`**.
+//! **`filter_design_lsp`**.
 //!
 //! # Module
 //! * [`error`]: Domänenspezifische Fehlertypen ([`FilterError`], [`FilterResult`]) auf Basis von `thiserror`.
