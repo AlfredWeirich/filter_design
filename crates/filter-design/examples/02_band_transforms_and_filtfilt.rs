@@ -23,9 +23,9 @@
 //! 4. Causal `StreamingSos` vs. zero-phase `filtfilt` output aligned against the reference.
 //!
 //! # Usage
-//! - Interactive window: `cargo run -p filter-design --example 02_band_transforms_and_filtfilt`
-//! - Open in browser:    `cargo run -p filter-design --example 02_band_transforms_and_filtfilt -- --browser`
-//! - Save static HTML:   `cargo run -p filter-design --example 02_band_transforms_and_filtfilt -- --save-html <path>`
+//! - Interactive window: `cargo run -p filter_design --example 02_band_transforms_and_filtfilt`
+//! - Open in browser:    `cargo run -p filter_design --example 02_band_transforms_and_filtfilt -- --browser`
+//! - Save static HTML:   `cargo run -p filter_design --example 02_band_transforms_and_filtfilt -- --save-html <path>`
 
 use core::f64::consts::TAU;
 use std::error::Error;

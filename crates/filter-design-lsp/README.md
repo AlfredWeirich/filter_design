@@ -10,7 +10,7 @@
 
 Passive **LC-Filtersynthese**, reale **Bauteilverluste**, **IEC-E-Reihen**, **Lautsprecher-Treibermodelle**, **2-/3-Wege-Weichensimulation** (AC & FFT-Zeitbereich), automatische **Schaltbild-Generierung** (ASCII/SVG/`RawImage`) und nichtlineare **`chifit`-Optimierung** in reinem, sicherem Rust.
 
-Baut auf dem Basis-Crate [`filter-design`](https://crates.io/crates/filter-design) auf und re-exportiert alle benötigten analogen Filtertypen (`FilterFamily`, `FilterBand`, `FilterMaskSpec`, `FilterError`, `log_freq_grid`, …) direkt auf Crate-Root.
+Baut auf dem Basis-Crate [`filter_design`](https://crates.io/crates/filter_design) auf und re-exportiert alle benötigten analogen Filtertypen (`FilterFamily`, `FilterBand`, `FilterMaskSpec`, `FilterError`, `log_freq_grid`, …) direkt auf Crate-Root.
 
 ---
 
@@ -66,7 +66,7 @@ num-complex = "0.4"
 
 | Feature | Standard | Bedeutung |
 | :--- | :---: | :--- |
-| `fitting` | ja | Aktiviert das Modul `fit` und die optionale Abhängigkeit [`chifit`](https://crates.io/crates/chifit) (inkl. `filter-design/fitting`). |
+| `fitting` | ja | Aktiviert das Modul `fit` und die optionale Abhängigkeit [`chifit`](https://crates.io/crates/chifit) (inkl. `filter_design/fitting`). |
 
 ---
 

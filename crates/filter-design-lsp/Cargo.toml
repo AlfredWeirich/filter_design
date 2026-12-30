@@ -13,13 +13,13 @@ keywords = ["crossover", "loudspeaker", "lc-filter", "audio", "simulation"]
 categories = ["science", "multimedia::audio", "simulation", "algorithms"]
 
 [dependencies]
-filter-design = { version = "0.3", path = "../filter-design" }
+filter_design = { version = "0.3", path = "../filter-design" }
 num-complex.workspace = true
 chifit = { workspace = true, optional = true }
 
 [features]
 default = ["fitting"]
-fitting = ["dep:chifit", "filter-design/fitting"]
+fitting = ["dep:chifit", "filter_design/fitting"]
 
 [dev-dependencies]
 approx.workspace = true

@@ -883,7 +883,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "filter-design"
+name = "filter-design-lsp"
+version = "0.2.0"
+dependencies = [
+ "approx",
+ "cartesius",
+ "chifit",
+ "filter_design",
+ "num-complex",
+]
+
+[[package]]
+name = "filter_design"
 version = "0.3.0"
 dependencies = [
  "approx",
@@ -891,17 +902,6 @@ dependencies = [
  "chifit",
  "num-complex",
  "thiserror 2.0.24",
-]
-
-[[package]]
-name = "filter-design-lsp"
-version = "0.2.0"
-dependencies = [
- "approx",
- "cartesius",
- "chifit",
- "filter-design",
- "num-complex",
 ]
 
 [[package]]

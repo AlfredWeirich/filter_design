@@ -16,9 +16,9 @@
 //!    causal Elliptic IIR (asymmetric dispersive ringing).
 //!
 //! # Usage
-//! - Interactive window: `cargo run -p filter-design --example 03_fir_windowed_sinc`
-//! - Open in browser:    `cargo run -p filter-design --example 03_fir_windowed_sinc -- --browser`
-//! - Save static HTML:   `cargo run -p filter-design --example 03_fir_windowed_sinc -- --save-html <path>`
+//! - Interactive window: `cargo run -p filter_design --example 03_fir_windowed_sinc`
+//! - Open in browser:    `cargo run -p filter_design --example 03_fir_windowed_sinc -- --browser`
+//! - Save static HTML:   `cargo run -p filter_design --example 03_fir_windowed_sinc -- --save-html <path>`
 
 use core::f64::consts::TAU;
 use std::error::Error;

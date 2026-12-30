@@ -1,7 +1,7 @@
-# filter-design
+# filter_design
 
-[![Crates.io](https://img.shields.io/crates/v/filter-design.svg)](https://crates.io/crates/filter-design)
-[![Docs.rs](https://docs.rs/filter-design/badge.svg)](https://docs.rs/filter-design)
+[![Crates.io](https://img.shields.io/crates/v/filter_design.svg)](https://crates.io/crates/filter_design)
+[![Docs.rs](https://docs.rs/filter_design/badge.svg)](https://docs.rs/filter_design)
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#lizenz)
 
@@ -47,10 +47,10 @@ In `Cargo.toml` einbinden (benötigt **Rust 1.88+, Edition 2024**):
 ```toml
 [dependencies]
 # Schlankes DSP-Crate (nur num-complex + thiserror):
-filter-design = "0.2"
+filter_design = "0.3"
 
 # Mit optionaler chifit-Extremwertsuche & parametrischem EQ-Fitting:
-# filter-design = { version = "0.2", features = ["fitting"] }
+# filter_design = { version = "0.3", features = ["fitting"] }
 ```
 
 | Feature | Standard | Bedeutung |
@@ -320,9 +320,9 @@ Alle Beispiele nutzen [`cartesius`](https://crates.io/crates/cartesius) (GUI-Fen
 | `03_fir_windowed_sinc` | Linearphasige FIR-Filter (48 kHz): Fenstervergleich, Kaiser-Maskenentwurf (LP/HP/BP/BS @ 60 dB), Gruppenlaufzeit FIR vs. elliptisches IIR sowie Pulsvergleich. |
 
 ```bash
-cargo run -p filter-design --example 01_prototype_comparison
-cargo run -p filter-design --example 02_band_transforms_and_filtfilt -- --browser
-cargo run -p filter-design --example 03_fir_windowed_sinc -- --save-html /tmp/fir.html
+cargo run -p filter_design --example 01_prototype_comparison
+cargo run -p filter_design --example 02_band_transforms_and_filtfilt -- --browser
+cargo run -p filter_design --example 03_fir_windowed_sinc -- --save-html /tmp/fir.html
 ```
 
 ---

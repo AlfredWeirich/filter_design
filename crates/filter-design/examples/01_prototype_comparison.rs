@@ -24,9 +24,9 @@
 //! percentage overshoot, and attenuation at `2 kHz` (one octave above `f_c`).
 //!
 //! # Usage
-//! - Interactive window: `cargo run -p filter-design --example 01_prototype_comparison`
-//! - Open in browser:    `cargo run -p filter-design --example 01_prototype_comparison -- --browser`
-//! - Save static HTML:   `cargo run -p filter-design --example 01_prototype_comparison -- --save-html <path>`
+//! - Interactive window: `cargo run -p filter_design --example 01_prototype_comparison`
+//! - Open in browser:    `cargo run -p filter_design --example 01_prototype_comparison -- --browser`
+//! - Save static HTML:   `cargo run -p filter_design --example 01_prototype_comparison -- --save-html <path>`
 
 use std::error::Error;
 
