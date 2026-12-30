@@ -1,38 +1,24 @@
-[package]
-name = "filter_design"
+[workspace]
+resolver = "3"
+members = [
+    "crates/filter-design",
+    "crates/filter-design-lsp",
+]
+
+[workspace.package]
 version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["Alfred Weirich"]
-description = "Analog, digital IIR/FIR (SOS, filtfilt, windowed-sinc/Kaiser), and real passive LC filter design, 3-way crossover simulation, schematics, and chifit optimization."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/AlfredWeirich/filter_design"
-documentation = "https://docs.rs/filter_design"
-readme = "README.md"
-keywords = ["dsp", "filter", "iir", "fir", "lc-filter"]
-categories = ["science", "multimedia::audio", "simulation", "mathematics", "algorithms"]
-exclude = [".github/*", ".tokensave/", "assets/*", "run_examples.sh"]
 
-[dependencies]
+[workspace.dependencies]
 num-complex = "0.4"
 thiserror = "2.0"
-chifit = { version = "0.3.4", optional = true }
-
-[features]
-default = ["fitting"]
-fitting = ["dep:chifit"]
-
-[dev-dependencies]
+chifit = "0.3.4"
 approx = "0.5"
 cartesius = "0.3.10"
 
 [profile.test]
 opt-level = 2
-
-[[example]]
-name = "05_chifit_driver_and_crossover_opt"
-required-features = ["fitting"]
-
-[package.metadata.docs.rs]
-all-features = true
-rustdoc-args = ["--cfg", "docsrs", "--html-in-header", "katex-header.html"]

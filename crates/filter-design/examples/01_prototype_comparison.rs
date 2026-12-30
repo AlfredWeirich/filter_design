@@ -1,9 +1,9 @@
 //! Vergleich aller sechs klassischen Filterfamilien gleicher Ordnung (N = 4, f_c = 1 kHz).
 //!
 //! Aufruf:
-//! - Interaktives Fenster: `cargo run --example 01_prototype_comparison`
-//! - Browser-Export:       `cargo run --example 01_prototype_comparison -- --browser`
-//! - HTML-Datei speichern: `cargo run --example 01_prototype_comparison -- --save-html out.html`
+//! - Interaktives Fenster: `cargo run -p filter-design --example 01_prototype_comparison`
+//! - Browser-Export:       `cargo run -p filter-design --example 01_prototype_comparison -- --browser`
+//! - HTML-Datei speichern: `cargo run -p filter-design --example 01_prototype_comparison -- --save-html out.html`
 
 use std::error::Error;
 

@@ -1,0 +1,34 @@
+[package]
+name = "filter-design-lsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/filter-design-lsp"
+readme = "README.md"
+description = "Passive LC filter synthesis (Darlington/Fujisawa), losses, E-series, loudspeaker driver models, 2-/3-way crossover AC/transient simulation, schematics, and chifit optimization."
+keywords = ["crossover", "loudspeaker", "lc-filter", "audio", "simulation"]
+categories = ["science", "multimedia::audio", "simulation", "algorithms"]
+
+[dependencies]
+filter-design = { version = "0.2.0", path = "../filter-design" }
+num-complex.workspace = true
+chifit = { workspace = true, optional = true }
+
+[features]
+default = ["fitting"]
+fitting = ["dep:chifit", "filter-design/fitting"]
+
+[dev-dependencies]
+approx.workspace = true
+cartesius.workspace = true
+
+[[example]]
+name = "05_chifit_driver_and_crossover_opt"
+required-features = ["fitting"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs", "--html-in-header", "katex-header.html"]

@@ -261,8 +261,12 @@ pub fn design_analog_zpk(
     transform_analog_zpk(&proto, band)
 }
 
-/// Wandelt Bandgrenzen `(low_hz, high_hz)` validiert in `(w0_rad_s, bw_rad_s)` um.
-pub(crate) fn band_edges_to_w0_bw_rad(low_hz: f64, high_hz: f64) -> FilterResult<(f64, f64)> {
+/// Wandelt Bandgrenzen `(low_hz, high_hz)` in $\text{Hz}$ validiert in
+/// Mittenkreisfrequenz und Bandbreite `(w0_rad_s, bw_rad_s)` in $\text{rad/s}$ um.
+///
+/// Gibt [`FilterError::InvalidBandEdges`] zurück, falls nicht `0 < low_hz < high_hz`
+/// gilt oder ein Wert nicht endlich ist.
+pub fn band_edges_to_w0_bw_rad(low_hz: f64, high_hz: f64) -> FilterResult<(f64, f64)> {
     if !low_hz.is_finite() || !high_hz.is_finite() || low_hz <= 0.0 || low_hz >= high_hz {
         return Err(FilterError::InvalidBandEdges { low_hz, high_hz });
     }

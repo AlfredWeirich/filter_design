@@ -5,10 +5,10 @@
 //!    E12-Startwerten mit `chifit` unter Einhaltung der Impedanz-Untergrenze nachgetunt)
 //!
 //! Aufruf (benötigt Standard-Feature `fitting`):
-//! - Interaktives Fenster: `cargo run --example 05_chifit_driver_and_crossover_opt`
-//! - Browser-Export:       `cargo run --example 05_chifit_driver_and_crossover_opt -- --browser`
-//! - HTML-Datei speichern: `cargo run --example 05_chifit_driver_and_crossover_opt -- --save-html out.html`
-//! - SVG-Schaltplan (opt): `cargo run --example 05_chifit_driver_and_crossover_opt -- --save-svg out.svg`
+//! - Interaktives Fenster: `cargo run -p filter-design-lsp --example 05_chifit_driver_and_crossover_opt`
+//! - Browser-Export:       `cargo run -p filter-design-lsp --example 05_chifit_driver_and_crossover_opt -- --browser`
+//! - HTML-Datei speichern: `cargo run -p filter-design-lsp --example 05_chifit_driver_and_crossover_opt -- --save-html out.html`
+//! - SVG-Schaltplan (opt): `cargo run -p filter-design-lsp --example 05_chifit_driver_and_crossover_opt -- --save-svg out.svg`
 
 use core::f64::consts::TAU;
 use std::error::Error;
@@ -17,7 +17,7 @@ use cartesius::{
     ChartTheme, GridItem, LegendPosition, MultiChart, PointData, RawImage, Series, SeriesStyle,
     SingleChart, TickFormat, run_static,
 };
-use filter_design::{
+use filter_design_lsp::{
     CrossoverOptConfig, CrossoverWay, DriverFitConfig, DriverResonance, ESeries, FilterBand,
     FilterFamily, ImpedanceMeasurement, LcFilter, LcTopology, LoadModel, MidrangeBandpassKind,
     MultiWayCrossover, ParamSelector, SpeakerDriverLoad, TerminationSpec,
@@ -264,9 +264,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     for (i, prm) in opt.params.iter().enumerate() {
         let (scale, unit) = match prm.kind {
-            filter_design::ComponentKind::Inductor => (1e3, "mH"),
-            filter_design::ComponentKind::Capacitor => (1e6, "µF"),
-            filter_design::ComponentKind::Resistor => (1.0, "Ω"),
+            filter_design_lsp::ComponentKind::Inductor => (1e3, "mH"),
+            filter_design_lsp::ComponentKind::Capacitor => (1e6, "µF"),
+            filter_design_lsp::ComponentKind::Resistor => (1.0, "Ω"),
         };
         let sens = opt
             .rel_std_errors

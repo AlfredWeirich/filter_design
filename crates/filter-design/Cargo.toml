@@ -1,0 +1,30 @@
+[package]
+name = "filter-design"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/filter-design"
+readme = "README.md"
+description = "Analog ZPK prototypes, order estimation (*ord), digital IIR (SOS, StreamingSos, filtfilt), linear-phase FIR (windowed-sinc, Kaiser), and parametric EQ fitting."
+keywords = ["dsp", "filter", "iir", "fir", "audio"]
+categories = ["science", "multimedia::audio", "mathematics", "algorithms"]
+
+[dependencies]
+num-complex.workspace = true
+thiserror.workspace = true
+chifit = { workspace = true, optional = true }
+
+[features]
+default = []
+fitting = ["dep:chifit"]
+
+[dev-dependencies]
+approx.workspace = true
+cartesius.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs", "--html-in-header", "katex-header.html"]

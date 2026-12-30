@@ -3,10 +3,10 @@
 //! inklusive automatisch generiertem Schaltbild (ASCII, SVG & `cartesius::RawImage`).
 //!
 //! Aufruf:
-//! - Interaktives Fenster: `cargo run --example 03_lc_losses_and_eseries`
-//! - Browser-Export:       `cargo run --example 03_lc_losses_and_eseries -- --browser`
-//! - HTML-Datei speichern: `cargo run --example 03_lc_losses_and_eseries -- --save-html out.html`
-//! - SVG-Schaltplan:       `cargo run --example 03_lc_losses_and_eseries -- --save-svg out.svg`
+//! - Interaktives Fenster: `cargo run -p filter-design-lsp --example 01_lc_losses_and_eseries`
+//! - Browser-Export:       `cargo run -p filter-design-lsp --example 01_lc_losses_and_eseries -- --browser`
+//! - HTML-Datei speichern: `cargo run -p filter-design-lsp --example 01_lc_losses_and_eseries -- --save-html out.html`
+//! - SVG-Schaltplan:       `cargo run -p filter-design-lsp --example 01_lc_losses_and_eseries -- --save-svg out.svg`
 
 use std::error::Error;
 
@@ -14,7 +14,7 @@ use cartesius::{
     ChartTheme, GridItem, LegendPosition, MultiChart, PointData, RawImage, Series, SeriesStyle,
     SingleChart, TickFormat, run_static,
 };
-use filter_design::{
+use filter_design_lsp::{
     ESeries, FilterBand, FilterFamily, LcFilter, LcTopology, PassiveComponent, TerminationSpec,
     log_freq_grid,
 };
@@ -244,7 +244,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .iter()
             .map(|&hz| f.transfer_function_hz(hz).arg().to_degrees())
             .collect();
-        filter_design::unwrap_phase_deg(&mut raw);
+        filter_design_lsp::unwrap_phase_deg(&mut raw);
         Series::new(
             name,
             SeriesStyle::Line {

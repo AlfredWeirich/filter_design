@@ -2,9 +2,9 @@
 //! zwischen kausalem `StreamingSos` und nullphasigem `SosFilter::filtfilt`.
 //!
 //! Aufruf:
-//! - Interaktives Fenster: `cargo run --example 02_band_transforms_and_filtfilt`
-//! - Browser-Export:       `cargo run --example 02_band_transforms_and_filtfilt -- --browser`
-//! - HTML-Datei speichern: `cargo run --example 02_band_transforms_and_filtfilt -- --save-html out.html`
+//! - Interaktives Fenster: `cargo run -p filter-design --example 02_band_transforms_and_filtfilt`
+//! - Browser-Export:       `cargo run -p filter-design --example 02_band_transforms_and_filtfilt -- --browser`
+//! - HTML-Datei speichern: `cargo run -p filter-design --example 02_band_transforms_and_filtfilt -- --save-html out.html`
 
 use core::f64::consts::TAU;
 use std::error::Error;

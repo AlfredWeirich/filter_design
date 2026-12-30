@@ -10,10 +10,10 @@
 //! 6. Transiente Zeitbereichs-Ströme (`450 Hz`-Sinus-Burst via FFT-Simulation)
 //!
 //! Aufruf:
-//! - Interaktives Fenster: `cargo run --example 04_fourth_order_three_way_speaker_crossover`
-//! - Browser-Export:       `cargo run --example 04_fourth_order_three_way_speaker_crossover -- --browser`
-//! - HTML-Datei speichern: `cargo run --example 04_fourth_order_three_way_speaker_crossover -- --save-html out.html`
-//! - SVG-Schaltplan:       `cargo run --example 04_fourth_order_three_way_speaker_crossover -- --save-svg out.svg`
+//! - Interaktives Fenster: `cargo run -p filter-design-lsp --example 04_fourth_order_three_way_speaker_crossover`
+//! - Browser-Export:       `cargo run -p filter-design-lsp --example 04_fourth_order_three_way_speaker_crossover -- --browser`
+//! - HTML-Datei speichern: `cargo run -p filter-design-lsp --example 04_fourth_order_three_way_speaker_crossover -- --save-html out.html`
+//! - SVG-Schaltplan:       `cargo run -p filter-design-lsp --example 04_fourth_order_three_way_speaker_crossover -- --save-svg out.svg`
 
 use std::error::Error;
 
@@ -21,7 +21,7 @@ use cartesius::{
     ChartTheme, GridItem, LegendPosition, MultiChart, PointData, RawImage, Series, SeriesStyle,
     SingleChart, TickFormat, run_static,
 };
-use filter_design::{
+use filter_design_lsp::{
     CrossoverWay, DriverResonance, FilterBand, FilterFamily, LcFilter, LcTopology, LoadModel,
     MidrangeBandpassKind, MultiWayCrossover, SpeakerDriverLoad, TerminationSpec, TransientConfig,
     design_midrange_bandpass_lc, log_freq_grid, sine_burst,
@@ -145,7 +145,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         (
             0,
             pick_component_label(wf_stages, |c| {
-                matches!(c, filter_design::PassiveComponent::Inductor(_))
+                matches!(c, filter_design_lsp::PassiveComponent::Inductor(_))
             })?,
             "Woofer Spule".to_owned(),
             [66, 165, 245],
@@ -153,7 +153,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         (
             0,
             pick_component_label(wf_stages, |c| {
-                matches!(c, filter_design::PassiveComponent::Capacitor(cap) if !cap.label.starts_with("Zobel"))
+                matches!(c, filter_design_lsp::PassiveComponent::Capacitor(cap) if !cap.label.starts_with("Zobel"))
             })?,
             "Woofer Shunt-C".to_owned(),
             [38, 198, 218],
@@ -167,7 +167,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         (
             1,
             pick_component_label(mid_stages, |c| {
-                matches!(c, filter_design::PassiveComponent::Inductor(_))
+                matches!(c, filter_design_lsp::PassiveComponent::Inductor(_))
             })?,
             "Midrange Spule".to_owned(),
             [102, 187, 106],
@@ -175,7 +175,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         (
             2,
             pick_component_label(tw_stages, |c| {
-                matches!(c, filter_design::PassiveComponent::Capacitor(_))
+                matches!(c, filter_design_lsp::PassiveComponent::Capacitor(_))
             })?,
             "Tweeter Serien-C".to_owned(),
             [255, 167, 38],
@@ -430,11 +430,11 @@ fn build_realistic_three_way() -> Result<MultiWayCrossover, Box<dyn Error>> {
 }
 
 fn pick_component_label<F>(
-    stages: &[filter_design::LadderStage],
+    stages: &[filter_design_lsp::LadderStage],
     mut pred: F,
 ) -> Result<String, Box<dyn Error>>
 where
-    F: FnMut(&filter_design::PassiveComponent) -> bool,
+    F: FnMut(&filter_design_lsp::PassiveComponent) -> bool,
 {
     let mut found = None;
     for stage in stages {
@@ -450,16 +450,16 @@ where
 #[cfg(feature = "fitting")]
 fn find_z_min(
     xo: &MultiWayCrossover,
-    _sweep: &filter_design::CrossoverSweepResult,
+    _sweep: &filter_design_lsp::CrossoverSweepResult,
 ) -> Result<(f64, f64), Box<dyn Error>> {
-    let ext = filter_design::min_total_impedance(xo, 20.0, 20_000.0, 240)?;
+    let ext = filter_design_lsp::min_total_impedance(xo, 20.0, 20_000.0, 240)?;
     Ok((ext.freq_hz, ext.value))
 }
 
 #[cfg(not(feature = "fitting"))]
 fn find_z_min(
     _xo: &MultiWayCrossover,
-    sweep: &filter_design::CrossoverSweepResult,
+    sweep: &filter_design_lsp::CrossoverSweepResult,
 ) -> Result<(f64, f64), Box<dyn Error>> {
     Ok(sweep.min_impedance_point().unwrap_or((20.0, 0.0)))
 }
@@ -472,7 +472,7 @@ fn find_comp_i_max(
     _freqs: &[f64],
     _curve: &[f64],
 ) -> Result<(f64, f64), Box<dyn Error>> {
-    let ext = filter_design::max_component_current(xo, way_idx, label, 20.0, 20_000.0, 180)?;
+    let ext = filter_design_lsp::max_component_current(xo, way_idx, label, 20.0, 20_000.0, 180)?;
     Ok((ext.freq_hz, ext.value))
 }
 
@@ -499,7 +499,7 @@ fn find_comp_p_max(
     label: &str,
     _loss_curve: &[f64],
 ) -> Result<f64, Box<dyn Error>> {
-    let ext = filter_design::max_component_loss(xo, way_idx, label, 20.0, 20_000.0, 180)?;
+    let ext = filter_design_lsp::max_component_loss(xo, way_idx, label, 20.0, 20_000.0, 180)?;
     Ok(ext.value)
 }
 

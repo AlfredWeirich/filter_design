@@ -1,25 +1,24 @@
-//! Nichtlineare Optimierung, Treiber-Identifikation und Extremwertsuche auf Basis von
-//! [`chifit`] (Feature `fitting`).
+//! Nichtlineare Optimierung, Treiber-Identifikation und Extremwertsuche für passive LC-Filter
+//! und Lautsprecherweichen auf Basis von [`chifit`] (Feature `fitting`).
 //!
 //! * [`extrema`]: Exakte 1D-Extremwertsuche (Gitter + Brent) für $Z_{\min}$, $I_{\max}$, $P_{\text{loss},\max}$ und Ripple.
 //! * [`driver_id`]: Multi-Channel-Impedanzfit (Re/Im) eines Lautsprecher-Treibers und Zobel-Tuning.
 //! * [`crossover_opt`]: Nachoptimierung realer 3-Wege-Weichen (E-Reihen-Retuning, Impedanz-Boden).
-//! * [`eq_fit`]: Parametrisches digitales Biquad-EQ-Fitting.
 //!
 //! # Log-Reparametrisierung
 //! Alle Bauteilwerte werden intern als $\theta = \ln x$ optimiert ($x = e^{\theta} > 0$). Dadurch bleiben
 //! $R$, $L$, $C$ strikt positiv und Größenordnungsunterschiede von mehreren Dekaden werden auf
 //! vergleichbare relative Änderungen abgebildet.
 //!
-//! # Beispiel (1D-Extremwertsuche mit Brent-Verfeinerung)
+//! # Beispiel (Zobel-Tuning auf realem Tieftöner)
 //!
 //! ```rust
-//! use filter_design::find_min_over_freq;
+//! use filter_design_lsp::{SpeakerDriverLoad, tune_zobel};
 //!
-//! # fn main() -> filter_design::FilterResult<()> {
-//! let ext = find_min_over_freq(|f| (f - 440.0).powi(2) + 2.5, 100.0, 1_000.0, 25)?;
-//! assert!((ext.freq_hz - 440.0).abs() < 1e-4);
-//! assert!((ext.value - 2.5).abs() < 1e-8);
+//! # fn main() -> filter_design_lsp::FilterResult<()> {
+//! let drv = SpeakerDriverLoad::new(6.4, 1.0e-3, None)?;
+//! let zobel = tune_zobel(&drv, 500.0, 20_000.0, 60, None)?;
+//! assert!(zobel.r_ohm > 0.0 && zobel.c_farad > 0.0);
 //! # Ok(())
 //! # }
 //! ```
@@ -54,7 +53,6 @@ macro_rules! dispatch_const_n {
 
 pub mod crossover_opt;
 pub mod driver_id;
-pub mod eq_fit;
 pub mod extrema;
 
 use chifit::nalgebra::DVector;
@@ -70,11 +68,10 @@ pub use driver_id::{
     DriverFitConfig, DriverFitResult, ImpedanceChannel, ImpedanceMeasurement, ZobelFitResult,
     fit_driver_impedance, guess_driver_from_measurement, tune_zobel,
 };
-pub use eq_fit::{EqFitConfig, EqFitResult, EqSection, fit_parametric_eq};
 pub use extrema::{
-    Extremum, ResponseRipple, find_max_over_freq, find_min_over_freq, max_amp_current,
-    max_component_current, max_component_loss, min_input_impedance, min_total_impedance,
-    passband_ripple_db, sum_response_ripple,
+    Extremum, ResponseRipple, find_max_over_freq, find_min_over_freq, find_ripple_over_freq,
+    max_amp_current, max_component_current, max_component_loss, min_input_impedance,
+    min_total_impedance, passband_ripple_db, sum_response_ripple,
 };
 
 /// Dynamisches (von `const N` entkoppeltes) Ergebnis eines gewichteten Levenberg-Marquardt-Fits.

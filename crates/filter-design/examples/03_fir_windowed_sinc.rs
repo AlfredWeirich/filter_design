@@ -9,9 +9,9 @@
 //!    vs. `filter_zero_phase` vs. kausales elliptisches IIR
 //!
 //! Aufruf:
-//! - Interaktives Fenster: `cargo run --example 08_fir_windowed_sinc`
-//! - Browser-Export:       `cargo run --example 08_fir_windowed_sinc -- --browser`
-//! - HTML-Datei speichern: `cargo run --example 08_fir_windowed_sinc -- --save-html out.html`
+//! - Interaktives Fenster: `cargo run -p filter-design --example 03_fir_windowed_sinc`
+//! - Browser-Export:       `cargo run -p filter-design --example 03_fir_windowed_sinc -- --browser`
+//! - HTML-Datei speichern: `cargo run -p filter-design --example 03_fir_windowed_sinc -- --save-html out.html`
 
 use core::f64::consts::TAU;
 use std::error::Error;
