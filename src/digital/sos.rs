@@ -1,7 +1,6 @@
 //! Kaskadierter digitaler IIR-Filter ([`SosFilter`]) und zustandsbehaftete
 //! Echtzeit-Ausführung ([`StreamingSos`]) in *Direct Form II Transposed*.
 
-use core::f64::consts::TAU;
 use num_complex::Complex64;
 
 use crate::digital::bilinear::design_digital_zpk;
@@ -11,7 +10,7 @@ use crate::error::{FilterError, FilterResult};
 use crate::order::{FilterMaskSpec, OrderEstimate, OrderFamily, estimate_filter_order};
 use crate::prototypes::FilterFamily;
 use crate::transform::FilterBand;
-use crate::zpk::DigitalZpk;
+use crate::zpk::{DigitalZpk, digital_freq_to_omega};
 
 /// Digitaler IIR-Filter als Kaskade von Second-Order Sections ([`Biquad`]).
 #[derive(Debug, Clone, PartialEq)]
@@ -152,7 +151,8 @@ impl SosFilter {
         for sec in &self.sections {
             let s_zi = sec.steady_state_zi();
             out.push([s_zi[0] * dc_scale, s_zi[1] * dc_scale]);
-            dc_scale *= sec.dc_gain();
+            let g = sec.dc_gain();
+            dc_scale = if g.is_finite() { dc_scale * g } else { 0.0 };
         }
     }
 
@@ -167,7 +167,7 @@ impl SosFilter {
 
     /// Komplexer Frequenzgang $H(e^{j 2\pi f / f_s})$ bei Frequenz `freq_hz` in $\text{Hz}$.
     pub fn freq_response_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<Complex64> {
-        let omega = freq_to_omega(freq_hz, sample_rate_hz)?;
+        let omega = digital_freq_to_omega(freq_hz, sample_rate_hz)?;
         Ok(self.freq_response(omega))
     }
 
@@ -206,7 +206,7 @@ impl SosFilter {
 
     /// Analytische Gruppenlaufzeit $\tau_g(f)$ in Sekunden bei Frequenz `freq_hz` in $\text{Hz}$.
     pub fn group_delay_seconds(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
-        let omega = freq_to_omega(freq_hz, sample_rate_hz)?;
+        let omega = digital_freq_to_omega(freq_hz, sample_rate_hz)?;
         Ok(self.group_delay_samples(omega) / sample_rate_hz)
     }
 
@@ -280,11 +280,4 @@ impl StreamingSos {
         }
         Ok(())
     }
-}
-
-fn freq_to_omega(freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
-    if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
-        return Err(FilterError::InvalidSampleRate(sample_rate_hz));
-    }
-    Ok(TAU * freq_hz / sample_rate_hz)
 }

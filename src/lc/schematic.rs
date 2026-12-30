@@ -760,10 +760,15 @@ fn draw_element_v(scene: &mut Scene, comp: &PassiveComponent, x: f32, y1: f32, y
 }
 
 fn short_label(label: &str) -> String {
-    if label.len() <= 10 {
+    const MAX_CHARS: usize = 14;
+    let count = label.chars().count();
+    if count <= MAX_CHARS {
         label.to_owned()
     } else {
-        label.chars().take(10).collect()
+        // Mittel-Auslassung erhält sowohl den Zweig-Präfix als auch das Bauteil-Suffix (z. B. "_Trap2_C").
+        let head: String = label.chars().take(6).collect();
+        let tail: String = label.chars().skip(count - 6).collect();
+        format!("{head}..{tail}")
     }
 }
 
@@ -1097,7 +1102,7 @@ fn build_lc_scene(filter: &LcFilter, dark_theme: bool) -> Scene {
 fn build_crossover_scene(xo: &MultiWayCrossover, dark_theme: bool) -> Scene {
     let pal = Palette::from_dark(dark_theme);
     let margin_x = 46.0;
-    let bus_x = margin_x + 168.0;
+    let bus_x = margin_x + 176.0;
     let load_space = 215.0;
 
     let max_body_w = xo
@@ -1131,7 +1136,9 @@ fn build_crossover_scene(xo: &MultiWayCrossover, dark_theme: bool) -> Scene {
         pal.text,
     );
 
-    // Gemeinsame Verstärker-Sammelschiene (BUS+ / GND-) links.
+    // Gemeinsame Verstärker-Sammelschiene (BUS+ / GND-) links außerhalb der Zweigkarten.
+    let card_x = bus_x + 12.0;
+    let card_w = total_w - margin_x - card_x + 16.0;
     let mut cur_y = header_h;
     let mut bus_top_points = Vec::with_capacity(xo.ways.len());
     let mut bus_bot_points = Vec::with_capacity(xo.ways.len());
@@ -1141,9 +1148,9 @@ fn build_crossover_scene(xo: &MultiWayCrossover, dark_theme: bool) -> Scene {
         let y_bot = cur_y + h - 32.0;
 
         scene.rect(
-            bus_x - 12.0,
+            card_x,
             cur_y,
-            total_w - margin_x - bus_x + 28.0,
+            card_w,
             h,
             None,
             Some((1.2, pal.card_border)),
@@ -1153,12 +1160,11 @@ fn build_crossover_scene(xo: &MultiWayCrossover, dark_theme: bool) -> Scene {
         } else {
             way.name.clone()
         };
-        scene.text(bus_x + 18.0, cur_y + 10.0, badge, 1.9, TextAlign::Left, pal.inductor);
+        scene.text(card_x + 12.0, cur_y + 10.0, badge, 1.9, TextAlign::Left, pal.inductor);
 
         scene.line(bus_x, y_top, bus_x + 36.0, y_top, 2.4, pal.wire);
         scene.line(bus_x, y_bot, bus_x + 36.0, y_bot, 2.4, pal.wire);
-        scene.dot(bus_x, y_top, pal.wire);
-        scene.dot(bus_x, y_bot, pal.wire);
+        scene.dot(bus_x, y_top, pal.accent);
         bus_top_points.push(y_top);
         bus_bot_points.push(y_bot);
 
@@ -1189,30 +1195,30 @@ fn build_crossover_scene(xo: &MultiWayCrossover, dark_theme: bool) -> Scene {
             scene.dot(bus_gnd_x, by, pal.wire);
         }
 
+        // Einspeisung auf Höhe des obersten Zweigs (t0..b0): vermeidet Kollisionen bei
+        // gerader Zweiganzahl (2-Wege-Weiche) und kreuzt die erst bei b0 beginnende GND-Schiene nicht.
         let src_x = margin_x + 28.0;
-        let mid_top = 0.5 * (t0 + t_last);
-        let mid_bot = 0.5 * (b0 + b_last);
         draw_voltage_source(
             &mut scene,
             src_x,
-            mid_top,
-            mid_bot,
+            t0,
+            b0,
             "V_amp",
             Some(&format!("{:.1}V", xo.amp_voltage_rms)),
             pal,
         );
-        draw_ground_symbol(&mut scene, src_x, mid_bot, pal);
-        scene.line(src_x, mid_bot, bus_gnd_x, mid_bot, 2.4, pal.wire);
+        draw_ground_symbol(&mut scene, src_x, b0, pal);
+        scene.line(src_x, b0, bus_gnd_x, b0, 2.4, pal.wire);
         if xo.amp_output_ohm > 0.0 {
             let r_amp = PassiveComponent::Resistor {
                 label: "R_amp".to_owned(),
                 ohm: xo.amp_output_ohm,
             };
-            draw_element_h(&mut scene, &r_amp, src_x, bus_x, mid_top, pal);
+            draw_element_h(&mut scene, &r_amp, src_x, bus_x, t0, pal);
         } else {
-            scene.line(src_x, mid_top, bus_x, mid_top, 2.4, pal.wire);
+            scene.line(src_x, t0, bus_x, t0, 2.4, pal.wire);
         }
-        scene.text(bus_x - 4.0, t0 - 18.0, "BUS+", 1.6, TextAlign::Right, pal.accent);
+        scene.text(bus_x, t0 - 20.0, "BUS+", 1.6, TextAlign::Center, pal.accent);
         scene.text(bus_gnd_x - 4.0, b0 - 18.0, "GND", 1.6, TextAlign::Right, pal.muted);
     }
 
@@ -1957,5 +1963,24 @@ mod tests {
         assert!(xo_svg.contains("VERPOLT") && xo_svg.contains("<polygon "));
         let xo_rgb = xo.render_schematic_rgb(960, 600, false).unwrap();
         assert_eq!(xo_rgb.len(), 960 * 600 * 3);
+
+        // 2-Wege-Weiche & UTF-8-/Cauer-Label-Eindeutigkeit in short_label.
+        let xo_2way = MultiWayCrossover::new(
+            15.0,
+            0.05,
+            vec![
+                CrossoverWay::normal("Woofer", xo.ways[0].filter.clone()),
+                CrossoverWay::inverted("Tweeter", xo.ways[2].filter.clone()),
+            ],
+        )
+        .unwrap();
+        let svg_2way = xo_2way.to_svg_schematic(true);
+        assert!(svg_2way.contains("2-Wege-Frequenzweiche"));
+        assert!(svg_2way.contains("R_amp"));
+        assert_eq!(short_label("HP_S2_Trap1_L"), "HP_S2_Trap1_L");
+        assert_ne!(
+            short_label("Mitteltöner_Stufe2_Trap1_L"),
+            short_label("Mitteltöner_Stufe2_Trap2_C")
+        );
     }
 }

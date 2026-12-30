@@ -108,8 +108,9 @@ pub use order::{
     design_analog_from_mask, ellipord, estimate_filter_order,
 };
 pub use prototypes::{
-    BesselNorm, FilterFamily, besselap, buttap, cheb1ap, cheb2ap, ellipap, elliptic_selectivity_k,
-    linkwitz_riley_ap, prototype_zpk,
+    BesselNorm, FilterFamily, MAX_ELLIPTIC_ORDER, MAX_LINKWITZ_RILEY_ORDER, MAX_PROTOTYPE_ORDER,
+    besselap, buttap, cheb1ap, cheb2ap, ellipap, elliptic_selectivity_k, linkwitz_riley_ap,
+    prototype_zpk,
 };
 pub use sim::{
     BranchAcSnapshot, BranchTransientResult, ComponentAcState, ComponentKind, CrossoverAcSnapshot,
@@ -123,3 +124,7 @@ pub use transform::{
     lp2bs_zpk, lp2hp_zpk, lp2lp_zpk, transform_analog_zpk,
 };
 pub use zpk::{AnalogZpk, DigitalZpk, unwrap_phase_deg, unwrap_phase_rad};
+
+#[cfg(all(doctest, feature = "fitting"))]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;

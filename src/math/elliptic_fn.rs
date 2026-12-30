@@ -245,6 +245,23 @@ pub fn jacobi_elliptic(u: f64, k: f64) -> FilterResult<JacobiValues> {
     if !k.is_finite() || !(0.0..1.0).contains(&k) {
         return Err(FilterError::InvalidEllipticModulus(k));
     }
+    let k_prime = ((1.0 - k) * (1.0 + k)).sqrt();
+    jacobi_elliptic_with_comp(u, k, k_prime)
+}
+
+/// Auslöschungsfreie Variante von [`jacobi_elliptic`] mit explizit übergebenem komplementärem
+/// Modul $k' = \sqrt{1 - k^2} \in (0, 1]$.
+///
+/// Behält volle Genauigkeit auch dann, wenn $k' \lesssim 10^{-8}$ so klein ist, dass $k$ in `f64`
+/// auf `1.0` rundet.
+pub(crate) fn jacobi_elliptic_with_comp(
+    u: f64,
+    k: f64,
+    k_prime: f64,
+) -> FilterResult<JacobiValues> {
+    if !k.is_finite() || !k_prime.is_finite() || !(0.0..=1.0).contains(&k) || k_prime < 0.0 {
+        return Err(FilterError::InvalidEllipticModulus(k));
+    }
     if !u.is_finite() {
         return Err(FilterError::ConvergenceFailure {
             context: "jacobi_elliptic (nicht-endliches u)",
@@ -260,11 +277,21 @@ pub fn jacobi_elliptic(u: f64, k: f64) -> FilterResult<JacobiValues> {
             cd: cn,
         });
     }
+    if k_prime == 0.0 {
+        let sn = u.tanh();
+        let sech = 1.0 / u.cosh();
+        return Ok(JacobiValues {
+            sn,
+            cn: sech,
+            dn: sech,
+            cd: 1.0,
+        });
+    }
 
     let mut a = [0.0_f64; MAX_JACOBI_STEPS];
     let mut c = [0.0_f64; MAX_JACOBI_STEPS];
     a[0] = 1.0;
-    let mut b_curr = ((1.0 - k) * (1.0 + k)).sqrt();
+    let mut b_curr = k_prime;
     c[0] = k;
 
     let mut last = 0;
@@ -288,7 +315,8 @@ pub fn jacobi_elliptic(u: f64, k: f64) -> FilterResult<JacobiValues> {
     }
 
     let (sn, cn) = phi.sin_cos();
-    let dn = ((1.0 - k * sn) * (1.0 + k * sn)).max(0.0).sqrt();
+    // Auslöschungsfrei nahe sn = ±1, k → 1: dn = sqrt(cn² + k'² · sn²).
+    let dn = cn.hypot(k_prime * sn);
     let cd = cn / dn;
     Ok(JacobiValues { sn, cn, dn, cd })
 }
@@ -298,6 +326,20 @@ pub fn jacobi_elliptic(u: f64, k: f64) -> FilterResult<JacobiValues> {
 /// über die Additionstheoreme (Abramowitz & Stegun 16.21).
 pub fn jacobi_elliptic_complex(u: Complex64, k: f64) -> FilterResult<ComplexJacobiValues> {
     if !k.is_finite() || !(0.0..1.0).contains(&k) {
+        return Err(FilterError::InvalidEllipticModulus(k));
+    }
+    let k_prime = ((1.0 - k) * (1.0 + k)).sqrt();
+    jacobi_elliptic_complex_with_comp(u, k, k_prime)
+}
+
+/// Auslöschungsfreie Variante von [`jacobi_elliptic_complex`] mit explizitem komplementärem
+/// Modul $k' = \sqrt{1 - k^2}$.
+pub(crate) fn jacobi_elliptic_complex_with_comp(
+    u: Complex64,
+    k: f64,
+    k_prime: f64,
+) -> FilterResult<ComplexJacobiValues> {
+    if !k.is_finite() || !k_prime.is_finite() || !(0.0..=1.0).contains(&k) || k_prime < 0.0 {
         return Err(FilterError::InvalidEllipticModulus(k));
     }
     if !u.re.is_finite() || !u.im.is_finite() {
@@ -317,8 +359,7 @@ pub fn jacobi_elliptic_complex(u: Complex64, k: f64) -> FilterResult<ComplexJaco
         });
     }
 
-    let r = jacobi_elliptic(u.re, k)?;
-    let k_prime = ((1.0 - k) * (1.0 + k)).sqrt();
+    let r = jacobi_elliptic_with_comp(u.re, k, k_prime)?;
 
     // Für extrem kleine Module k (k' == 1.0 in f64) gehen die Jacobi-Funktionen
     // von k' exakt in die Hyperbelfunktionen über.
@@ -326,7 +367,7 @@ pub fn jacobi_elliptic_complex(u: Complex64, k: f64) -> FilterResult<ComplexJaco
         let sech = 1.0 / u.im.cosh();
         (u.im.tanh(), sech, sech)
     } else {
-        let im = jacobi_elliptic(u.im, k_prime)?;
+        let im = jacobi_elliptic_with_comp(u.im, k_prime, k)?;
         (im.sn, im.cn, im.dn)
     };
 
@@ -335,7 +376,23 @@ pub fn jacobi_elliptic_complex(u: Complex64, k: f64) -> FilterResult<ComplexJaco
     let sn = Complex64::new(r.sn * d1, r.cn * r.dn * s1 * c1) / denom;
     let cn = Complex64::new(r.cn * c1, -r.sn * r.dn * s1 * d1) / denom;
     let dn = Complex64::new(r.dn * c1 * d1, -k2 * r.sn * r.cn * s1) / denom;
-    let cd = cn / dn;
+
+    // Auslöschungsfreie Darstellung für cd = cn / dn über k'² = 1 - k²:
+    // Im(cn · conj(dn)) proportional zu (k²·cn_r² - dn_r²·d1²) == -k'² · denom.
+    // Vermeidet vollständige Stellenauslöschung für k -> 1 (k' <= 1e-8 bei hohen Ordnungen).
+    let dn_re = r.dn * c1 * d1;
+    let dn_im = k2 * r.sn * r.cn * s1;
+    let cd_den = dn_re * dn_re + dn_im * dn_im;
+    let cd = if cd_den > 0.0 {
+        let scale = denom / cd_den;
+        let kp2 = k_prime * k_prime;
+        Complex64::new(
+            scale * (r.cn * r.dn * d1),
+            -scale * (kp2 * r.sn * s1 * c1),
+        )
+    } else {
+        cn / dn
+    };
 
     Ok(ComplexJacobiValues { sn, cn, dn, cd })
 }

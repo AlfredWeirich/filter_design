@@ -102,6 +102,24 @@ impl LcFilter {
         Ok(cloned)
     }
 
+    /// Quantisiert sämtliche Bauteile (`L`, `C` und `R`, z. B. Zobel-/L-Pad-Widerstände)
+    /// *in-place* auf die gegebene [`ESeries`].
+    pub fn quantize_all_in_place(&mut self, series: ESeries) -> FilterResult<()> {
+        for stage in &mut self.stages {
+            stage
+                .branch
+                .try_for_each_component_mut(&mut |c| c.quantize_all_in_place(series))?;
+        }
+        Ok(())
+    }
+
+    /// Gibt eine Kopie dieses Filters mit auf `series` quantisierten `L`-, `C`- und `R`-Werten zurück.
+    pub fn quantized_all(&self, series: ESeries) -> FilterResult<Self> {
+        let mut cloned = self.clone();
+        cloned.quantize_all_in_place(series)?;
+        Ok(cloned)
+    }
+
     /// Prägt sämtlichen Spulen den Gleichstromwiderstand `r_dc_ohm` und optional eine AC-Güte `q_loss` auf.
     pub fn with_inductor_losses(
         mut self,
@@ -258,10 +276,15 @@ impl LcFilter {
     }
 
     /// Hängt ein impedanzneutrales L-Pad zur Pegelabsenkung unmittelbar vor die Last an.
+    ///
+    /// Beim ersten Aufruf lauten die Labels `"LPad_Rser"` und `"LPad_Rpar"`, bei weiteren
+    /// Aufrufen automatisch `"LPad2_Rser"` / `"LPad2_Rpar"` usw., sodass Bauteilnamen
+    /// innerhalb eines Zweigs eindeutig bleiben.
     pub fn append_lpad(&mut self, attenuation_db: f64, nominal_ohm: f64) -> FilterResult<()> {
         let lpad = LPadAttenuator::design(attenuation_db, nominal_ohm)?;
-        let r_ser = PassiveComponent::resistor("LPad_Rser", lpad.r_series_ohm)?;
-        let r_par = PassiveComponent::resistor("LPad_Rpar", lpad.r_parallel_ohm)?;
+        let prefix = self.unique_group_prefix("LPad", &["_Rser", "_Rpar"]);
+        let r_ser = PassiveComponent::resistor(format!("{prefix}_Rser"), lpad.r_series_ohm)?;
+        let r_par = PassiveComponent::resistor(format!("{prefix}_Rpar"), lpad.r_parallel_ohm)?;
         self.stages.push(LadderStage {
             placement: StagePlacement::Series,
             branch: TwoTerminal::Element(r_ser),
@@ -274,9 +297,13 @@ impl LcFilter {
     }
 
     /// Hängt ein paralleles RC-Zobel-Glied unmittelbar vor die Last zur Impedanzlinearisierung an.
+    ///
+    /// Beim ersten Aufruf lauten die Labels `"Zobel_R"` und `"Zobel_C"`, bei weiteren
+    /// Aufrufen automatisch `"Zobel2_R"` / `"Zobel2_C"` usw.
     pub fn append_zobel(&mut self, r_ohm: f64, c_farad: f64) -> FilterResult<()> {
-        let r = PassiveComponent::resistor("Zobel_R", r_ohm)?;
-        let c = RealCapacitor::ideal("Zobel_C", c_farad)?;
+        let prefix = self.unique_group_prefix("Zobel", &["_R", "_C"]);
+        let r = PassiveComponent::resistor(format!("{prefix}_R"), r_ohm)?;
+        let c = RealCapacitor::ideal(format!("{prefix}_C"), c_farad)?;
         self.stages.push(LadderStage {
             placement: StagePlacement::Shunt,
             branch: TwoTerminal::Series(vec![
@@ -287,11 +314,43 @@ impl LcFilter {
         Ok(())
     }
 
+    fn unique_group_prefix(&self, base: &str, suffixes: &[&str]) -> String {
+        let existing = self.component_labels();
+        let collides = |cand: &str| {
+            suffixes.iter().any(|sfx| {
+                let target = format!("{cand}{sfx}");
+                existing.iter().any(|lbl| lbl == &target)
+            })
+        };
+        if !collides(base) {
+            return base.to_owned();
+        }
+        let mut idx = 2usize;
+        loop {
+            let cand = format!("{base}{idx}");
+            if !collides(&cand) {
+                return cand;
+            }
+            idx += 1;
+        }
+    }
+
     /// Gibt `(V_load / V_source, Z_in)` bei Frequenz `freq_hz` in $\text{Hz}$ zurück.
     ///
     /// Behandelt exakte Übertragungsnullstellen (Kurzschluss im Querzweig oder Leerlauf im
     /// Längszweig) sauber ohne `NaN`.
     pub fn eval_port_hz(&self, freq_hz: f64) -> (Complex64, Complex64) {
+        self.eval_port_inner(freq_hz, self.termination.source_ohm())
+    }
+
+    /// Allokationsfreie Bus-Auswertung `(V_load / V_in, Z_in)` direkt ab den Filter-Eingangsklemmen
+    /// (ohne vorgeschalteten Quellenwiderstand $R_S$).
+    #[cfg(feature = "fitting")]
+    pub(crate) fn eval_bus_port_hz(&self, freq_hz: f64) -> (Complex64, Complex64) {
+        self.eval_port_inner(freq_hz, 0.0)
+    }
+
+    fn eval_port_inner(&self, freq_hz: f64, r_source_ohm: f64) -> (Complex64, Complex64) {
         let omega = TAU * freq_hz;
         let z_load = self.load.impedance(omega);
         let mut v = Complex64::new(1.0, 0.0);
@@ -337,7 +396,7 @@ impl LcFilter {
         let h = if blocked {
             Complex64::new(0.0, 0.0)
         } else {
-            let v_src = v + i * self.termination.source_ohm();
+            let v_src = v + i * r_source_ohm;
             if v_src.norm_sqr() <= 1e-60 {
                 Complex64::new(0.0, 0.0)
             } else {
@@ -372,17 +431,23 @@ impl LcFilter {
 
     /// Leistungsverstärkungs-Transmissionsparameter $S_{21}$ in $\text{dB}$.
     ///
-    /// Bei [`TerminationSpec::DoublyTerminated`] gilt:
-    /// $$S_{21} = 2\sqrt{\frac{R_S}{R_L}}\frac{V_{\text{load}}}{V_{\text{source}}}.$$
+    /// Bei [`TerminationSpec::DoublyTerminated`] wird das tatsächliche Transducer Power Gain
+    /// $|S_{21}(\omega)|^2 = P_{\text{load}}(\omega) / P_{\text{avail}}$ bezüglich `self.load`
+    /// ausgewertet (für ohmsche Nennlast $R_L$ identisch zu $2\sqrt{R_S / R_L}\,|V_{\text{load}} / V_{\text{source}}|$).
     /// Bei [`TerminationSpec::VoltageSource`] entspricht $S_{21}$ dem Spannungsmaß `voltage_gain_db_hz`.
     pub fn s21_transducer_db_hz(&self, freq_hz: f64) -> f64 {
         let h = self.transfer_function_hz(freq_hz);
         let scale = match self.termination {
             TerminationSpec::VoltageSource { .. } => 1.0,
-            TerminationSpec::DoublyTerminated {
-                source_ohm,
-                load_ohm,
-            } => 2.0 * (source_ohm / load_ohm).sqrt(),
+            TerminationSpec::DoublyTerminated { source_ohm, .. } => {
+                let z_load = self.load.impedance(TAU * freq_hz);
+                if z_load.norm_sqr() <= 1e-60 {
+                    0.0
+                } else {
+                    let g_load = (Complex64::new(1.0, 0.0) / z_load).re.max(0.0);
+                    2.0 * (source_ohm * g_load).sqrt()
+                }
+            }
         };
         mag_to_db((scale * h).norm())
     }
@@ -700,5 +765,125 @@ mod tests {
             .unwrap();
         assert!(lossy.s21_transducer_db_hz(500.0) < ideal.s21_transducer_db_hz(500.0));
         assert!(lossy.s11_return_loss_db_hz(500.0) <= 0.0);
+    }
+
+    #[test]
+    fn unequal_terminations_match_darlington_theory_for_both_topologies() {
+        let r_up = TerminationSpec::DoublyTerminated {
+            source_ohm: 50.0,
+            load_ohm: 100.0,
+        };
+        let r_down = TerminationSpec::DoublyTerminated {
+            source_ohm: 100.0,
+            load_ohm: 50.0,
+        };
+        let dc_mismatch_db = 10.0 * (4.0 * 2.0 / 9.0_f64).log10(); // -0.511525 dB
+
+        // 1. Ungerade Ordnungen: sowohl TSeriesFirst als auch PiShuntFirst müssen für R_L > R_S und R_L < R_S exakt funktionieren.
+        let odd_families = [
+            FilterFamily::Butterworth,
+            FilterFamily::Bessel {
+                norm: BesselNorm::Cutoff3dB,
+            },
+            FilterFamily::Chebyshev1 { ripple_db: 0.5 },
+            FilterFamily::Chebyshev2 {
+                stopband_atten_db: 40.0,
+            },
+            FilterFamily::Elliptic {
+                ripple_db: 0.5,
+                stopband_atten_db: 40.0,
+            },
+        ];
+
+        for &family in &odd_families {
+            for &term in &[r_up, r_down] {
+                for &topo in &[LcTopology::TSeriesFirst, LcTopology::PiShuntFirst] {
+                    let band = FilterBand::Lowpass { cutoff_hz: 1_000.0 };
+                    let lc = LcFilter::design(family, 3, band, term, topo).unwrap();
+                    let zpk = design_analog_zpk(family, 3, band).unwrap();
+
+                    // DC-Eingangsimpedanz muss exakt load_ohm entsprechen.
+                    assert_abs_diff_eq!(
+                        lc.input_impedance_hz(1e-3).re,
+                        term.load_ohm(),
+                        epsilon = 1e-5
+                    );
+
+                    for i in 0..40 {
+                        let f = 20.0 * 500.0_f64.powf(i as f64 / 39.0);
+                        let expected_s21 = zpk.magnitude_db_hz(f) + dc_mismatch_db;
+                        if expected_s21.is_finite() && expected_s21 > -80.0 {
+                            let got_s21 = lc.s21_transducer_db_hz(f);
+                            assert!(
+                                (got_s21 - expected_s21).abs() < 1e-7,
+                                "Unequal-DT Fehler ({family:?}, {term:?}, {topo:?}, f={f:.1}): got={got_s21}, exp={expected_s21}"
+                            );
+                        }
+                        // Feldtkeller-Leistungserhaltung im verlustfreien Zweitor: |S11|^2 + |S21|^2 == 1
+                        let s11_lin = 10.0_f64.powf(lc.s11_return_loss_db_hz(f) / 10.0);
+                        let s21_lin = 10.0_f64.powf(lc.s21_transducer_db_hz(f) / 10.0);
+                        assert_abs_diff_eq!(s11_lin + s21_lin, 1.0, epsilon = 1e-9);
+                    }
+                }
+            }
+        }
+
+        // 2. Gerade Ordnungen ohne Übertrager: R_L > R_S -> TSeriesFirst ok, PiShuntFirst abgelehnt (und umgekehrt).
+        let bw4_up = LcFilter::design(
+            FilterFamily::Butterworth,
+            4,
+            FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+            r_up,
+            LcTopology::TSeriesFirst,
+        )
+        .unwrap();
+        assert_abs_diff_eq!(bw4_up.input_impedance_hz(1e-3).re, 100.0, epsilon = 1e-5);
+        assert_abs_diff_eq!(
+            bw4_up.s21_transducer_db_hz(1_000.0),
+            -3.010_299_956_6 + dc_mismatch_db,
+            epsilon = 1e-6
+        );
+        assert!(
+            LcFilter::design(
+                FilterFamily::Butterworth,
+                4,
+                FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+                r_up,
+                LcTopology::PiShuntFirst,
+            )
+            .is_err()
+        );
+
+        let bw4_down = LcFilter::design(
+            FilterFamily::Butterworth,
+            4,
+            FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+            r_down,
+            LcTopology::PiShuntFirst,
+        )
+        .unwrap();
+        assert_abs_diff_eq!(bw4_down.input_impedance_hz(1e-3).re, 50.0, epsilon = 1e-5);
+        assert!(
+            LcFilter::design(
+                FilterFamily::Butterworth,
+                4,
+                FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+                r_down,
+                LcTopology::TSeriesFirst,
+            )
+            .is_err()
+        );
+
+        // 3. Mehrfaches append_zobel / append_lpad erzeugt eindeutige Bauteil-Labels.
+        let mut multi = bw4_up.clone();
+        multi.append_zobel(8.0, 10e-6).unwrap();
+        multi.append_zobel(12.0, 4.7e-6).unwrap();
+        multi.append_lpad(3.0, 8.0).unwrap();
+        multi.append_lpad(2.0, 8.0).unwrap();
+        let labels = multi.component_labels();
+        let mut unique = labels.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(labels.len(), unique.len());
     }
 }

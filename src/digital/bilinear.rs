@@ -30,6 +30,10 @@ pub fn bilinear_zpk(analog: &AnalogZpk, sample_rate_hz: f64) -> FilterResult<Dig
     }
 
     let c = 2.0 * sample_rate_hz;
+    bilinear_zpk_with_c(analog, c)
+}
+
+fn bilinear_zpk_with_c(analog: &AnalogZpk, c: f64) -> FilterResult<DigitalZpk> {
     let c_c = Complex64::new(c, 0.0);
     let pole_tol = 1e-14 * c;
     let rel_deg = analog.poles.len() - analog.zeros.len();
@@ -90,34 +94,36 @@ pub fn design_digital_zpk(
     }
     let nyquist_hz = 0.5 * sample_rate_hz;
 
+    // Skalierungsinvariantes normiertes Pre-Warping w_tilde = tan(pi * f / fs) mit c = 1.0
+    // vermeidet jeden (2 * fs)^N-Zwischenüberlauf oder -unterlauf bei extremen Abtastraten.
     let analog = match band {
         FilterBand::Lowpass { cutoff_hz } => {
-            let wc = prewarp_omega(cutoff_hz, sample_rate_hz, nyquist_hz)?;
+            let wc = prewarp_norm(cutoff_hz, sample_rate_hz, nyquist_hz)?;
             let proto = prototype_zpk(family, order)?;
             lp2lp_zpk(&proto, wc)?
         }
         FilterBand::Highpass { cutoff_hz } => {
-            let wc = prewarp_omega(cutoff_hz, sample_rate_hz, nyquist_hz)?;
+            let wc = prewarp_norm(cutoff_hz, sample_rate_hz, nyquist_hz)?;
             let proto = prototype_zpk(family, order)?;
             lp2hp_zpk(&proto, wc)?
         }
         FilterBand::Bandpass { low_hz, high_hz } => {
-            let (w0, bw) = prewarp_band_edges(low_hz, high_hz, sample_rate_hz, nyquist_hz)?;
+            let (w0, bw) = prewarp_band_edges_norm(low_hz, high_hz, sample_rate_hz, nyquist_hz)?;
             let proto = prototype_zpk(family, order)?;
             lp2bp_zpk(&proto, w0, bw)?
         }
         FilterBand::Bandstop { low_hz, high_hz } => {
-            let (w0, bw) = prewarp_band_edges(low_hz, high_hz, sample_rate_hz, nyquist_hz)?;
+            let (w0, bw) = prewarp_band_edges_norm(low_hz, high_hz, sample_rate_hz, nyquist_hz)?;
             let proto = prototype_zpk(family, order)?;
             lp2bs_zpk(&proto, w0, bw)?
         }
         FilterBand::Allpass { center_hz, q } => {
-            let w0 = prewarp_omega(center_hz, sample_rate_hz, nyquist_hz)?;
+            let w0 = prewarp_norm(center_hz, sample_rate_hz, nyquist_hz)?;
             allpass_2nd_order_zpk(w0 / TAU, q)?
         }
     };
 
-    bilinear_zpk(&analog, sample_rate_hz)
+    bilinear_zpk_with_c(&analog, 1.0)
 }
 
 /// Entwirft ein digitales Allpass-Phasenkorrekturglied 1. Ordnung in ZPK-Form.
@@ -131,29 +137,29 @@ pub fn design_digital_allpass_1st_zpk(
         return Err(FilterError::InvalidSampleRate(sample_rate_hz));
     }
     let nyquist_hz = 0.5 * sample_rate_hz;
-    let w0 = prewarp_omega(break_hz, sample_rate_hz, nyquist_hz)?;
+    let w0 = prewarp_norm(break_hz, sample_rate_hz, nyquist_hz)?;
     let analog = allpass_1st_order_zpk(w0 / TAU)?;
-    bilinear_zpk(&analog, sample_rate_hz)
+    bilinear_zpk_with_c(&analog, 1.0)
 }
 
-fn prewarp_omega(freq_hz: f64, sample_rate_hz: f64, nyquist_hz: f64) -> FilterResult<f64> {
+fn prewarp_norm(freq_hz: f64, sample_rate_hz: f64, nyquist_hz: f64) -> FilterResult<f64> {
     if !freq_hz.is_finite() || freq_hz <= 0.0 || freq_hz >= nyquist_hz {
         return Err(FilterError::InvalidCutoff {
             cutoff_hz: freq_hz,
             nyquist_hz,
         });
     }
-    Ok(2.0 * sample_rate_hz * (PI * freq_hz / sample_rate_hz).tan())
+    Ok((PI * freq_hz / sample_rate_hz).tan())
 }
 
-fn prewarp_band_edges(
+fn prewarp_band_edges_norm(
     low_hz: f64,
     high_hz: f64,
     sample_rate_hz: f64,
     nyquist_hz: f64,
 ) -> FilterResult<(f64, f64)> {
-    let w1 = prewarp_omega(low_hz, sample_rate_hz, nyquist_hz)?;
-    let w2 = prewarp_omega(high_hz, sample_rate_hz, nyquist_hz)?;
+    let w1 = prewarp_norm(low_hz, sample_rate_hz, nyquist_hz)?;
+    let w2 = prewarp_norm(high_hz, sample_rate_hz, nyquist_hz)?;
     if low_hz >= high_hz {
         return Err(FilterError::InvalidBandEdges { low_hz, high_hz });
     }

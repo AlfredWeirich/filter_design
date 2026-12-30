@@ -11,11 +11,11 @@ pub mod elliptic;
 pub mod linkwitz_riley;
 
 pub use bessel::besselap;
-pub use butterworth::buttap;
+pub use butterworth::{MAX_PROTOTYPE_ORDER, buttap};
 pub use chebyshev1::cheb1ap;
 pub use chebyshev2::cheb2ap;
-pub use elliptic::{ellipap, elliptic_selectivity_k};
-pub use linkwitz_riley::linkwitz_riley_ap;
+pub use elliptic::{MAX_ELLIPTIC_ORDER, ellipap, elliptic_selectivity_k};
+pub use linkwitz_riley::{MAX_LINKWITZ_RILEY_ORDER, linkwitz_riley_ap};
 
 use crate::error::FilterResult;
 use crate::zpk::AnalogZpk;

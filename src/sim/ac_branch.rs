@@ -517,6 +517,253 @@ pub(crate) fn parallel_z(z1: Complex64, z2: Complex64) -> Complex64 {
     }
 }
 
+/// Allokationsfreier Arbeitsspeicher für schnelle Bauteilstrom-Sweeps (z. B. FFT-Bins in `transient.rs`).
+#[derive(Debug, Default)]
+pub(crate) struct FastBranchScratch {
+    z_stage: Vec<Complex64>,
+    z_after: Vec<Complex64>,
+    comp_currents: Vec<Complex64>,
+}
+
+/// Kompaktes AC-Zweigergebnis ohne Heap-/String-Allokationen (erlaubt auch exaktes DC `freq_hz == 0.0`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FastBranchPort {
+    pub v_in: Complex64,
+    pub i_in: Complex64,
+    pub v_load: Complex64,
+    pub i_load: Complex64,
+}
+
+impl FastBranchScratch {
+    #[inline]
+    pub(crate) fn comp_currents(&self) -> &[Complex64] {
+        &self.comp_currents
+    }
+}
+
+/// Löst einen Zweig bei `freq_hz >= 0.0` aus einer Quellen-EMK `v_source_rms` (inkl. `R_S`),
+/// ohne `String`-Labels oder neue `Vec`s pro Frequenzpunkt zu allokieren.
+pub(crate) fn solve_branch_from_source_fast(
+    filter: &LcFilter,
+    freq_hz: f64,
+    v_source_rms: Complex64,
+    scratch: &mut FastBranchScratch,
+) -> FilterResult<FastBranchPort> {
+    if !freq_hz.is_finite() || freq_hz < 0.0 {
+        return Err(FilterError::InvalidAnalogFrequency(freq_hz));
+    }
+    let omega = TAU * freq_hz;
+    let (z_load, z_in) =
+        fill_backward_impedances(filter, omega, &mut scratch.z_stage, &mut scratch.z_after);
+
+    let r_s = filter.termination.source_ohm();
+    let (v_in, i_in) = if r_s == 0.0 {
+        if z_in.norm_sqr() <= 1e-60 {
+            if v_source_rms.norm_sqr() <= 1e-60 {
+                (Complex64::new(0.0, 0.0), Complex64::new(0.0, 0.0))
+            } else {
+                return Err(FilterError::SynthesisFailed(
+                    "Kurzschluss (Z_in = 0 Ω) direkt an idealer Bus-Spannungsquelle".into(),
+                ));
+            }
+        } else {
+            (v_source_rms, v_source_rms / z_in)
+        }
+    } else if z_in.norm_sqr() <= 1e-60 {
+        (Complex64::new(0.0, 0.0), v_source_rms / r_s)
+    } else {
+        let y_in = Complex64::new(1.0, 0.0) / z_in;
+        let v_bus = v_source_rms / (Complex64::new(1.0, 0.0) + y_in * r_s);
+        (v_bus, v_bus * y_in)
+    };
+
+    Ok(forward_currents_only(
+        filter, omega, v_in, i_in, z_load, scratch,
+    ))
+}
+
+/// Berechnet die Zweig-Eingangsimpedanz bei `freq_hz >= 0.0` in den vorallokierten `scratch`.
+pub(crate) fn prepare_branch_at_bus_fast(
+    filter: &LcFilter,
+    freq_hz: f64,
+    scratch: &mut FastBranchScratch,
+) -> (Complex64, Complex64) {
+    let omega = TAU * freq_hz;
+    fill_backward_impedances(filter, omega, &mut scratch.z_stage, &mut scratch.z_after)
+}
+
+/// Propagiert nach [`prepare_branch_at_bus_fast`] die aufgeprägte Busspannung `v_in_rms` und `i_in_rms`
+/// ohne Heap-Allokationen bis in alle Bauteilströme.
+pub(crate) fn finish_branch_at_bus_fast(
+    filter: &LcFilter,
+    freq_hz: f64,
+    v_in: Complex64,
+    i_in: Complex64,
+    z_load: Complex64,
+    scratch: &mut FastBranchScratch,
+) -> FastBranchPort {
+    forward_currents_only(filter, TAU * freq_hz, v_in, i_in, z_load, scratch)
+}
+
+fn fill_backward_impedances(
+    filter: &LcFilter,
+    omega: f64,
+    z_stage: &mut Vec<Complex64>,
+    z_after: &mut Vec<Complex64>,
+) -> (Complex64, Complex64) {
+    let n = filter.stages.len();
+    let z_load = filter.load.impedance(omega);
+    z_stage.resize(n, Complex64::new(0.0, 0.0));
+    z_after.resize(n, Complex64::new(0.0, 0.0));
+    let mut z_acc = z_load;
+
+    for m in (0..n).rev() {
+        let zb = filter.stages[m].branch.impedance(omega);
+        z_stage[m] = zb;
+        z_after[m] = z_acc;
+        z_acc = match filter.stages[m].placement {
+            StagePlacement::Series => zb + z_acc,
+            StagePlacement::Shunt => parallel_z(zb, z_acc),
+        };
+    }
+
+    (z_load, z_acc)
+}
+
+fn forward_currents_only(
+    filter: &LcFilter,
+    omega: f64,
+    v_in: Complex64,
+    i_in: Complex64,
+    z_load: Complex64,
+    scratch: &mut FastBranchScratch,
+) -> FastBranchPort {
+    let FastBranchScratch {
+        z_stage,
+        z_after,
+        comp_currents,
+    } = scratch;
+    comp_currents.clear();
+    let mut v_curr = v_in;
+    let mut i_curr = i_in;
+
+    for m in 0..filter.stages.len() {
+        let zb = z_stage[m];
+        let za = z_after[m];
+        let (v_branch, v_right, i_branch, i_right) = match filter.stages[m].placement {
+            StagePlacement::Series => {
+                let z_tot = zb + za;
+                let max_z = zb.norm().max(za.norm());
+                let (vb, vr) = if i_curr.norm_sqr() > 0.0 && z_tot.norm() <= 1e-8 * max_z {
+                    (i_curr * zb, i_curr * za)
+                } else if z_tot.norm_sqr() > 1e-60 {
+                    (v_curr * (zb / z_tot), v_curr * (za / z_tot))
+                } else {
+                    (i_curr * zb, Complex64::new(0.0, 0.0))
+                };
+                (vb, vr, i_curr, i_curr)
+            }
+            StagePlacement::Shunt => {
+                if zb.norm_sqr() <= 1e-60 {
+                    (
+                        Complex64::new(0.0, 0.0),
+                        Complex64::new(0.0, 0.0),
+                        i_curr,
+                        Complex64::new(0.0, 0.0),
+                    )
+                } else if za.norm_sqr() <= 1e-60 {
+                    (
+                        Complex64::new(0.0, 0.0),
+                        Complex64::new(0.0, 0.0),
+                        Complex64::new(0.0, 0.0),
+                        i_curr,
+                    )
+                } else {
+                    (v_curr, v_curr, v_curr / zb, v_curr / za)
+                }
+            }
+        };
+
+        decompose_currents_only(&filter.stages[m].branch, omega, v_branch, i_branch, comp_currents);
+        v_curr = v_right;
+        i_curr = i_right;
+    }
+
+    let v_load = v_curr;
+    let i_load = if z_load.norm_sqr() <= 1e-60 {
+        i_curr
+    } else {
+        v_load / z_load
+    };
+
+    FastBranchPort {
+        v_in,
+        i_in,
+        v_load,
+        i_load,
+    }
+}
+
+fn decompose_currents_only(
+    branch: &TwoTerminal,
+    omega: f64,
+    v_across: Complex64,
+    i_through: Complex64,
+    out: &mut Vec<Complex64>,
+) {
+    match branch {
+        TwoTerminal::Element(_) => out.push(i_through),
+        TwoTerminal::Series(children) => {
+            let mut z_sum = Complex64::new(0.0, 0.0);
+            let mut max_z = 0.0_f64;
+            for ch in children {
+                let zc = ch.impedance(omega);
+                z_sum += zc;
+                max_z = max_z.max(zc.norm());
+            }
+            let use_voltage_divider = z_sum.norm_sqr() > 1e-60
+                && (v_across.norm_sqr() > 0.0 || i_through.norm_sqr() == 0.0)
+                && !(i_through.norm_sqr() > 0.0 && z_sum.norm() <= 1e-8 * max_z);
+
+            for ch in children {
+                let zc = ch.impedance(omega);
+                let v_child = if use_voltage_divider {
+                    v_across * (zc / z_sum)
+                } else {
+                    i_through * zc
+                };
+                decompose_currents_only(ch, omega, v_child, i_through, out);
+            }
+        }
+        TwoTerminal::Parallel(children) => {
+            let mut n_short = 0usize;
+            for ch in children {
+                if ch.impedance(omega).norm_sqr() <= 1e-60 {
+                    n_short += 1;
+                }
+            }
+            if n_short > 0 {
+                let i_short = i_through / (n_short as f64);
+                for ch in children {
+                    let zc = ch.impedance(omega);
+                    let i_child = if zc.norm_sqr() <= 1e-60 {
+                        i_short
+                    } else {
+                        Complex64::new(0.0, 0.0)
+                    };
+                    decompose_currents_only(ch, omega, Complex64::new(0.0, 0.0), i_child, out);
+                }
+            } else {
+                for ch in children {
+                    let zc = ch.impedance(omega);
+                    let i_child = v_across / zc;
+                    decompose_currents_only(ch, omega, v_across, i_child, out);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

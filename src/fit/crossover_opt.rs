@@ -11,8 +11,11 @@
 //! Typischer Praxis-Workflow: Spulen auf E12 quantisieren und einfrieren, danach nur Kondensatoren
 //! und Widerstände nachtunen ([`ParamSelector::CAPACITORS_AND_RESISTORS`]).
 
+use std::cell::RefCell;
+
 use chifit::nalgebra::SVector;
 use chifit::FitModel;
+use num_complex::Complex64;
 
 use crate::error::{FilterError, FilterResult};
 use crate::fit::run_weighted_lm;
@@ -116,12 +119,22 @@ fn read_value(xo: &MultiWayCrossover, p: &CrossoverParam) -> FilterResult<f64> {
         num_ways: xo.ways.len(),
     })?;
     let mut found = None;
+    let mut count = 0usize;
     for stage in &way.filter.stages {
         stage.branch.for_each_component(&mut |comp| {
-            if found.is_none() && comp.label() == p.label {
-                found = Some(component_value(comp));
+            if comp.label() == p.label {
+                count += 1;
+                if found.is_none() {
+                    found = Some(component_value(comp));
+                }
             }
         });
+    }
+    if count > 1 {
+        return Err(FilterError::OptimizationFailed(format!(
+            "Mehrdeutiges Bauteil-Label '{}' kommt in Zweig {} mehrfach ({count}x) vor",
+            p.label, p.way
+        )));
     }
     found.ok_or_else(|| FilterError::ComponentNotFound(p.label.clone()))
 }
@@ -165,46 +178,230 @@ pub enum CrossoverFitChannel {
     Prior(usize),
 }
 
+struct ParamSlot {
+    params: Vec<f64>,
+    sum_ready: Vec<bool>,
+    sum_db: Vec<f64>,
+    way_db: Vec<Vec<f64>>,
+    z_ready: Vec<bool>,
+    z_penalty: Vec<f64>,
+}
+
+impl ParamSlot {
+    fn new(n_params: usize, n_f: usize, n_z: usize, num_ways: usize, has_way_targets: bool, has_z_floor: bool) -> Self {
+        Self {
+            params: Vec::with_capacity(n_params),
+            sum_ready: vec![false; n_f],
+            sum_db: vec![0.0; n_f],
+            way_db: if has_way_targets {
+                vec![vec![0.0; n_f]; num_ways]
+            } else {
+                Vec::new()
+            },
+            z_ready: if has_z_floor {
+                vec![false; n_z]
+            } else {
+                Vec::new()
+            },
+            z_penalty: if has_z_floor {
+                vec![0.0; n_z]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    fn reset_for(&mut self, p_slice: &[f64]) {
+        self.params.clear();
+        self.params.extend_from_slice(p_slice);
+        self.sum_ready.fill(false);
+        self.z_ready.fill(false);
+    }
+}
+
+struct CrossoverEvalCache {
+    xo_work: MultiWayCrossover,
+    applied_params: Vec<f64>,
+    applied_ok: bool,
+    slots: Vec<ParamSlot>,
+    next_evict: usize,
+    way_ports: Vec<(Complex64, Complex64)>,
+}
+
 struct CrossoverFitModel {
-    template: MultiWayCrossover,
     params: Vec<CrossoverParam>,
     freqs_hz: Vec<f64>,
     z_freqs_hz: Vec<f64>,
     z_min_ohm: f64,
+    has_way_targets: bool,
+    has_z_floor: bool,
+    cache: RefCell<CrossoverEvalCache>,
+}
+
+impl CrossoverFitModel {
+    /// Findet oder belegt einen Ringpuffer-Slot für `p_slice` (deckt Basisvektor + alle `2*N`
+    /// Finite-Differenzen-Spalten einer LM-Iteration ohne Thrashing ab).
+    fn ensure_slot(cache: &mut CrossoverEvalCache, p_slice: &[f64]) -> usize {
+        if let Some(idx) = cache
+            .slots
+            .iter()
+            .position(|s| s.params.as_slice() == p_slice)
+        {
+            return idx;
+        }
+        let idx = cache.next_evict;
+        cache.next_evict = (cache.next_evict + 1) % cache.slots.len();
+        cache.slots[idx].reset_for(p_slice);
+        idx
+    }
+
+    fn ensure_xo_applied(&self, cache: &mut CrossoverEvalCache, p_slice: &[f64]) -> bool {
+        if cache.applied_params.as_slice() == p_slice {
+            return cache.applied_ok;
+        }
+        cache.applied_params.clear();
+        cache.applied_params.extend_from_slice(p_slice);
+        cache.applied_ok =
+            write_values(&mut cache.xo_work, &self.params, p_slice.iter().map(|t| t.exp()))
+                .is_ok();
+        cache.applied_ok
+    }
+
+    fn eval_freq_point(&self, p_slice: &[f64], freq_idx: usize) -> Option<usize> {
+        let f = *self.freqs_hz.get(freq_idx)?;
+        let mut cache = self.cache.borrow_mut();
+        let slot_idx = Self::ensure_slot(&mut cache, p_slice);
+        if cache.slots[slot_idx].sum_ready[freq_idx] {
+            return Some(slot_idx);
+        }
+        if !self.ensure_xo_applied(&mut cache, p_slice) {
+            return None;
+        }
+
+        let CrossoverEvalCache {
+            xo_work,
+            slots,
+            way_ports,
+            ..
+        } = &mut *cache;
+        let slot = &mut slots[slot_idx];
+        let num_ways = xo_work.ways.len();
+        let r_amp = xo_work.amp_output_ohm;
+
+        let mut y_total = Complex64::new(0.0, 0.0);
+        let mut short_count = 0usize;
+        way_ports.clear();
+        for way in &xo_work.ways {
+            let (h_bus, z_in) = way.filter.eval_bus_port_hz(f);
+            if z_in.norm_sqr() <= 1e-60 {
+                short_count += 1;
+            } else {
+                y_total += Complex64::new(1.0, 0.0) / z_in;
+            }
+            way_ports.push((h_bus, z_in));
+        }
+
+        if short_count > 0 {
+            if r_amp <= 0.0 {
+                return None;
+            }
+            slot.sum_db[freq_idx] = -100.0;
+            if self.has_way_targets {
+                for row in slot.way_db.iter_mut().take(num_ways) {
+                    row[freq_idx] = -100.0;
+                }
+            }
+            slot.sum_ready[freq_idx] = true;
+            return Some(slot_idx);
+        }
+
+        let bus_ratio =
+            Complex64::new(1.0, 0.0) / (Complex64::new(1.0, 0.0) + y_total * r_amp);
+        let mut h_sum = Complex64::new(0.0, 0.0);
+        for (w, (way, &(h_bus, _))) in xo_work.ways.iter().zip(way_ports.iter()).enumerate() {
+            let h_way = h_bus * bus_ratio;
+            h_sum += way.polarity.sign() * h_way;
+            if self.has_way_targets {
+                let g = h_way.norm();
+                slot.way_db[w][freq_idx] = if g > 0.0 {
+                    (20.0 * g.log10()).max(-100.0)
+                } else {
+                    -100.0
+                };
+            }
+        }
+        let gs = h_sum.norm();
+        slot.sum_db[freq_idx] = if gs > 0.0 {
+            (20.0 * gs.log10()).max(-100.0)
+        } else {
+            -100.0
+        };
+        slot.sum_ready[freq_idx] = true;
+        Some(slot_idx)
+    }
+
+    fn eval_z_point(&self, p_slice: &[f64], z_idx: usize) -> Option<f64> {
+        if !self.has_z_floor {
+            return None;
+        }
+        let fz = *self.z_freqs_hz.get(z_idx)?;
+        let mut cache = self.cache.borrow_mut();
+        let slot_idx = Self::ensure_slot(&mut cache, p_slice);
+        if cache.slots[slot_idx].z_ready[z_idx] {
+            return Some(cache.slots[slot_idx].z_penalty[z_idx]);
+        }
+        if !self.ensure_xo_applied(&mut cache, p_slice) {
+            return None;
+        }
+
+        let mut y_total = Complex64::new(0.0, 0.0);
+        let mut short_count = 0usize;
+        for way in &cache.xo_work.ways {
+            let z_in = way.filter.input_impedance_hz(fz);
+            if z_in.norm_sqr() <= 1e-60 {
+                short_count += 1;
+            } else {
+                y_total += Complex64::new(1.0, 0.0) / z_in;
+            }
+        }
+        let z_norm = if short_count > 0 {
+            0.0
+        } else if y_total.norm_sqr() <= 1e-60 {
+            1e30
+        } else {
+            (Complex64::new(1.0, 0.0) / y_total).norm()
+        };
+        let penalty = (self.z_min_ohm - z_norm).max(0.0);
+        cache.slots[slot_idx].z_penalty[z_idx] = penalty;
+        cache.slots[slot_idx].z_ready[z_idx] = true;
+        Some(penalty)
+    }
 }
 
 impl<const N: usize> FitModel<CrossoverFitChannel, N> for CrossoverFitModel {
     fn eval(&self, x: &CrossoverFitChannel, p: &SVector<f64, N>) -> f64 {
-        let (idx, grid) = match *x {
-            CrossoverFitChannel::Prior(k) => return p[k],
-            CrossoverFitChannel::Sum(i) | CrossoverFitChannel::Way(_, i) => (i, &self.freqs_hz),
-            CrossoverFitChannel::ImpedanceFloor(i) => (i, &self.z_freqs_hz),
-        };
-        let Some(&f) = grid.get(idx) else {
-            return f64::NAN;
-        };
-        let mut xo = self.template.clone();
-        if write_values(&mut xo, &self.params, p.iter().map(|t| t.exp())).is_err() {
-            return f64::NAN;
-        }
-        let Ok(snap) = xo.solve_ac_hz(f) else {
-            return f64::NAN;
-        };
         match *x {
-            CrossoverFitChannel::Sum(_) => snap.h_sum_db.max(-100.0),
-            CrossoverFitChannel::Way(w, _) => {
-                let Some(b) = snap.branches.get(w) else {
+            CrossoverFitChannel::Prior(k) => p[k],
+            CrossoverFitChannel::Sum(i) => {
+                let Some(slot_idx) = self.eval_freq_point(p.as_slice(), i) else {
                     return f64::NAN;
                 };
-                let gain = (b.v_load_rms / snap.v_amp_rms).norm();
-                if gain > 0.0 {
-                    (20.0 * gain.log10()).max(-100.0)
-                } else {
-                    -100.0
-                }
+                self.cache.borrow().slots[slot_idx].sum_db[i]
             }
-            CrossoverFitChannel::ImpedanceFloor(_) => (self.z_min_ohm - snap.z_total.norm()).max(0.0),
-            CrossoverFitChannel::Prior(_) => f64::NAN,
+            CrossoverFitChannel::Way(w, i) => {
+                let Some(slot_idx) = self.eval_freq_point(p.as_slice(), i) else {
+                    return f64::NAN;
+                };
+                self.cache.borrow().slots[slot_idx]
+                    .way_db
+                    .get(w)
+                    .and_then(|v| v.get(i))
+                    .copied()
+                    .unwrap_or(f64::NAN)
+            }
+            CrossoverFitChannel::ImpedanceFloor(i) => {
+                self.eval_z_point(p.as_slice(), i).unwrap_or(f64::NAN)
+            }
         }
     }
 }
@@ -306,6 +503,19 @@ pub fn optimize_crossover(
         }
     }
 
+    // Prüfe Eindeutigkeit der übergebenen Parameter-Liste (keine doppelten (way, label)-Paare).
+    for (idx, p) in params.iter().enumerate() {
+        if params[..idx]
+            .iter()
+            .any(|prev| prev.way == p.way && prev.label == p.label)
+        {
+            return Err(FilterError::OptimizationFailed(format!(
+                "Doppelter Optimierungsparameter '{}' in Zweig {}",
+                p.label, p.way
+            )));
+        }
+    }
+
     let initial_values = params
         .iter()
         .map(|p| read_value(xo, p))
@@ -364,12 +574,29 @@ pub fn optimize_crossover(
         }
     }
 
+    let has_way_targets = config.way_targets_db.iter().any(Option::is_some);
+    let has_z_floor = config.z_min_ohm.is_some();
+    let num_ways = xo.ways.len();
+    let z_len = z_freqs.len();
+    let num_slots = 2 * n + 4;
+    let slots = (0..num_slots)
+        .map(|_| ParamSlot::new(n, n_f, z_len, num_ways, has_way_targets, has_z_floor))
+        .collect();
     let model = CrossoverFitModel {
-        template: xo.clone(),
         params: params.to_vec(),
         freqs_hz: config.freqs_hz.clone(),
         z_freqs_hz: z_freqs,
         z_min_ohm: config.z_min_ohm.unwrap_or(0.0),
+        has_way_targets,
+        has_z_floor,
+        cache: RefCell::new(CrossoverEvalCache {
+            xo_work: xo.clone(),
+            applied_params: Vec::with_capacity(n),
+            applied_ok: false,
+            slots,
+            next_evict: 0,
+            way_ports: Vec::with_capacity(num_ways),
+        }),
     };
     let out = dispatch_const_n!(n, run_weighted_lm, model, x, y, sigma, &theta0, config.patience)?;
 

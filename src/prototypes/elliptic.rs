@@ -8,13 +8,14 @@ use num_complex::Complex64;
 
 use crate::error::{FilterError, FilterResult};
 use crate::math::elliptic_fn::{
-    ellipk, ellipk_comp, jacobi_asn_imag, jacobi_elliptic, jacobi_elliptic_complex,
+    ellipk, ellipk_comp, jacobi_asn_imag, jacobi_elliptic_complex_with_comp,
+    jacobi_elliptic_with_comp,
 };
 use crate::prototypes::chebyshev1::cheb1ap;
 use crate::zpk::AnalogZpk;
 
 /// Maximal unterstützte Ordnung für elliptische Prototypen.
-const MAX_ELLIPTIC_ORDER: usize = 32;
+pub const MAX_ELLIPTIC_ORDER: usize = 32;
 
 /// Berechnet den elliptischen Modul $k = 1 / \Omega_s \in (0, 1)$ für ein gegebenes
 /// elliptisches Filter `(order, ripple_db, stopband_atten_db)` mit `order >= 2`.
@@ -36,7 +37,8 @@ pub fn elliptic_selectivity_k(
     let eps_p = (0.1 * ripple_db * LN_10).exp_m1().sqrt();
     let eps_s = (0.1 * stopband_atten_db * LN_10).exp_m1().sqrt();
     let k1 = eps_p / eps_s;
-    solve_degree_modulus(order, k1)
+    let (k, _) = solve_degree_moduli(order, k1)?;
+    Ok(k)
 }
 
 /// Erzeugt einen normierten analogen elliptischen Tiefpass-Prototyp (Cauer-Filter)
@@ -60,8 +62,8 @@ pub fn ellipap(order: usize, ripple_db: f64, stopband_atten_db: f64) -> FilterRe
     let eps_s = (0.1 * stopband_atten_db * LN_10).exp_m1().sqrt();
     let k1 = eps_p / eps_s;
 
-    let k = solve_degree_modulus(order, k1)?;
-    let cap_k = ellipk(k)?;
+    let (k, kp) = solve_degree_moduli(order, k1)?;
+    let cap_k = ellipk_comp(kp)?;
     let cap_k1 = ellipk(k1)?;
 
     // Imaginaere Nullstellen-Verschiebung v0 = -j * asn(j / eps_p, k1) / (N * K(k1)).
@@ -70,38 +72,35 @@ pub fn ellipap(order: usize, ripple_db: f64, stopband_atten_db: f64) -> FilterRe
     let num_pairs = order / 2;
     let mut zeros = Vec::with_capacity(2 * num_pairs);
     let mut poles = Vec::with_capacity(order);
-    let mut prod_zeros = 1.0_f64;
-    let mut prod_poles = 1.0_f64;
+    let mut gain = 1.0_f64;
 
     for m in 1..=num_pairs {
         let u_m = (2 * m - 1) as f64 / order as f64;
 
         // Endliche Sperrbereichs-Nullstellen: z_m = ±j / (k * cd(u_m * K, k)).
-        let cd_real = jacobi_elliptic(u_m * cap_k, k)?.cd;
+        let cd_real = jacobi_elliptic_with_comp(u_m * cap_k, k, kp)?.cd;
         let wz = 1.0 / (k * cd_real);
         zeros.push(Complex64::new(0.0, wz));
         zeros.push(Complex64::new(0.0, -wz));
-        prod_zeros *= wz * wz;
 
         // Polstellen: s_m = j * cd((u_m - j * v0) * K, k) in der linken Halbebene.
         let arg = Complex64::new(u_m * cap_k, -v0 * cap_k);
-        let cd_c = jacobi_elliptic_complex(arg, k)?.cd;
+        let cd_c = jacobi_elliptic_complex_with_comp(arg, k, kp)?.cd;
         let p_re = -cd_c.im.abs();
         let p_im = cd_c.re.abs();
         poles.push(Complex64::new(p_re, p_im));
         poles.push(Complex64::new(p_re, -p_im));
-        prod_poles *= p_re * p_re + p_im * p_im;
+        gain *= (p_re * p_re + p_im * p_im) / (wz * wz);
     }
 
     if order % 2 == 1 {
         let arg0 = Complex64::new(cap_k, -v0 * cap_k);
-        let cd0 = jacobi_elliptic_complex(arg0, k)?.cd;
+        let cd0 = jacobi_elliptic_complex_with_comp(arg0, k, kp)?.cd;
         let p_real = -cd0.im.abs();
         poles.push(Complex64::new(p_real, 0.0));
-        prod_poles *= -p_real;
+        gain *= -p_real;
     }
 
-    let mut gain = prod_poles / prod_zeros;
     if order.is_multiple_of(2) {
         gain /= (1.0 + eps_p_sq).sqrt();
     }
@@ -137,23 +136,30 @@ fn validate_elliptic_params(
 }
 
 /// Löst die Gradgleichung $K'(k) / K(k) = \frac{1}{N} \frac{K'(k_1)}{K(k_1)}$ über die
-/// schnell konvergierenden Jacobi-Theta-Reihen des Nomes $q = e^{-\pi r}$ ($r \ge 1$).
-fn solve_degree_modulus(order: usize, k1: f64) -> FilterResult<f64> {
+/// schnell konvergierenden Jacobi-Theta-Reihen des Nomes $q = e^{-\pi r}$ ($r \ge 1$) und
+/// gibt sowohl den Modul $k$ als auch den auslöschungsfreien komplementären Modul $k'$ zurück.
+fn solve_degree_moduli(order: usize, k1: f64) -> FilterResult<(f64, f64)> {
+    if !k1.is_finite() || k1 <= 0.0 || k1 >= 1.0 {
+        return Err(FilterError::InvalidEllipticModulus(k1));
+    }
     let rho = ellipk_comp(k1)? / (order as f64 * ellipk(k1)?);
-    let k = if rho >= 1.0 {
-        theta_modulus_from_nome_ratio(rho)
+    let (k, kp) = if rho >= 1.0 {
+        let k = theta_modulus_from_nome_ratio(rho);
+        let kp = ((1.0 - k) * (1.0 + k)).max(0.0).sqrt();
+        (k, kp)
     } else {
         let kp = theta_modulus_from_nome_ratio(1.0 / rho);
-        ((1.0 - kp) * (1.0 + kp)).max(0.0).sqrt()
+        let k = ((1.0 - kp) * (1.0 + kp)).max(0.0).sqrt();
+        (k, kp)
     };
 
-    if !k.is_finite() || !(0.0..1.0).contains(&k) || k == 0.0 {
+    if !k.is_finite() || !kp.is_finite() || !(0.0..1.0).contains(&k) || k <= 0.0 || kp <= 0.0 {
         return Err(FilterError::OrderTooHigh {
             order,
             max: order.saturating_sub(1),
         });
     }
-    Ok(k)
+    Ok((k, kp))
 }
 
 /// Berechnet $k(r)$ aus $r = K'(k) / K(k) \ge 1$ via Jacobi-Theta-Funktionen:
@@ -277,5 +283,27 @@ mod tests {
         let ws = 1.0 / elliptic_selectivity_k(4, 1.0, 40.0).unwrap();
         assert_abs_diff_eq!(ws, 1.515_484_074_322, epsilon = 1e-11);
         assert_abs_diff_eq!(zpk.magnitude_db_omega(ws), -40.0, epsilon = 1e-11);
+    }
+
+    #[test]
+    fn high_order_elliptic_up_to_32_preserves_stability_and_precision() {
+        // Bis N = 32 (inkl. extrem kleinem k' ~ 4e-7 bei N=24, Rp=1, Rs=40 mit ws - 1 ~ 8e-14).
+        for &(order, rp, rs) in &[(20, 0.5, 60.0), (24, 1.0, 40.0), (32, 0.5, 100.0)] {
+            let zpk = ellipap(order, rp, rs).unwrap();
+            assert!(zpk.is_stable(), "Instabil bei N={order}");
+            assert_eq!(zpk.poles.len(), order);
+            assert_eq!(zpk.zeros.len(), 2 * (order / 2));
+            let expected_dc = if order.is_multiple_of(2) { -rp } else { 0.0 };
+            assert_abs_diff_eq!(zpk.magnitude_db_omega(0.0), expected_dc, epsilon = 1e-9);
+            assert_abs_diff_eq!(zpk.magnitude_db_omega(1.0), -rp, epsilon = 1e-8);
+            let ws = 1.0 / elliptic_selectivity_k(order, rp, rs).unwrap();
+            assert_abs_diff_eq!(zpk.magnitude_db_omega(ws), -rs, epsilon = 1e-7);
+        }
+
+        // Wenn ws - 1 unterhalb der IEEE-754-f64-Auflösung (< ULP(1.0)) kollabiert, sauber OrderTooHigh liefern.
+        assert!(matches!(
+            ellipap(32, 3.0, 20.0),
+            Err(FilterError::OrderTooHigh { .. })
+        ));
     }
 }

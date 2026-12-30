@@ -153,7 +153,7 @@ impl DigitalZpk {
 
     /// Komplexer Frequenzgang $H(e^{j 2\pi f / f_s})$ bei Frequenz $f$ und Abtastrate $f_s$ in $\text{Hz}$.
     pub fn freq_response_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<Complex64> {
-        let omega = freq_to_omega(freq_hz, sample_rate_hz)?;
+        let omega = digital_freq_to_omega(freq_hz, sample_rate_hz)?;
         Ok(self.freq_response(omega))
     }
 
@@ -230,7 +230,7 @@ impl DigitalZpk {
 
     /// Analytische Gruppenlaufzeit $\tau_g(f)$ in Sekunden bei Frequenz $f$ und Abtastrate $f_s$ in $\text{Hz}$.
     pub fn group_delay_seconds(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
-        let omega = freq_to_omega(freq_hz, sample_rate_hz)?;
+        let omega = digital_freq_to_omega(freq_hz, sample_rate_hz)?;
         Ok(self.group_delay_samples(omega) / sample_rate_hz)
     }
 }
@@ -299,9 +299,18 @@ fn eval_zpk_ratio(
     acc
 }
 
-fn freq_to_omega(freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
+/// Validiert Abtastrate $f_s > 0$ sowie die digitale Frequenz $f \in [0, f_s/2]$
+/// und rechnet sie einheitlich für `DigitalZpk`, `SosFilter` und `FirFilter` in $\omega = 2\pi f / f_s$ um.
+pub(crate) fn digital_freq_to_omega(freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
     if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
         return Err(FilterError::InvalidSampleRate(sample_rate_hz));
+    }
+    let nyquist_hz = 0.5 * sample_rate_hz;
+    if !freq_hz.is_finite() || freq_hz < 0.0 || freq_hz > nyquist_hz {
+        return Err(FilterError::InvalidCutoff {
+            cutoff_hz: freq_hz,
+            nyquist_hz,
+        });
     }
     Ok(TAU * freq_hz / sample_rate_hz)
 }
@@ -406,6 +415,22 @@ mod tests {
             sys.group_delay_samples(TAU * 1_000.0 / 48_000.0) / 48_000.0,
             epsilon = 1e-15
         );
+
+        // Frequenzbereichsprüfung: [0, fs/2] gültig, negativ / > Nyquist / NaN abgewiesen.
+        assert!(sys.freq_response_hz(0.0, 48_000.0).is_ok());
+        assert!(sys.freq_response_hz(24_000.0, 48_000.0).is_ok());
+        assert!(matches!(
+            sys.freq_response_hz(-1.0, 48_000.0),
+            Err(FilterError::InvalidCutoff { .. })
+        ));
+        assert!(matches!(
+            sys.freq_response_hz(24_001.0, 48_000.0),
+            Err(FilterError::InvalidCutoff { .. })
+        ));
+        assert!(matches!(
+            sys.freq_response_hz(f64::NAN, 48_000.0),
+            Err(FilterError::InvalidCutoff { .. })
+        ));
     }
 
     #[test]

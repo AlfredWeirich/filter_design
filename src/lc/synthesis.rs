@@ -152,16 +152,10 @@ fn synthesize_doubly_terminated(
         }
     }
 
-    // Allgemeiner Darlington-Ansatz über den Eingangsreflexionsfaktor rho(s) = N_rho(s) / D(s).
-    let mut n_rho = build_reflection_numerator(family, order, r_l, s21_dc_sq, d_poly, wzs)?;
-
-    let desired_sign = match topology {
-        LcTopology::TSeriesFirst => 1.0,
-        LcTopology::PiShuntFirst => -1.0,
-    };
-    if (n_rho.leading_coeff() / d_poly.leading_coeff()) * desired_sign < 0.0 {
-        n_rho = n_rho.scale(-1.0);
-    }
+    // Allgemeiner Darlington-Ansatz über den Eingangsreflexionsfaktor rho(s) = N_rho(s) / D(s)
+    // mit unabhängiger Vorzeichenwahl für rho(∞) (Topologie) und rho(0) = (r_L - 1)/(r_L + 1).
+    let n_rho =
+        build_reflection_numerator(family, order, r_l, s21_dc_sq, topology, d_poly, wzs)?;
 
     let num_z = d_poly + &n_rho;
     let den_z = d_poly - &n_rho;
@@ -238,13 +232,20 @@ fn build_reflection_numerator(
     order: usize,
     r_l: f64,
     s21_dc_sq: f64,
+    topology: LcTopology,
     d_poly: &Poly,
     wzs: &[f64],
 ) -> FilterResult<Poly> {
+    let desired_lead_sign = match topology {
+        LcTopology::TSeriesFirst => 1.0,
+        LcTopology::PiShuntFirst => -1.0,
+    };
+    let equal_loads = (r_l - 1.0).abs() <= 1e-11;
+
     // Exakte analytische Reflexions-Nullstellen für ungeradzahliges angepasstes Elliptic-Filter
     // vermeiden numerische Verluste durch doppelte Wurzeln auf den Durchlass-Maxima.
     if !order.is_multiple_of(2)
-        && (r_l - 1.0).abs() <= 1e-11
+        && equal_loads
         && let FilterFamily::Elliptic {
             ripple_db,
             stopband_atten_db,
@@ -261,7 +262,8 @@ fn build_reflection_numerator(
             refl_roots.push(Complex64::new(0.0, -wp));
         }
         let raw = Poly::from_roots_symmetric(&refl_roots);
-        let scale = d_poly.leading_coeff().abs() / raw.leading_coeff().abs();
+        let scale =
+            desired_lead_sign * d_poly.leading_coeff().abs() / raw.leading_coeff().abs();
         return Ok(raw.scale(scale));
     }
 
@@ -295,13 +297,14 @@ fn build_reflection_numerator(
     }
     let lead_mag = g_lead.abs().sqrt();
 
-    // Wenn alle niedrigeren Terme verschwinden (Butterworth, Chebyshev II mit R_s = R_L),
+    // Wenn R_S == R_L und alle niedrigeren Terme verschwinden (Butterworth, Chebyshev II),
     // liegen alle N Reflexions-Nullstellen exakt im Ursprung s = 0.
-    let lower_zero = g_coeffs[..order]
-        .iter()
-        .all(|&c| c.abs() <= 1e-11 * g_lead.abs());
+    let lower_zero = equal_loads
+        && g_coeffs[..order]
+            .iter()
+            .all(|&c| c.abs() <= 1e-11 * g_lead.abs());
     if lower_zero {
-        return Ok(Poly::monomial(lead_mag, order));
+        return Ok(Poly::monomial(desired_lead_sign * lead_mag, order));
     }
 
     let g_poly = Poly::new(g_coeffs);
@@ -316,7 +319,43 @@ fn build_reflection_numerator(
         }
     }
 
-    Ok(Poly::from_roots_symmetric(&rho_roots).scale(lead_mag))
+    let lhp_poly = Poly::from_roots_symmetric(&rho_roots).scale(lead_mag);
+    if equal_loads {
+        return Ok(lhp_poly.scale(desired_lead_sign));
+    }
+
+    // Für R_L != R_S muss Z_1(0) = (1 + N_rho(0)) / (1 - N_rho(0)) == r_L gelten,
+    // also sign(N_rho(0)) == sign(r_L - 1), während sign(lead(N_rho)) durch die Topologie festgelegt ist.
+    let desired_dc_sign = if r_l > 1.0 { 1.0 } else { -1.0 };
+    if desired_lead_sign * desired_dc_sign > 0.0 {
+        return Ok(lhp_poly.scale(desired_lead_sign));
+    }
+
+    if !order.is_multiple_of(2) {
+        // Bei ungerader Ordnung kehrt N_rho(-s) das Vorzeichen des Leitkoeffizienten s^N um,
+        // lässt den DC-Term N_rho(0) jedoch unverändert (entspricht dem portgespiegelten Dualnetzwerk).
+        return Ok(negate_odd_coeffs(&lhp_poly).scale(desired_dc_sign));
+    }
+
+    // Bei gerader Ordnung erfordert ein Vorzeichenwechsel zwischen s = 0 und s -> +∞ zwingend
+    // mindestens eine reelle Nullstelle von N_rho(s), die in die rechte Halbebene gespiegelt werden kann.
+    if let Some(real_idx) = rho_roots
+        .iter()
+        .position(|r| r.re < -1e-12 && r.im.abs() <= 1e-10 * r.re.abs())
+    {
+        rho_roots[real_idx] = Complex64::new(-rho_roots[real_idx].re, 0.0);
+        let flipped = Poly::from_roots_symmetric(&rho_roots).scale(lead_mag);
+        return Ok(flipped.scale(desired_lead_sign));
+    }
+
+    let required_topo = if r_l > 1.0 {
+        "LcTopology::TSeriesFirst"
+    } else {
+        "LcTopology::PiShuntFirst"
+    };
+    Err(FilterError::SynthesisFailed(format!(
+        "Geradzahliges beidseitig abgeschlossenes LC-Filter (N = {order}) mit R_L != R_S (r_L = {r_l:.4}) ist ohne Übertrager nur mit {required_topo} passiv realisierbar"
+    )))
 }
 
 /// Fujisawa-Zero-Shifting + Cauer-Kettenbruchsynthese aus einer Reaktanzfunktion

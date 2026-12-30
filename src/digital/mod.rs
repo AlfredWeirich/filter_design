@@ -410,4 +410,73 @@ mod tests {
         assert!(overshoots[0] < overshoots[1]);
         assert!(overshoots[1] < overshoots[2]);
     }
+
+    #[test]
+    fn extreme_sample_rates_and_degenerate_biquads_are_handled_safely() {
+        // 1. Skalierungsinvarianz von design_digital_zpk / SosFilter::design über 18 Dekaden (Sub-µHz bis 100 GHz).
+        for &fs in &[1e-6_f64, 48_000.0, 1e11] {
+            let fc = 0.1 * fs;
+            let sos =
+                SosFilter::design(FilterFamily::Butterworth, 24, FilterBand::Lowpass { cutoff_hz: fc }, fs)
+                    .unwrap();
+            assert!(sos.is_stable(), "Instabil bei fs={fs:e}");
+            assert_abs_diff_eq!(sos.magnitude_db_at(fc, fs).unwrap(), -3.010_299_956_6, epsilon = 1e-6);
+        }
+
+        // 2. Biquad mit Pol auf z = 1 (Integrator) liefert endliches steady_state_zi und wird von filtfilt abgelehnt.
+        let integrator = Biquad::new([1.0, 0.0, 0.0], [1.0, -1.0, 0.0]).unwrap();
+        assert!(!integrator.is_stable());
+        assert_eq!(integrator.steady_state_zi(), [0.0, 0.0]);
+        let sos_unstable = SosFilter::from_sections(vec![integrator]).unwrap();
+        assert!(sos_unstable.filtfilt(&[1.0; 32]).is_err());
+
+        // 3. Unnormiertes Biquad-Literal (a[0] = 2.0) verhält sich in allen Methoden konsistent.
+        let raw = Biquad {
+            b: [2.0, 0.0, 0.0],
+            a: [2.0, -1.0, 0.0],
+        };
+        let norm = Biquad::new([2.0, 0.0, 0.0], [2.0, -1.0, 0.0]).unwrap();
+        assert_eq!(raw.is_stable(), norm.is_stable());
+        assert_abs_diff_eq!(raw.dc_gain(), norm.dc_gain(), epsilon = 1e-14);
+        assert_abs_diff_eq!(
+            (raw.freq_response(0.7) - norm.freq_response(0.7)).norm(),
+            0.0,
+            epsilon = 1e-14
+        );
+        assert_abs_diff_eq!(raw.steady_state_zi()[0], norm.steady_state_zi()[0], epsilon = 1e-14);
+
+        // 4. Einheitliche Frequenz- und Maskenvalidierung über SosFilter & FirFilter.
+        let fs = 48_000.0;
+        let sos = SosFilter::butter_lowpass(4, 1_000.0, fs).unwrap();
+        assert!(sos.freq_response_hz(0.0, fs).is_ok());
+        assert!(sos.freq_response_hz(0.5 * fs, fs).is_ok());
+        for bad_f in [-1.0, 0.5 * fs + 1.0, f64::NAN] {
+            assert!(matches!(
+                sos.freq_response_hz(bad_f, fs),
+                Err(crate::error::FilterError::InvalidCutoff { .. })
+            ));
+            assert!(matches!(
+                sos.group_delay_seconds(bad_f, fs),
+                Err(crate::error::FilterError::InvalidCutoff { .. })
+            ));
+        }
+
+        let no_fs_spec = FilterMaskSpec {
+            edges: BandEdgesSpec::Lowpass {
+                pass_hz: 1_000.0,
+                stop_hz: 2_000.0,
+            },
+            gpass_db: 1.0,
+            gstop_db: 40.0,
+            sample_rate_hz: None,
+        };
+        assert_eq!(
+            SosFilter::design_from_mask(OrderFamily::Butterworth, &no_fs_spec),
+            Err(crate::error::FilterError::InvalidSampleRate(0.0))
+        );
+        assert_eq!(
+            FirFilter::design_from_mask(&no_fs_spec),
+            Err(crate::error::FilterError::InvalidSampleRate(0.0))
+        );
+    }
 }

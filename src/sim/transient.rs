@@ -11,7 +11,10 @@ use num_complex::Complex64;
 
 use crate::error::{FilterError, FilterResult};
 use crate::lc::LcFilter;
-use crate::sim::ac_branch::solve_branch_from_source_hz;
+use crate::sim::ac_branch::{
+    FastBranchPort, FastBranchScratch, finish_branch_at_bus_fast, prepare_branch_at_bus_fast,
+    solve_branch_from_source_fast,
+};
 use crate::sim::crossover::MultiWayCrossover;
 
 /// Konfiguration der FFT-basierten Zeitbereichs-Simulation.
@@ -107,7 +110,6 @@ pub fn simulate_branch_transient(
         .next_power_of_two();
     let half = n_fft / 2;
     let fs = config.sample_rate_hz;
-    let f_dc = 1e-6_f64;
 
     let mut x_spec = vec![Complex64::new(0.0, 0.0); n_fft];
     for (dst, &src) in x_spec.iter_mut().zip(v_source.iter()) {
@@ -115,52 +117,66 @@ pub fn simulate_branch_transient(
     }
     fft_in_place(&mut x_spec, false);
 
-    let dc_snap = solve_branch_from_source_hz(filter, f_dc, Complex64::new(1.0, 0.0))?;
-    let comp_labels: Vec<String> = dc_snap.components.iter().map(|c| c.label.clone()).collect();
+    let comp_labels = filter.component_labels();
     let n_comp = comp_labels.len();
+    let mut scratch = FastBranchScratch::default();
+    let dc_port = solve_branch_from_source_fast(
+        filter,
+        0.0,
+        Complex64::new(1.0, 0.0),
+        &mut scratch,
+    )?;
 
     let mut s_v_in = vec![Complex64::new(0.0, 0.0); n_fft];
     let mut s_i_in = vec![Complex64::new(0.0, 0.0); n_fft];
     let mut s_v_load = vec![Complex64::new(0.0, 0.0); n_fft];
     let mut s_i_load = vec![Complex64::new(0.0, 0.0); n_fft];
-    let mut s_comp: Vec<Vec<Complex64>> = (0..n_comp)
-        .map(|_| vec![Complex64::new(0.0, 0.0); n_fft])
+    // Speichert nur die (half + 1) nicht-redundanten hermiteschen Frequenzbins je Bauteil
+    // und transformiert anschließend über einen einzigen wiederverwendeten n_fft-Puffer zurück.
+    let n_bins = half + 1;
+    let mut s_comp_half: Vec<Vec<Complex64>> = (0..n_comp)
+        .map(|_| vec![Complex64::new(0.0, 0.0); n_bins])
         .collect();
 
-    // DC-Bin (rein reell).
+    // Exakter DC-Bin (f = 0 Hz, rein reell).
     let x0 = x_spec[0].re;
-    s_v_in[0] = Complex64::new(dc_snap.v_in_rms.re * x0, 0.0);
-    s_i_in[0] = Complex64::new(dc_snap.i_in_rms.re * x0, 0.0);
-    s_v_load[0] = Complex64::new(dc_snap.v_load_rms.re * x0, 0.0);
-    s_i_load[0] = Complex64::new(dc_snap.i_load_rms.re * x0, 0.0);
-    for (k, c) in dc_snap.components.iter().enumerate() {
-        s_comp[k][0] = Complex64::new(c.current_rms.re * x0, 0.0);
+    s_v_in[0] = Complex64::new(dc_port.v_in.re * x0, 0.0);
+    s_i_in[0] = Complex64::new(dc_port.i_in.re * x0, 0.0);
+    s_v_load[0] = Complex64::new(dc_port.v_load.re * x0, 0.0);
+    s_i_load[0] = Complex64::new(dc_port.i_load.re * x0, 0.0);
+    for (k, &ic) in scratch.comp_currents().iter().enumerate() {
+        s_comp_half[k][0] = Complex64::new(ic.re * x0, 0.0);
     }
 
-    // Positive Frequenzen + hermitesch konjugierte Spiegelung.
+    // Positive Frequenzen ohne String-/Vec-Allokationen pro Bin.
     for (m, &xm) in x_spec.iter().enumerate().take(half).skip(1) {
         let f = (m as f64) * fs / (n_fft as f64);
-        let snap = solve_branch_from_source_hz(filter, f, Complex64::new(1.0, 0.0))?;
+        let port = solve_branch_from_source_fast(filter, f, Complex64::new(1.0, 0.0), &mut scratch)?;
         let mir = n_fft - m;
 
-        assign_hermitian(&mut s_v_in, m, mir, snap.v_in_rms * xm);
-        assign_hermitian(&mut s_i_in, m, mir, snap.i_in_rms * xm);
-        assign_hermitian(&mut s_v_load, m, mir, snap.v_load_rms * xm);
-        assign_hermitian(&mut s_i_load, m, mir, snap.i_load_rms * xm);
-        for (k, c) in snap.components.iter().enumerate() {
-            assign_hermitian(&mut s_comp[k], m, mir, c.current_rms * xm);
+        assign_hermitian(&mut s_v_in, m, mir, port.v_in * xm);
+        assign_hermitian(&mut s_i_in, m, mir, port.i_in * xm);
+        assign_hermitian(&mut s_v_load, m, mir, port.v_load * xm);
+        assign_hermitian(&mut s_i_load, m, mir, port.i_load * xm);
+        for (k, &ic) in scratch.comp_currents().iter().enumerate() {
+            s_comp_half[k][m] = ic * xm;
         }
     }
 
     // Nyquist-Bin (rein reell).
-    let nyq_snap = solve_branch_from_source_hz(filter, 0.5 * fs, Complex64::new(1.0, 0.0))?;
+    let nyq_port = solve_branch_from_source_fast(
+        filter,
+        0.5 * fs,
+        Complex64::new(1.0, 0.0),
+        &mut scratch,
+    )?;
     let xh = x_spec[half].re;
-    s_v_in[half] = Complex64::new(nyq_snap.v_in_rms.re * xh, 0.0);
-    s_i_in[half] = Complex64::new(nyq_snap.i_in_rms.re * xh, 0.0);
-    s_v_load[half] = Complex64::new(nyq_snap.v_load_rms.re * xh, 0.0);
-    s_i_load[half] = Complex64::new(nyq_snap.i_load_rms.re * xh, 0.0);
-    for (k, c) in nyq_snap.components.iter().enumerate() {
-        s_comp[k][half] = Complex64::new(c.current_rms.re * xh, 0.0);
+    s_v_in[half] = Complex64::new(nyq_port.v_in.re * xh, 0.0);
+    s_i_in[half] = Complex64::new(nyq_port.i_in.re * xh, 0.0);
+    s_v_load[half] = Complex64::new(nyq_port.v_load.re * xh, 0.0);
+    s_i_load[half] = Complex64::new(nyq_port.i_load.re * xh, 0.0);
+    for (k, &ic) in scratch.comp_currents().iter().enumerate() {
+        s_comp_half[k][half] = Complex64::new(ic.re * xh, 0.0);
     }
 
     let time_s: Vec<f64> = (0..len).map(|n| (n as f64) / fs).collect();
@@ -169,9 +185,13 @@ pub fn simulate_branch_transient(
     let v_load = ifft_real_truncated(&mut s_v_load, len);
     let i_load = ifft_real_truncated(&mut s_i_load, len);
 
+    // s_v_in als wiederverwendbarer n_fft-IFFT-Puffer für sämtliche Bauteilströme.
     let mut component_currents = Vec::with_capacity(n_comp);
-    for (label, mut spec) in comp_labels.into_iter().zip(s_comp) {
-        component_currents.push((label, ifft_real_truncated(&mut spec, len)));
+    for (label, half_bins) in comp_labels.into_iter().zip(s_comp_half) {
+        component_currents.push((
+            label,
+            ifft_from_half_spectrum(&half_bins, &mut s_v_in, len),
+        ));
     }
 
     Ok(BranchTransientResult {
@@ -200,9 +220,8 @@ impl MultiWayCrossover {
             .max(2)
             .next_power_of_two();
         let half = n_fft / 2;
+        let n_bins = half + 1;
         let fs = config.sample_rate_hz;
-        let f_dc = 1e-6_f64;
-        let v_ref = self.amp_voltage_rms;
 
         let mut x_spec = vec![Complex64::new(0.0, 0.0); n_fft];
         for (dst, &src) in x_spec.iter_mut().zip(v_amp.iter()) {
@@ -210,82 +229,176 @@ impl MultiWayCrossover {
         }
         fft_in_place(&mut x_spec, false);
 
-        let dc_snap = self.solve_ac_hz(f_dc)?;
         let n_ways = self.ways.len();
-
         let mut s_v_bus = vec![Complex64::new(0.0, 0.0); n_fft];
         let mut s_i_amp = vec![Complex64::new(0.0, 0.0); n_fft];
 
         let mut s_way_v_in: Vec<Vec<Complex64>> = (0..n_ways)
-            .map(|_| vec![Complex64::new(0.0, 0.0); n_fft])
+            .map(|_| vec![Complex64::new(0.0, 0.0); n_bins])
             .collect();
         let mut s_way_i_in: Vec<Vec<Complex64>> = (0..n_ways)
-            .map(|_| vec![Complex64::new(0.0, 0.0); n_fft])
+            .map(|_| vec![Complex64::new(0.0, 0.0); n_bins])
             .collect();
         let mut s_way_v_load: Vec<Vec<Complex64>> = (0..n_ways)
-            .map(|_| vec![Complex64::new(0.0, 0.0); n_fft])
+            .map(|_| vec![Complex64::new(0.0, 0.0); n_bins])
             .collect();
         let mut s_way_i_load: Vec<Vec<Complex64>> = (0..n_ways)
-            .map(|_| vec![Complex64::new(0.0, 0.0); n_fft])
+            .map(|_| vec![Complex64::new(0.0, 0.0); n_bins])
             .collect();
+
         let mut way_comp_labels: Vec<Vec<String>> = Vec::with_capacity(n_ways);
         let mut s_way_comp: Vec<Vec<Vec<Complex64>>> = Vec::with_capacity(n_ways);
+        let mut way_scratches: Vec<FastBranchScratch> =
+            (0..n_ways).map(|_| FastBranchScratch::default()).collect();
+        let mut way_z_pair = vec![(Complex64::new(0.0, 0.0), Complex64::new(0.0, 0.0)); n_ways];
+        let mut way_ports = vec![
+            FastBranchPort {
+                v_in: Complex64::new(0.0, 0.0),
+                i_in: Complex64::new(0.0, 0.0),
+                v_load: Complex64::new(0.0, 0.0),
+                i_load: Complex64::new(0.0, 0.0),
+            };
+            n_ways
+        ];
 
-        for b in &dc_snap.branches {
-            let labels: Vec<String> = b.components.iter().map(|c| c.label.clone()).collect();
+        for way in &self.ways {
+            let labels = way.filter.component_labels();
             let comps = (0..labels.len())
-                .map(|_| vec![Complex64::new(0.0, 0.0); n_fft])
+                .map(|_| vec![Complex64::new(0.0, 0.0); n_bins])
                 .collect();
             way_comp_labels.push(labels);
             s_way_comp.push(comps);
         }
 
-        // DC-Bin (rein reell).
-        let x0_scaled = x_spec[0].re / v_ref;
-        s_v_bus[0] = Complex64::new(dc_snap.v_bus_rms.re * x0_scaled, 0.0);
-        s_i_amp[0] = Complex64::new(dc_snap.i_amp_rms.re * x0_scaled, 0.0);
-        for (w, br) in dc_snap.branches.iter().enumerate() {
-            s_way_v_in[w][0] = Complex64::new(br.v_in_rms.re * x0_scaled, 0.0);
-            s_way_i_in[w][0] = Complex64::new(br.i_in_rms.re * x0_scaled, 0.0);
-            s_way_v_load[w][0] = Complex64::new(br.v_load_rms.re * x0_scaled, 0.0);
-            s_way_i_load[w][0] = Complex64::new(br.i_load_rms.re * x0_scaled, 0.0);
-            for (k, c) in br.components.iter().enumerate() {
-                s_way_comp[w][k][0] = Complex64::new(c.current_rms.re * x0_scaled, 0.0);
+        // Gemeinsamer allokationsfreier Einheits-EMK-Solver (V_amp = 1 V) für beliebige Frequenz f >= 0.
+        let solve_unit_crossover_bin = |f: f64,
+                                        scratches: &mut [FastBranchScratch],
+                                        z_pairs: &mut [(Complex64, Complex64)],
+                                        ports: &mut [FastBranchPort]|
+         -> FilterResult<(Complex64, Complex64)> {
+            let mut y_total = Complex64::new(0.0, 0.0);
+            let mut short_count = 0usize;
+            for (w, way) in self.ways.iter().enumerate() {
+                let (z_load, z_in) = prepare_branch_at_bus_fast(&way.filter, f, &mut scratches[w]);
+                if z_in.norm_sqr() <= 1e-60 {
+                    short_count += 1;
+                } else {
+                    y_total += Complex64::new(1.0, 0.0) / z_in;
+                }
+                z_pairs[w] = (z_load, z_in);
+            }
+
+            if short_count > 0 {
+                if self.amp_output_ohm <= 0.0 {
+                    return Err(FilterError::SynthesisFailed(
+                        "Kurzschluss (Z_in = 0 Ω) in einem Zweig an idealer Verstärkerquelle (R_amp = 0)"
+                            .into(),
+                    ));
+                }
+                let i_amp = Complex64::new(1.0 / self.amp_output_ohm, 0.0);
+                let i_each = i_amp / (short_count as f64);
+                for (w, way) in self.ways.iter().enumerate() {
+                    let i_w = if z_pairs[w].1.norm_sqr() <= 1e-60 {
+                        i_each
+                    } else {
+                        Complex64::new(0.0, 0.0)
+                    };
+                    ports[w] = finish_branch_at_bus_fast(
+                        &way.filter,
+                        f,
+                        Complex64::new(0.0, 0.0),
+                        i_w,
+                        z_pairs[w].0,
+                        &mut scratches[w],
+                    );
+                }
+                return Ok((Complex64::new(0.0, 0.0), i_amp));
+            }
+
+            let v_bus = Complex64::new(1.0, 0.0)
+                / (Complex64::new(1.0, 0.0) + y_total * self.amp_output_ohm);
+            let mut i_amp = Complex64::new(0.0, 0.0);
+            for (w, way) in self.ways.iter().enumerate() {
+                let (z_load, z_in) = z_pairs[w];
+                let i_w = if z_in.norm_sqr() <= 1e-60 {
+                    Complex64::new(0.0, 0.0)
+                } else {
+                    v_bus / z_in
+                };
+                ports[w] = finish_branch_at_bus_fast(
+                    &way.filter,
+                    f,
+                    v_bus,
+                    i_w,
+                    z_load,
+                    &mut scratches[w],
+                );
+                i_amp += ports[w].i_in;
+            }
+            Ok((v_bus, i_amp))
+        };
+
+        // Exakter DC-Bin (f = 0 Hz, rein reell).
+        let (dc_v_bus, dc_i_amp) = solve_unit_crossover_bin(
+            0.0,
+            &mut way_scratches,
+            &mut way_z_pair,
+            &mut way_ports,
+        )?;
+        let x0 = x_spec[0].re;
+        s_v_bus[0] = Complex64::new(dc_v_bus.re * x0, 0.0);
+        s_i_amp[0] = Complex64::new(dc_i_amp.re * x0, 0.0);
+        for w in 0..n_ways {
+            s_way_v_in[w][0] = Complex64::new(way_ports[w].v_in.re * x0, 0.0);
+            s_way_i_in[w][0] = Complex64::new(way_ports[w].i_in.re * x0, 0.0);
+            s_way_v_load[w][0] = Complex64::new(way_ports[w].v_load.re * x0, 0.0);
+            s_way_i_load[w][0] = Complex64::new(way_ports[w].i_load.re * x0, 0.0);
+            for (k, &ic) in way_scratches[w].comp_currents().iter().enumerate() {
+                s_way_comp[w][k][0] = Complex64::new(ic.re * x0, 0.0);
             }
         }
 
-        // Positive Frequenzen + hermitesch konjugierte Spiegelung.
+        // Positive Frequenzen (allokationsfrei pro Bin).
         for (m, &xm) in x_spec.iter().enumerate().take(half).skip(1) {
             let f = (m as f64) * fs / (n_fft as f64);
-            let snap = self.solve_ac_hz(f)?;
-            let xm_scaled = xm / v_ref;
+            let (v_bus_u, i_amp_u) = solve_unit_crossover_bin(
+                f,
+                &mut way_scratches,
+                &mut way_z_pair,
+                &mut way_ports,
+            )?;
             let mir = n_fft - m;
 
-            assign_hermitian(&mut s_v_bus, m, mir, snap.v_bus_rms * xm_scaled);
-            assign_hermitian(&mut s_i_amp, m, mir, snap.i_amp_rms * xm_scaled);
-            for (w, br) in snap.branches.iter().enumerate() {
-                assign_hermitian(&mut s_way_v_in[w], m, mir, br.v_in_rms * xm_scaled);
-                assign_hermitian(&mut s_way_i_in[w], m, mir, br.i_in_rms * xm_scaled);
-                assign_hermitian(&mut s_way_v_load[w], m, mir, br.v_load_rms * xm_scaled);
-                assign_hermitian(&mut s_way_i_load[w], m, mir, br.i_load_rms * xm_scaled);
-                for (k, c) in br.components.iter().enumerate() {
-                    assign_hermitian(&mut s_way_comp[w][k], m, mir, c.current_rms * xm_scaled);
+            assign_hermitian(&mut s_v_bus, m, mir, v_bus_u * xm);
+            assign_hermitian(&mut s_i_amp, m, mir, i_amp_u * xm);
+            for w in 0..n_ways {
+                s_way_v_in[w][m] = way_ports[w].v_in * xm;
+                s_way_i_in[w][m] = way_ports[w].i_in * xm;
+                s_way_v_load[w][m] = way_ports[w].v_load * xm;
+                s_way_i_load[w][m] = way_ports[w].i_load * xm;
+                for (k, &ic) in way_scratches[w].comp_currents().iter().enumerate() {
+                    s_way_comp[w][k][m] = ic * xm;
                 }
             }
         }
 
         // Nyquist-Bin (rein reell).
-        let nyq_snap = self.solve_ac_hz(0.5 * fs)?;
-        let xh_scaled = x_spec[half].re / v_ref;
-        s_v_bus[half] = Complex64::new(nyq_snap.v_bus_rms.re * xh_scaled, 0.0);
-        s_i_amp[half] = Complex64::new(nyq_snap.i_amp_rms.re * xh_scaled, 0.0);
-        for (w, br) in nyq_snap.branches.iter().enumerate() {
-            s_way_v_in[w][half] = Complex64::new(br.v_in_rms.re * xh_scaled, 0.0);
-            s_way_i_in[w][half] = Complex64::new(br.i_in_rms.re * xh_scaled, 0.0);
-            s_way_v_load[w][half] = Complex64::new(br.v_load_rms.re * xh_scaled, 0.0);
-            s_way_i_load[w][half] = Complex64::new(br.i_load_rms.re * xh_scaled, 0.0);
-            for (k, c) in br.components.iter().enumerate() {
-                s_way_comp[w][k][half] = Complex64::new(c.current_rms.re * xh_scaled, 0.0);
+        let (nyq_v_bus, nyq_i_amp) = solve_unit_crossover_bin(
+            0.5 * fs,
+            &mut way_scratches,
+            &mut way_z_pair,
+            &mut way_ports,
+        )?;
+        let xh = x_spec[half].re;
+        s_v_bus[half] = Complex64::new(nyq_v_bus.re * xh, 0.0);
+        s_i_amp[half] = Complex64::new(nyq_i_amp.re * xh, 0.0);
+        for w in 0..n_ways {
+            s_way_v_in[w][half] = Complex64::new(way_ports[w].v_in.re * xh, 0.0);
+            s_way_i_in[w][half] = Complex64::new(way_ports[w].i_in.re * xh, 0.0);
+            s_way_v_load[w][half] = Complex64::new(way_ports[w].v_load.re * xh, 0.0);
+            s_way_i_load[w][half] = Complex64::new(way_ports[w].i_load.re * xh, 0.0);
+            for (k, &ic) in way_scratches[w].comp_currents().iter().enumerate() {
+                s_way_comp[w][k][half] = Complex64::new(ic.re * xh, 0.0);
             }
         }
 
@@ -293,19 +406,19 @@ impl MultiWayCrossover {
         let v_bus = ifft_real_truncated(&mut s_v_bus, len);
         let i_amp = ifft_real_truncated(&mut s_i_amp, len);
 
+        // s_v_bus dient als einziger wiederverwendbarer n_fft-IFFT-Arbeitspuffer für alle Zweig- und Bauteilkanäle.
         let mut ways = Vec::with_capacity(n_ways);
-        for w in 0..n_ways {
-            let v_in = ifft_real_truncated(&mut s_way_v_in[w], len);
-            let i_in = ifft_real_truncated(&mut s_way_i_in[w], len);
-            let v_load = ifft_real_truncated(&mut s_way_v_load[w], len);
-            let i_load = ifft_real_truncated(&mut s_way_i_load[w], len);
-            let mut component_currents = Vec::with_capacity(way_comp_labels[w].len());
-            for (label, spec) in way_comp_labels[w]
-                .clone()
-                .into_iter()
-                .zip(s_way_comp[w].iter_mut())
-            {
-                component_currents.push((label, ifft_real_truncated(spec, len)));
+        for (w, (labels, comp_bins)) in way_comp_labels.into_iter().zip(s_way_comp).enumerate() {
+            let v_in = ifft_from_half_spectrum(&s_way_v_in[w], &mut s_v_bus, len);
+            let i_in = ifft_from_half_spectrum(&s_way_i_in[w], &mut s_v_bus, len);
+            let v_load = ifft_from_half_spectrum(&s_way_v_load[w], &mut s_v_bus, len);
+            let i_load = ifft_from_half_spectrum(&s_way_i_load[w], &mut s_v_bus, len);
+            let mut component_currents = Vec::with_capacity(labels.len());
+            for (label, half_bins) in labels.into_iter().zip(comp_bins) {
+                component_currents.push((
+                    label,
+                    ifft_from_half_spectrum(&half_bins, &mut s_v_bus, len),
+                ));
             }
             ways.push(BranchTransientResult {
                 name: self.ways[w].name.clone(),
@@ -461,6 +574,25 @@ fn assign_hermitian(spec: &mut [Complex64], m: usize, mir: usize, val: Complex64
 fn ifft_real_truncated(spec: &mut [Complex64], len: usize) -> Vec<f64> {
     fft_in_place(spec, true);
     spec.iter().take(len).map(|c| c.re).collect()
+}
+
+/// Rekonstruiert das volle hermitesche Spektrum in `work` (`len == n_fft`) aus `half_bins`
+/// (`len == n_fft / 2 + 1`) und führt die IFFT ohne neuen Spektrumspuffer aus.
+fn ifft_from_half_spectrum(
+    half_bins: &[Complex64],
+    work: &mut [Complex64],
+    len: usize,
+) -> Vec<f64> {
+    let n_fft = work.len();
+    let half = n_fft / 2;
+    work[0] = Complex64::new(half_bins[0].re, 0.0);
+    for m in 1..half {
+        let v = half_bins[m];
+        work[m] = v;
+        work[n_fft - m] = v.conj();
+    }
+    work[half] = Complex64::new(half_bins[half].re, 0.0);
+    ifft_real_truncated(work, len)
 }
 
 /// Iterativer Radix-2 Cooley-Tukey FFT-/IFFT-Kern für Zweierpotenz-Längen `n >= 2`.

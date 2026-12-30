@@ -4,6 +4,7 @@ use core::f64::consts::{LN_10, PI};
 use num_complex::Complex64;
 
 use crate::error::{FilterError, FilterResult};
+use crate::prototypes::butterworth::MAX_PROTOTYPE_ORDER;
 use crate::zpk::AnalogZpk;
 
 /// Erzeugt einen normierten analogen Chebyshev-Typ-II-Tiefpass-Prototyp der Ordnung `order`
@@ -21,6 +22,12 @@ pub fn cheb2ap(order: usize, stopband_atten_db: f64) -> FilterResult<AnalogZpk> 
     if order == 0 {
         return Err(FilterError::InvalidOrder(0));
     }
+    if order > MAX_PROTOTYPE_ORDER {
+        return Err(FilterError::OrderTooHigh {
+            order,
+            max: MAX_PROTOTYPE_ORDER,
+        });
+    }
     if !stopband_atten_db.is_finite() || stopband_atten_db <= 0.0 {
         return Err(FilterError::InvalidStopbandAttenuation(stopband_atten_db));
     }
@@ -34,8 +41,7 @@ pub fn cheb2ap(order: usize, stopband_atten_db: f64) -> FilterResult<AnalogZpk> 
     let num_pairs = order / 2;
     let mut poles = Vec::with_capacity(order);
     let mut zeros = Vec::with_capacity(2 * num_pairs);
-    let mut prod_poles = 1.0_f64;
-    let mut prod_zeros = 1.0_f64;
+    let mut gain = 1.0_f64;
 
     for m in 0..num_pairs {
         let phi = PI * (2 * m + 1) as f64 / (2 * order) as f64;
@@ -50,22 +56,27 @@ pub fn cheb2ap(order: usize, stopband_atten_db: f64) -> FilterResult<AnalogZpk> 
 
         poles.push(Complex64::new(p_re, p_im));
         poles.push(Complex64::new(p_re, -p_im));
-        prod_poles *= p_re * p_re + p_im * p_im;
 
         let wz = 1.0 / cos_phi;
         zeros.push(Complex64::new(0.0, wz));
         zeros.push(Complex64::new(0.0, -wz));
-        prod_zeros *= wz * wz;
+        gain *= (p_re * p_re + p_im * p_im) / (wz * wz);
     }
 
     if order % 2 == 1 {
         let p_real = -1.0 / sinh_mu;
         poles.push(Complex64::new(p_real, 0.0));
-        prod_poles *= -p_real;
+        gain *= -p_real;
+    }
+
+    if gain == 0.0 {
+        return Err(FilterError::OrderTooHigh {
+            order,
+            max: MAX_PROTOTYPE_ORDER,
+        });
     }
 
     // Normierung auf |H(0)| = 1.0 für gerade und ungerade Ordnungen.
-    let gain = prod_poles / prod_zeros;
     AnalogZpk::new(zeros, poles, gain)
 }
 
@@ -77,6 +88,13 @@ mod tests {
     #[test]
     fn rejects_invalid_parameters() {
         assert_eq!(cheb2ap(0, 40.0), Err(FilterError::InvalidOrder(0)));
+        assert_eq!(
+            cheb2ap(MAX_PROTOTYPE_ORDER + 1, 40.0),
+            Err(FilterError::OrderTooHigh {
+                order: MAX_PROTOTYPE_ORDER + 1,
+                max: MAX_PROTOTYPE_ORDER,
+            })
+        );
         assert!(matches!(
             cheb2ap(4, 0.0),
             Err(FilterError::InvalidStopbandAttenuation(_))

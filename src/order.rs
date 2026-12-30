@@ -5,7 +5,7 @@ use core::f64::consts::{LN_10, PI, TAU};
 
 use crate::error::{FilterError, FilterResult};
 use crate::math::elliptic_fn::{ellipk, ellipk_comp};
-use crate::prototypes::FilterFamily;
+use crate::prototypes::{FilterFamily, MAX_ELLIPTIC_ORDER, MAX_PROTOTYPE_ORDER};
 use crate::transform::{FilterBand, design_analog_zpk};
 use crate::zpk::AnalogZpk;
 
@@ -231,17 +231,55 @@ pub fn estimate_filter_order(
         }
     };
 
+    let max_order = match order_family {
+        OrderFamily::Elliptic => MAX_ELLIPTIC_ORDER,
+        OrderFamily::Butterworth | OrderFamily::Chebyshev1 | OrderFamily::Chebyshev2 => {
+            MAX_PROTOTYPE_ORDER
+        }
+    };
+
+    if !nat.is_finite() || nat <= 1.0 {
+        return Err(FilterError::OrderTooHigh {
+            order: usize::MAX,
+            max: max_order,
+        });
+    }
+
     let order_f = match order_family {
         OrderFamily::Butterworth => (eps_s / eps_p).ln() / nat.ln(),
         OrderFamily::Chebyshev1 | OrderFamily::Chebyshev2 => (eps_s / eps_p).acosh() / nat.acosh(),
         OrderFamily::Elliptic => {
             let k = 1.0 / nat;
             let k1 = eps_p / eps_s;
+            if k >= 1.0 || k <= 0.0 || k1 <= 0.0 || k1 >= 1.0 {
+                return Err(FilterError::OrderTooHigh {
+                    order: usize::MAX,
+                    max: max_order,
+                });
+            }
             (ellipk(k)? * ellipk_comp(k1)?) / (ellipk_comp(k)? * ellipk(k1)?)
         }
     };
 
-    let order = (order_f - 1e-12).ceil().max(1.0) as usize;
+    if !order_f.is_finite() || order_f <= 0.0 {
+        return Err(FilterError::OrderTooHigh {
+            order: usize::MAX,
+            max: max_order,
+        });
+    }
+    let adjusted = (order_f - 1e-12).ceil().max(1.0);
+    if adjusted > max_order as f64 {
+        let reported = if adjusted >= usize::MAX as f64 {
+            usize::MAX
+        } else {
+            adjusted as usize
+        };
+        return Err(FilterError::OrderTooHigh {
+            order: reported,
+            max: max_order,
+        });
+    }
+    let order = adjusted as usize;
 
     let (family, gamma) = match order_family {
         OrderFamily::Butterworth => (FilterFamily::Butterworth, eps_p.powf(-1.0 / order as f64)),
@@ -567,5 +605,32 @@ mod tests {
             buttord(&bad_nyquist),
             Err(FilterError::InvalidCutoff { .. })
         ));
+    }
+
+    #[test]
+    fn ultra_narrow_transition_band_returns_order_too_high_without_oom() {
+        let razor_thin = FilterMaskSpec {
+            edges: BandEdgesSpec::Lowpass {
+                pass_hz: 1_000.0,
+                stop_hz: 1_000.0 * (1.0 + 1e-12),
+            },
+            gpass_db: 0.1,
+            gstop_db: 80.0,
+            sample_rate_hz: Some(48_000.0),
+        };
+        for family in [
+            OrderFamily::Butterworth,
+            OrderFamily::Chebyshev1,
+            OrderFamily::Chebyshev2,
+            OrderFamily::Elliptic,
+        ] {
+            assert!(
+                matches!(
+                    estimate_filter_order(family, &razor_thin),
+                    Err(FilterError::OrderTooHigh { .. })
+                ),
+                "Erwartete OrderTooHigh für {family:?}"
+            );
+        }
     }
 }

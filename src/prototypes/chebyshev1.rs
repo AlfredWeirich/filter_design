@@ -4,6 +4,7 @@ use core::f64::consts::{LN_10, PI};
 use num_complex::Complex64;
 
 use crate::error::{FilterError, FilterResult};
+use crate::prototypes::butterworth::MAX_PROTOTYPE_ORDER;
 use crate::zpk::AnalogZpk;
 
 /// Erzeugt einen normierten analogen Chebyshev-Typ-I-Tiefpass-Prototyp der Ordnung `order`
@@ -20,6 +21,12 @@ pub fn cheb1ap(order: usize, ripple_db: f64) -> FilterResult<AnalogZpk> {
     if order == 0 {
         return Err(FilterError::InvalidOrder(0));
     }
+    if order > MAX_PROTOTYPE_ORDER {
+        return Err(FilterError::OrderTooHigh {
+            order,
+            max: MAX_PROTOTYPE_ORDER,
+        });
+    }
     if !ripple_db.is_finite() || ripple_db <= 0.0 {
         return Err(FilterError::InvalidPassbandRipple(ripple_db));
     }
@@ -32,28 +39,32 @@ pub fn cheb1ap(order: usize, ripple_db: f64) -> FilterResult<AnalogZpk> {
     let cosh_mu = mu.cosh();
 
     let mut poles = Vec::with_capacity(order);
-    let mut prod_poles = 1.0_f64;
+    let mut log_gain = 0.0_f64;
 
     for m in 0..(order / 2) {
         let phi = PI * (2 * m + 1) as f64 / (2 * order) as f64;
         let (sin_phi, cos_phi) = phi.sin_cos();
         let re = -sinh_mu * sin_phi;
         let im = cosh_mu * cos_phi;
-        prod_poles *= re * re + im * im;
+        log_gain += (re * re + im * im).ln();
         poles.push(Complex64::new(re, im));
         poles.push(Complex64::new(re, -im));
     }
 
     if order % 2 == 1 {
-        prod_poles *= sinh_mu;
+        log_gain += sinh_mu.ln();
         poles.push(Complex64::new(-sinh_mu, 0.0));
+    } else {
+        log_gain -= 0.5 * (1.0 + eps_sq).ln();
     }
 
-    let gain = if order.is_multiple_of(2) {
-        prod_poles / (1.0 + eps_sq).sqrt()
-    } else {
-        prod_poles
-    };
+    let gain = log_gain.exp();
+    if gain == 0.0 {
+        return Err(FilterError::OrderTooHigh {
+            order,
+            max: MAX_PROTOTYPE_ORDER,
+        });
+    }
 
     AnalogZpk::new(Vec::new(), poles, gain)
 }
@@ -66,6 +77,13 @@ mod tests {
     #[test]
     fn rejects_invalid_parameters() {
         assert_eq!(cheb1ap(0, 1.0), Err(FilterError::InvalidOrder(0)));
+        assert_eq!(
+            cheb1ap(MAX_PROTOTYPE_ORDER + 1, 1.0),
+            Err(FilterError::OrderTooHigh {
+                order: MAX_PROTOTYPE_ORDER + 1,
+                max: MAX_PROTOTYPE_ORDER,
+            })
+        );
         assert!(matches!(
             cheb1ap(4, 0.0),
             Err(FilterError::InvalidPassbandRipple(_))

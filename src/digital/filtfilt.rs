@@ -58,6 +58,12 @@ impl SosFilter {
         out: &mut [f64],
         scratch: &mut FiltfiltScratch,
     ) -> FilterResult<()> {
+        if !self.is_stable() {
+            return Err(FilterError::SynthesisFailed(
+                "filtfilt erfordert ein asymptotisch stabiles SosFilter (alle Pole innerhalb des Einheitskreises)"
+                    .into(),
+            ));
+        }
         if input.len() != out.len() {
             return Err(FilterError::BufferLengthMismatch {
                 expected: input.len(),

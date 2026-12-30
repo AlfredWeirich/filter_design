@@ -32,10 +32,22 @@ Alle wesentlichen Änderungen an `filter_design` werden in dieser Datei dokument
 - `Cargo.toml` (Crates.io-Release-Metadaten): `rust-version = "1.88"`, `chifit = "0.3.4"` (optional, Default-Feature `fitting`), `cartesius = "0.3.10"` (`dev-dependencies`), Keywords/Categories/Exclude-Regeln, `[package.metadata.docs.rs]`, `[profile.test] opt-level = 2` und `[[example]]` mit `required-features = ["fitting"]` für Beispiel 05.
 
 ### Geändert
+- `src/fit/crossover_opt.rs`: `CrossoverFitModel::eval` nutzt nun einen allokationsfreien In-Place-Arbeitspuffer mit Parameter-Cache und schneller Bus-Port-Auswertung statt wiederholter `MultiWayCrossover`-Klonvorgänge pro Residuenpunkt.
+- `src/sim/transient.rs` & `src/sim/ac_branch.rs`: Transiente FFT-Simulation wertet den DC-Bin exakt bei `0 Hz` aus, verzichtet auf `String`-/Heap-Allokationen in der inneren Frequenzschleife und halbiert den Spektrumspeicher über hermitesche Halbspektren.
+- `src/lc/mod.rs`: `LcFilter::quantize_all_in_place` und `LcFilter::quantized_all` (Quantisierung von `L`, `C` und `R`) ergänzt; mehrfaches `append_zobel` / `append_lpad` vergibt automatisch eindeutige Bauteil-Labels (`Zobel2_R`, `LPad2_Rser`, …).
+- `Cargo.toml` & `katex-header.html`: Automatische KaTeX-Formeldarstellung für sämtliche Rustdoc-Kommentare auf `docs.rs` aktiviert; alle Codeblöcke in `README.md` als reguläre `cargo test --doc`-Tests eingebunden.
 - `src/sim/crossover.rs`: Test-Fixture `sample_lossy_three_way` für interne Tests in `src/fit/crossover_opt.rs` als `pub(crate)` freigegeben.
 - Manifest-Warnung `unused dependency chifit` durch Einbindung von `src/fit` vollständig behoben.
 
 ### Behoben
+- **Darlington-LC-Synthese bei ungleichen Abschlusswiderständen (`R_S != R_L`, `src/lc/synthesis.rs`):** Unabhängige Vorzeichenwahl für `ρ(∞)` (Topologie) und `ρ(0)` (Lastverhältnis `R_L / R_S`) verhindert das Invertieren des Lastverhältnisses bei `PiShuntFirst` bzw. `R_L < R_S` und weist physikalisch ohne Übertrager nicht realisierbare geradzahlige Kombinationen sauber mit `FilterError::SynthesisFailed` ab.
+- **Ordnungsobergrenzen & numerische Stabilität hoher Ordnungen (`src/order.rs`, `src/prototypes/`, `src/math/elliptic_fn.rs`):** Schutz gegen OOM/Capacity-Panics bei extrem schmalen Übergangsbändern (`MAX_PROTOTYPE_ORDER = 64`, `MAX_LINKWITZ_RILEY_ORDER = 128`, `MAX_ELLIPTIC_ORDER = 32`), logarithmische/paarweise Verstärkungsberechnung in `cheb1ap`/`cheb2ap`/`ellipap` sowie auslöschungsfreie komplexe Jacobi-`cd`-Auswertung für kleine komplementäre Module `k'`.
+- **Skalierungsinvariantes digitales Pre-Warping (`src/digital/bilinear.rs`):** Normiertes Pre-Warping vermeidet `(2·f_s)^N`-Zwischenüberläufe bzw. -unterläufe bei extrem hohen (GHz) oder niedrigen (µHz) Abtastraten.
+- **Strikte FIR-Maskeneinhaltung (`src/digital/fir.rs`):** `FirFilter::design_from_mask` berücksichtigt symmetrische Durchlass-Welligkeit (±`gpass_db`) und verifiziert/justiert die Tap-Zahl bzw. Kaiser-Dämpfung an den Bandkanten und Nebenkeulen strikt nach.
+- **Biquad- & `filtfilt`-Randfälle (`src/digital/biquad.rs`, `src/digital/filtfilt.rs`):** Schutz vor Division durch Null (`NaN`/`Inf`) in `steady_state_zi` und `dc_gain` bei Polen auf `z = 1`, explizite `a[0]`-Normierung in allen `Biquad`-Methoden und Stabilitätsprüfung vor `filtfilt`.
+- **Mehrwege-Schaltbild-Layout & Label-Formatierung (`src/lc/schematic.rs`):** Kollisionsfreie Positionierung von `V_amp` und `R_amp` bei 2-Wege-Weichen ohne Kreuzung der `GND`-Sammelschiene sowie UTF-8-sichere, Suffix-erhaltende Label-Kürzung für kaskadierte Cauer-Filter.
+- **Einheitliche digitale Frequenz- und Maskenvalidierung (`src/zpk.rs`, `src/digital/sos.rs`, `src/digital/fir.rs`):** `DigitalZpk`, `SosFilter` und `FirFilter` prüfen `freq_hz` nun konsistent gegen `[0, f_s/2]` inkl. `NaN`-Abweisung (`FilterError::InvalidCutoff`) und liefern bei fehlender `sample_rate_hz` in `design_from_mask` einheitlich `FilterError::InvalidSampleRate(0.0)`.
+- **Reales Transducer-Gain `S₂₁` (`src/lc/mod.rs`):** `LcFilter::s21_transducer_db_hz` berücksichtigt nun auch ein per `.with_load(...)` ausgetauschtes `LoadModel`.
 - **Physikalisch konsistente Bauteil-Labels nach Frequenztransformation (`src/lc/scaling.rs`):** Bei `Highpass`, `Bandpass` und `Bandstop` tragen Induktivitäten nun stets das Suffix `L` und Kapazitäten stets `C` (z. B. `S1_C`, `S2_L` beim Hochpass statt `S1_L`, `S2_C`); Cauer-Sperr-/Parallelsperrkreise nutzen `S{n}_Trap1_/Trap2_` bzw. `S{n}_Tank1_/Tank2_`.
 
 ## [0.1.0] - 2026-12-26

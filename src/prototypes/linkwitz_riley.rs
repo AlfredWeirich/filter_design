@@ -1,8 +1,11 @@
 //! Normierter analoger Linkwitz-Riley-Tiefpass-Prototyp ($\Omega_c = 1\,\text{rad/s}$).
 
 use crate::error::{FilterError, FilterResult};
-use crate::prototypes::butterworth::buttap;
+use crate::prototypes::butterworth::{MAX_PROTOTYPE_ORDER, buttap};
 use crate::zpk::AnalogZpk;
+
+/// Maximal unterstützte Ordnung für Linkwitz-Riley-Prototypen ($2 \cdot \text{MAX\_PROTOTYPE\_ORDER}$).
+pub const MAX_LINKWITZ_RILEY_ORDER: usize = 2 * MAX_PROTOTYPE_ORDER;
 
 /// Erzeugt einen normierten analogen Linkwitz-Riley-Tiefpass-Prototyp gerader Ordnung
 /// ($N = 2M$: `LR2`, `LR4`, `LR6`, `LR8`, ...).
@@ -25,6 +28,12 @@ pub fn linkwitz_riley_ap(order: usize) -> FilterResult<AnalogZpk> {
             order,
         });
     }
+    if order > MAX_LINKWITZ_RILEY_ORDER {
+        return Err(FilterError::OrderTooHigh {
+            order,
+            max: MAX_LINKWITZ_RILEY_ORDER,
+        });
+    }
 
     let half = buttap(order / 2)?;
     let mut poles = Vec::with_capacity(order);
@@ -41,13 +50,20 @@ mod tests {
     use num_complex::Complex64;
 
     #[test]
-    fn rejects_zero_and_odd_orders() {
+    fn rejects_zero_odd_and_excessive_orders() {
         assert_eq!(linkwitz_riley_ap(0), Err(FilterError::InvalidOrder(0)));
         assert_eq!(
             linkwitz_riley_ap(3),
             Err(FilterError::OddOrderNotSupported {
                 family: "LinkwitzRiley",
                 order: 3
+            })
+        );
+        assert_eq!(
+            linkwitz_riley_ap(MAX_LINKWITZ_RILEY_ORDER + 2),
+            Err(FilterError::OrderTooHigh {
+                order: MAX_LINKWITZ_RILEY_ORDER + 2,
+                max: MAX_LINKWITZ_RILEY_ORDER,
             })
         );
     }

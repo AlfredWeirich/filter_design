@@ -11,6 +11,7 @@ use num_complex::Complex64;
 use crate::error::{FilterError, FilterResult};
 use crate::order::{BandEdgesSpec, FilterMaskSpec};
 use crate::transform::FilterBand;
+use crate::zpk::digital_freq_to_omega;
 
 /// Numerisch sinnvolle Obergrenze für automatisch bestimmte FIR-Tap-Zahlen.
 const MAX_FIR_TAPS: usize = 65_537;
@@ -373,7 +374,7 @@ impl FirFilter {
     pub fn design_from_mask(spec: &FilterMaskSpec) -> FilterResult<(KaiserOrderEstimate, Self)> {
         let fs = spec
             .sample_rate_hz
-            .ok_or(FilterError::InvalidSampleRate(f64::NAN))?;
+            .ok_or(FilterError::InvalidSampleRate(0.0))?;
         validate_sample_rate(fs)?;
         if !spec.gpass_db.is_finite()
             || !spec.gstop_db.is_finite()
@@ -486,16 +487,77 @@ impl FirFilter {
             }
         };
 
-        // Durchlass-Ripple (gpass_db) erfordert u. U. ein höheres A als gstop_db allein.
-        let delta_p = 1.0 - 10.0_f64.powf(-spec.gpass_db / 20.0);
+        // Symmetrischer Durchlass-Ripple (±gpass_db nach 0-dB-Normierung) und Sperrdämpfung:
+        let ratio_p = 10.0_f64.powf(spec.gpass_db / 20.0);
+        let delta_p = (ratio_p - 1.0) / (ratio_p + 1.0);
         let atten_p_db = if delta_p > 0.0 {
             -20.0 * delta_p.log10()
         } else {
             spec.gstop_db
         };
-        let eff_atten_db = spec.gstop_db.max(atten_p_db);
+        let mut eff_atten_db = spec.gstop_db.max(atten_p_db);
+        let (mut est, mut filter) = Self::design_kaiser(band, transition_hz, eff_atten_db, fs)?;
 
-        Self::design_kaiser(band, transition_hz, eff_atten_db, fs)
+        // Strikte Nachprüfung und Feinjustierung der Bandkanten (insb. bei konstruktiver
+        // Überlagerung beider Übergangsflanken in Bandpass-/Bandsperren-Filtern).
+        let (pass_edges, stop_edges) = mask_check_points(spec.edges, transition_hz, nyquist);
+        for _ in 0..24 {
+            let pass_ok = pass_edges.iter().all(|&fp| {
+                filter
+                    .magnitude_db_at(fp, fs)
+                    .is_ok_and(|db| db >= -spec.gpass_db && db <= spec.gpass_db)
+            });
+            let stop_edge_ok = stop_edges.edges.iter().all(|&f_stop| {
+                filter
+                    .magnitude_db_at(f_stop, fs)
+                    .is_ok_and(|db| db <= -spec.gstop_db)
+            });
+            let stop_lobe_ok = stop_edges.lobes.iter().all(|&f_lobe| {
+                filter
+                    .magnitude_db_at(f_lobe, fs)
+                    .is_ok_and(|db| db <= -spec.gstop_db)
+            });
+
+            if pass_ok && stop_edge_ok && stop_lobe_ok {
+                break;
+            }
+
+            if !stop_lobe_ok {
+                eff_atten_db += 1.5;
+                let next_est = kaiserord(eff_atten_db, transition_hz, fs)?;
+                let mut next_taps = next_est.num_taps.max(est.num_taps);
+                if next_taps.is_multiple_of(2) {
+                    next_taps += 1;
+                }
+                if next_taps > MAX_FIR_TAPS {
+                    return Err(FilterError::OrderTooHigh {
+                        order: next_taps,
+                        max: MAX_FIR_TAPS,
+                    });
+                }
+                est = KaiserOrderEstimate {
+                    num_taps: next_taps,
+                    beta: next_est.beta,
+                };
+            } else {
+                let next_taps = est.num_taps + 2;
+                if next_taps > MAX_FIR_TAPS {
+                    return Err(FilterError::OrderTooHigh {
+                        order: next_taps,
+                        max: MAX_FIR_TAPS,
+                    });
+                }
+                est.num_taps = next_taps;
+            }
+            filter = Self::design(
+                est.num_taps,
+                band,
+                fs,
+                FirWindow::Kaiser { beta: est.beta },
+            )?;
+        }
+
+        Ok((est, filter))
     }
 
     /// Impulsantwort-Koeffizienten `h[0..num_taps]`.
@@ -549,7 +611,7 @@ impl FirFilter {
         freq_hz: f64,
         sample_rate_hz: f64,
     ) -> FilterResult<Complex64> {
-        Ok(self.freq_response(freq_to_omega(freq_hz, sample_rate_hz)?))
+        Ok(self.freq_response(digital_freq_to_omega(freq_hz, sample_rate_hz)?))
     }
 
     /// Linearer Betrag `|H(f)|`.
@@ -604,7 +666,7 @@ impl FirFilter {
         freq_hz: f64,
         sample_rate_hz: f64,
     ) -> FilterResult<f64> {
-        let omega = freq_to_omega(freq_hz, sample_rate_hz)?;
+        let omega = digital_freq_to_omega(freq_hz, sample_rate_hz)?;
         Ok(self.group_delay_samples(omega) / sample_rate_hz)
     }
 
@@ -824,16 +886,83 @@ fn validate_digital_band(low_hz: f64, high_hz: f64, nyquist_hz: f64) -> FilterRe
     Ok(())
 }
 
-fn freq_to_omega(freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
-    validate_sample_rate(sample_rate_hz)?;
-    let nyquist = 0.5 * sample_rate_hz;
-    if !freq_hz.is_finite() || freq_hz < 0.0 || freq_hz > nyquist {
-        return Err(FilterError::InvalidCutoff {
-            cutoff_hz: freq_hz,
-            nyquist_hz: nyquist,
-        });
+struct StopCheckPoints {
+    edges: Vec<f64>,
+    lobes: Vec<f64>,
+}
+
+fn mask_check_points(
+    edges: BandEdgesSpec,
+    transition_hz: f64,
+    nyquist_hz: f64,
+) -> (Vec<f64>, StopCheckPoints) {
+    let mut pass = Vec::new();
+    let mut stop_e = Vec::new();
+    let mut stop_l = Vec::new();
+    let push_lobes_above = |base: f64, out: &mut Vec<f64>| {
+        for k in 1..=6 {
+            let f = (base + 0.25 * (k as f64) * transition_hz).min(nyquist_hz);
+            out.push(f);
+        }
+    };
+    let push_lobes_below = |base: f64, out: &mut Vec<f64>| {
+        for k in 1..=6 {
+            let f = (base - 0.25 * (k as f64) * transition_hz).max(0.0);
+            out.push(f);
+        }
+    };
+
+    match edges {
+        BandEdgesSpec::Lowpass { pass_hz, stop_hz } => {
+            pass.extend([0.0, 0.5 * pass_hz, pass_hz]);
+            stop_e.push(stop_hz);
+            push_lobes_above(stop_hz, &mut stop_l);
+        }
+        BandEdgesSpec::Highpass { stop_hz, pass_hz } => {
+            pass.extend([pass_hz, 0.5 * (pass_hz + nyquist_hz), nyquist_hz]);
+            stop_e.push(stop_hz);
+            push_lobes_below(stop_hz, &mut stop_l);
+        }
+        BandEdgesSpec::Bandpass {
+            pass_low_hz,
+            pass_high_hz,
+            stop_low_hz,
+            stop_high_hz,
+        } => {
+            pass.extend([
+                pass_low_hz,
+                0.5 * (pass_low_hz + pass_high_hz),
+                pass_high_hz,
+            ]);
+            stop_e.extend([stop_low_hz, stop_high_hz]);
+            push_lobes_below(stop_low_hz, &mut stop_l);
+            push_lobes_above(stop_high_hz, &mut stop_l);
+        }
+        BandEdgesSpec::Bandstop {
+            pass_low_hz,
+            pass_high_hz,
+            stop_low_hz,
+            stop_high_hz,
+        } => {
+            pass.extend([0.0, pass_low_hz, pass_high_hz, nyquist_hz]);
+            stop_e.extend([stop_low_hz, stop_high_hz]);
+            let mid = 0.5 * (stop_low_hz + stop_high_hz);
+            stop_l.push(mid);
+            for k in 1..=4 {
+                let f1 = (stop_low_hz + 0.2 * (k as f64) * transition_hz).min(mid);
+                let f2 = (stop_high_hz - 0.2 * (k as f64) * transition_hz).max(mid);
+                stop_l.extend([f1, f2]);
+            }
+        }
     }
-    Ok(TAU * freq_hz / sample_rate_hz)
+
+    (
+        pass,
+        StopCheckPoints {
+            edges: stop_e,
+            lobes: stop_l,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -960,12 +1089,14 @@ mod tests {
             assert!(fir.is_linear_phase());
             match spec.edges {
                 BandEdgesSpec::Lowpass { pass_hz, stop_hz } => {
-                    assert!(fir.magnitude_db_at(pass_hz, fs).unwrap() > -spec.gpass_db);
-                    assert!(fir.magnitude_db_at(stop_hz, fs).unwrap() < -spec.gstop_db + 1.0);
+                    let p_db = fir.magnitude_db_at(pass_hz, fs).unwrap();
+                    assert!((-spec.gpass_db..=spec.gpass_db).contains(&p_db));
+                    assert!(fir.magnitude_db_at(stop_hz, fs).unwrap() <= -spec.gstop_db);
                 }
                 BandEdgesSpec::Highpass { stop_hz, pass_hz } => {
-                    assert!(fir.magnitude_db_at(stop_hz, fs).unwrap() < -spec.gstop_db + 1.0);
-                    assert!(fir.magnitude_db_at(pass_hz, fs).unwrap() > -spec.gpass_db);
+                    assert!(fir.magnitude_db_at(stop_hz, fs).unwrap() <= -spec.gstop_db);
+                    let p_db = fir.magnitude_db_at(pass_hz, fs).unwrap();
+                    assert!((-spec.gpass_db..=spec.gpass_db).contains(&p_db));
                 }
                 BandEdgesSpec::Bandpass {
                     stop_low_hz,
@@ -973,10 +1104,12 @@ mod tests {
                     pass_high_hz,
                     stop_high_hz,
                 } => {
-                    assert!(fir.magnitude_db_at(stop_low_hz, fs).unwrap() < -spec.gstop_db + 1.0);
-                    assert!(fir.magnitude_db_at(pass_low_hz, fs).unwrap() > -spec.gpass_db);
-                    assert!(fir.magnitude_db_at(pass_high_hz, fs).unwrap() > -spec.gpass_db);
-                    assert!(fir.magnitude_db_at(stop_high_hz, fs).unwrap() < -spec.gstop_db + 1.0);
+                    assert!(fir.magnitude_db_at(stop_low_hz, fs).unwrap() <= -spec.gstop_db);
+                    let pl_db = fir.magnitude_db_at(pass_low_hz, fs).unwrap();
+                    let ph_db = fir.magnitude_db_at(pass_high_hz, fs).unwrap();
+                    assert!((-spec.gpass_db..=spec.gpass_db).contains(&pl_db));
+                    assert!((-spec.gpass_db..=spec.gpass_db).contains(&ph_db));
+                    assert!(fir.magnitude_db_at(stop_high_hz, fs).unwrap() <= -spec.gstop_db);
                 }
                 BandEdgesSpec::Bandstop {
                     pass_low_hz,
@@ -984,10 +1117,12 @@ mod tests {
                     stop_high_hz,
                     pass_high_hz,
                 } => {
-                    assert!(fir.magnitude_db_at(pass_low_hz, fs).unwrap() > -spec.gpass_db);
-                    assert!(fir.magnitude_db_at(stop_low_hz, fs).unwrap() < -spec.gstop_db + 1.0);
-                    assert!(fir.magnitude_db_at(stop_high_hz, fs).unwrap() < -spec.gstop_db + 1.0);
-                    assert!(fir.magnitude_db_at(pass_high_hz, fs).unwrap() > -spec.gpass_db);
+                    let pl_db = fir.magnitude_db_at(pass_low_hz, fs).unwrap();
+                    let ph_db = fir.magnitude_db_at(pass_high_hz, fs).unwrap();
+                    assert!((-spec.gpass_db..=spec.gpass_db).contains(&pl_db));
+                    assert!((-spec.gpass_db..=spec.gpass_db).contains(&ph_db));
+                    assert!(fir.magnitude_db_at(stop_low_hz, fs).unwrap() <= -spec.gstop_db);
+                    assert!(fir.magnitude_db_at(stop_high_hz, fs).unwrap() <= -spec.gstop_db);
                 }
             }
         }

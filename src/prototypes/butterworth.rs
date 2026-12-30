@@ -6,6 +6,10 @@ use num_complex::Complex64;
 use crate::error::{FilterError, FilterResult};
 use crate::zpk::AnalogZpk;
 
+/// Maximal unterstützte Ordnung für klassische IIR-Tiefpass-Prototypen
+/// (`Butterworth`, `Chebyshev1`, `Chebyshev2`).
+pub const MAX_PROTOTYPE_ORDER: usize = 64;
+
 /// Erzeugt einen normierten analogen Butterworth-Tiefpass-Prototyp der Ordnung `order`.
 ///
 /// Alle $N$ Polstellen liegen gleichmäßig verteilt auf dem linken Einheitskreis:
@@ -15,6 +19,12 @@ use crate::zpk::AnalogZpk;
 pub fn buttap(order: usize) -> FilterResult<AnalogZpk> {
     if order == 0 {
         return Err(FilterError::InvalidOrder(0));
+    }
+    if order > MAX_PROTOTYPE_ORDER {
+        return Err(FilterError::OrderTooHigh {
+            order,
+            max: MAX_PROTOTYPE_ORDER,
+        });
     }
 
     let mut poles = Vec::with_capacity(order);
@@ -39,8 +49,15 @@ mod tests {
     use approx::assert_abs_diff_eq;
 
     #[test]
-    fn rejects_zero_order() {
+    fn rejects_zero_and_excessive_order() {
         assert_eq!(buttap(0), Err(FilterError::InvalidOrder(0)));
+        assert_eq!(
+            buttap(MAX_PROTOTYPE_ORDER + 1),
+            Err(FilterError::OrderTooHigh {
+                order: MAX_PROTOTYPE_ORDER + 1,
+                max: MAX_PROTOTYPE_ORDER,
+            })
+        );
     }
 
     #[test]
