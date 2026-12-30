@@ -1,10 +1,31 @@
-//! Automatische Ordnungsbestimmung (`*ord`), alle Frequenzbänder (LP/HP/BP/BS) und Vergleich
-//! zwischen kausalem `StreamingSos` und nullphasigem `SosFilter::filtfilt`.
+//! Automatic minimum-order estimation (`*ord`), all four frequency-band transformations
+//! (`Lowpass`, `Highpass`, `Bandpass`, `Bandstop`), and a time-domain comparison between causal
+//! `StreamingSos` and zero-phase forward-backward [`SosFilter::filtfilt`].
 //!
-//! Aufruf:
-//! - Interaktives Fenster: `cargo run -p filter-design --example 02_band_transforms_and_filtfilt`
-//! - Browser-Export:       `cargo run -p filter-design --example 02_band_transforms_and_filtfilt -- --browser`
-//! - HTML-Datei speichern: `cargo run -p filter-design --example 02_band_transforms_and_filtfilt -- --save-html out.html`
+//! # Overview
+//! 1. **Tolerance-Mask Design (`f_s = 48 kHz`):** Uses [`SosFilter::design_from_mask`] (which
+//!    internally invokes `ellipord`, `cheb2ord`, `cheb1ord`, or `buttord` with bilinear
+//!    frequency pre-warping) to determine the minimum order meeting passband ripple (`gpass_db`)
+//!    and stopband attenuation (`gstop_db`) limits across all four band shapes.
+//!    Note that for bandpass and bandstop designs, the reported prototype order `N_proto` is
+//!    doubled to total biquad order `2 * N_proto` during the analog frequency transformation.
+//! 2. **ECG Interference Rejection (`f_s = 2 kHz`):** Generates a synthetic QRS-like pulse train
+//!    corrupted by `50 Hz` mains hum and `320 Hz` high-frequency noise, filters it through a
+//!    cascaded `50 Hz` notch plus `110 Hz` 4th-order Butterworth lowpass, and contrasts:
+//!    - causal real-time `StreamingSos` (introduces positive group-delay R-peak lag), vs.
+//!    - offline zero-phase [`SosFilter::filtfilt`] (`0.00 ms` peak shift, squared magnitude
+//!      `|H(e^{jω})|^2`, and boundary reflection padding to suppress edge transients).
+//!
+//! # Dashboard Layout (2x2 `cartesius` Grid)
+//! 1. Mask-based Elliptic LP and Chebyshev II HP with stopband reference guides (`"bands_f"`).
+//! 2. Speech-band Chebyshev I BP (`300..3400 Hz`) and Butterworth `50 Hz` notch (`"bands_f"`).
+//! 3. Clean vs. noisy synthetic ECG waveform over `300 ms` (`"ecg_t"`).
+//! 4. Causal `StreamingSos` vs. zero-phase `filtfilt` output aligned against the reference.
+//!
+//! # Usage
+//! - Interactive window: `cargo run -p filter-design --example 02_band_transforms_and_filtfilt`
+//! - Open in browser:    `cargo run -p filter-design --example 02_band_transforms_and_filtfilt -- --browser`
+//! - Save static HTML:   `cargo run -p filter-design --example 02_band_transforms_and_filtfilt -- --save-html <path>`
 
 use core::f64::consts::TAU;
 use std::error::Error;
@@ -17,13 +38,25 @@ use filter_design::{
     BandEdgesSpec, FilterBand, FilterFamily, FilterMaskSpec, OrderFamily, SosFilter, log_freq_grid,
 };
 
-const TITLE: &str = "Filterdesign – Maskenentwurf (*ord), Bänder & filtfilt vs. StreamingSos";
+/// Window title and HTML document heading for the mask-design and `filtfilt` dashboard.
+const TITLE: &str = "Filter Design - Mask Sizing (*ord), Band Transforms & filtfilt vs. StreamingSos";
 
+/// Designs four tolerance-mask IIR filters, runs causal and zero-phase ECG denoising, logs
+/// estimated orders and R-peak timing shifts, and renders the 2x2 `cartesius` dashboard.
+///
+/// # Returns
+/// `Ok(())` after the interactive window closes or the requested HTML export succeeds.
+///
+/// # Errors
+/// Returns an error if any filter specification is invalid, SOS synthesis or filtering fails,
+/// chart ranges cannot be configured, or output dispatch fails.
 fn main() -> Result<(), Box<dyn Error>> {
     let fs_audio = 48_000.0;
     let freqs = log_freq_grid(20.0, 20_000.0, 320)?;
 
-    // 1. Automatischer Maskenentwurf für alle 4 Bänder.
+    // ------------------------------------------------------------------------
+    // Part 1: Automatic tolerance-mask sizing (*ord) across all 4 band types
+    // ------------------------------------------------------------------------
     let lp_spec = FilterMaskSpec {
         edges: BandEdgesSpec::Lowpass {
             pass_hz: 1_200.0,
@@ -31,6 +64,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         },
         gpass_db: 0.5,
         gstop_db: 50.0,
+        // Setting `sample_rate_hz` enables digital bilinear pre-warping of the mask edges.
         sample_rate_hz: Some(fs_audio),
     };
     let hp_spec = FilterMaskSpec {
@@ -65,25 +99,27 @@ fn main() -> Result<(), Box<dyn Error>> {
         sample_rate_hz: Some(fs_audio),
     };
 
+    // Estimate the lowest order for each family and immediately synthesize its digital SOS chain.
     let (lp_est, lp_sos) = SosFilter::design_from_mask(OrderFamily::Elliptic, &lp_spec)?;
     let (hp_est, hp_sos) = SosFilter::design_from_mask(OrderFamily::Chebyshev2, &hp_spec)?;
     let (bp_est, bp_sos) = SosFilter::design_from_mask(OrderFamily::Chebyshev1, &bp_spec)?;
     let (bs_est, bs_sos) = SosFilter::design_from_mask(OrderFamily::Butterworth, &bs_spec)?;
 
-    println!("=== Automatisch geschätzte Minimalordnungen (fs = {fs_audio:.0} Hz) ===");
-    println!("LP Elliptisch   (1.2/1.8 kHz, 0.5/50 dB): N = {}", lp_est.order);
+    println!("=== Automatically Estimated Minimum Orders (fs = {fs_audio:.0} Hz) ===");
+    println!("LP Elliptic     (1.2/1.8 kHz, 0.5/50 dB): N = {}", lp_est.order);
     println!("HP Chebyshev II (2.2/3.2 kHz, 0.5/45 dB): N = {}", hp_est.order);
     println!(
-        "BP Chebyshev I  (0.3..3.4 kHz, 1/45 dB):  N_proto = {} (Gesamtordnung {})",
+        "BP Chebyshev I  (0.3..3.4 kHz, 1/45 dB):  N_proto = {} (total order {})",
         bp_est.order,
         2 * bp_est.order
     );
     println!(
-        "BS Butterworth  (50 Hz Notch, 1/30 dB):   N_proto = {} (Gesamtordnung {})",
+        "BS Butterworth  (50 Hz notch, 1/30 dB):   N_proto = {} (total order {})",
         bs_est.order,
         2 * bs_est.order
     );
 
+    // Helper closure mapping an `SosFilter` magnitude response to a clamped dB chart series.
     let mag_series = |name: &str, sos: &SosFilter, color: [u8; 3]| -> Result<Series, Box<dyn Error>> {
         let mut pts = Vec::with_capacity(freqs.len());
         for &f in &freqs {
@@ -100,12 +136,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_points(pts))
     };
 
-    let c_lphp = SingleChart::new("1. Maskenentwurf: LP (Ellipt.) & HP (Cheby II)")
+    // Panel 1: Lowpass and highpass mask designs plus visual stopband boundary polylines.
+    let c_lphp = SingleChart::new("1. Mask Design: LP (Elliptic) & HP (Cheby II)")
         .series(vec![
-            mag_series("LP Elliptisch", &lp_sos, [66, 165, 245])?,
+            mag_series("LP Elliptic", &lp_sos, [66, 165, 245])?,
             mag_series("HP Chebyshev II", &hp_sos, [255, 167, 38])?,
             Series::new(
-                "LP-Sperrgrenze (-50 dB)",
+                "LP stopband limit (-50 dB)",
                 SeriesStyle::Line {
                     width: 1,
                     color: Some([120, 144, 156]),
@@ -117,7 +154,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 PointData::new(20_000.0, -50.0),
             ]),
             Series::new(
-                "HP-Sperrgrenze (-45 dB)",
+                "HP stopband limit (-45 dB)",
                 SeriesStyle::Line {
                     width: 1,
                     color: Some([161, 136, 127]),
@@ -132,31 +169,34 @@ fn main() -> Result<(), Box<dyn Error>> {
         .log_scale(true, false)
         .try_with_x_range(20.0, 20_000.0)?
         .try_with_y_range(-75.0, 4.0)?
-        .x_label("Frequenz")
-        .y_label("Pegel")
+        .x_label("Frequency")
+        .y_label("Magnitude")
         .with_x_tick_format(TickFormat::si(0, "Hz"))
         .with_y_tick_format(TickFormat::unit_fixed(0, " dB"))
         .with_legend_position(LegendPosition::LowerLeft)
         .with_linked_x_group("bands_f");
 
-    let c_bpbs = SingleChart::new("2. Sprach-Bandpass & 50-Hz-Notch-Bandsperre")
+    // Panel 2: Bandpass and bandstop (notch) designs linked to the same frequency axis.
+    let c_bpbs = SingleChart::new("2. Speech Bandpass & 50 Hz Notch Bandstop")
         .series(vec![
             mag_series("BP Chebyshev I (300..3400 Hz)", &bp_sos, [102, 187, 106])?,
-            mag_series("BS Butterworth (50 Hz Notch)", &bs_sos, [239, 83, 80])?,
+            mag_series("BS Butterworth (50 Hz notch)", &bs_sos, [239, 83, 80])?,
         ])
         .log_scale(true, false)
         .try_with_x_range(20.0, 20_000.0)?
         .try_with_y_range(-75.0, 4.0)?
-        .x_label("Frequenz")
-        .y_label("Pegel")
+        .x_label("Frequency")
+        .y_label("Magnitude")
         .with_x_tick_format(TickFormat::si(0, "Hz"))
         .with_y_tick_format(TickFormat::unit_fixed(0, " dB"))
         .with_legend_position(LegendPosition::LowerRight)
         .with_linked_x_group("bands_f");
 
-    // 2. Synthetisches EKG-ähnliches Pulssignal bei fs = 2000 Hz + 50-Hz-Brummen + 320-Hz-Störung.
+    // ------------------------------------------------------------------------
+    // Part 2: Synthetic ECG pulse train + 50 Hz mains hum + 320 Hz HF tone
+    // ------------------------------------------------------------------------
     let fs_ecg = 2_000.0;
-    let n_ecg = 600usize; // 300 ms
+    let n_ecg = 600usize; // 300 ms recording window
     let peak_centers_s = [0.060_f64, 0.150, 0.240];
     let mut clean = Vec::with_capacity(n_ecg);
     let mut noisy = Vec::with_capacity(n_ecg);
@@ -165,6 +205,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     for n in 0..n_ecg {
         let t = (n as f64) / fs_ecg;
         time_ms.push(1_000.0 * t);
+
+        // Sum three narrow Gaussian lobes to mimic Q, R, and S deflections for each heartbeat.
         let mut r_wave = 0.0;
         for &tc in &peak_centers_s {
             let dt = t - tc;
@@ -178,7 +220,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         noisy.push(r_wave + hum_50 + hf_320);
     }
 
-    // Kaskade aus 50-Hz-Notch und 110-Hz-Butterworth-Tiefpass.
+    // Build a composite filter by cascading the biquad sections of a 50 Hz notch and 110 Hz LP.
     let notch = SosFilter::design(
         FilterFamily::Butterworth,
         2,
@@ -198,12 +240,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     combined_sections.extend_from_slice(lp_ecg.sections());
     let ecg_filter = SosFilter::from_sections(combined_sections)?;
 
+    // Run causal real-time filtering vs. offline forward-backward zero-phase filtering.
     let mut stream = ecg_filter.streaming();
     let mut causal = vec![0.0; n_ecg];
     stream.process_into(&noisy, &mut causal)?;
     let zero_phase = ecg_filter.filtfilt(&noisy)?;
 
-    // Zeitversatz des mittleren R-Peaks (um 150 ms) messen.
+    // Locate the middle R-peak (centered near 150 ms) to quantify timing skew caused by phase lag.
     let win = (0.120 * fs_ecg) as usize..(0.200 * fs_ecg) as usize;
     let peak_time_ms = |sig: &[f64]| -> f64 {
         let (idx, _) = sig[win.clone()]
@@ -217,11 +260,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     let t_causal = peak_time_ms(&causal);
     let t_zp = peak_time_ms(&zero_phase);
     println!(
-        "\nR-Peak-Lage (Mitte): Referenz = {t_clean:.2} ms | StreamingSos = {t_causal:.2} ms (Δ = {:+.2} ms) | filtfilt = {t_zp:.2} ms (Δ = {:+.2} ms)",
+        "\nR-peak position (center): reference = {t_clean:.2} ms | StreamingSos = {t_causal:.2} ms (Δ = {:+.2} ms) | filtfilt = {t_zp:.2} ms (Δ = {:+.2} ms)",
         t_causal - t_clean,
         t_zp - t_clean
     );
 
+    // Helper closure converting a time-domain buffer into a `cartesius` line series.
     let to_series = |name: &str, data: &[f64], color: [u8; 3], width: u32| {
         Series::new(
             name,
@@ -238,26 +282,28 @@ fn main() -> Result<(), Box<dyn Error>> {
         )
     };
 
-    let c_noisy = SingleChart::new("3. EKG-Testsignal (Referenz vs. 50 Hz + 320 Hz Störung)")
+    // Panel 3: Raw noisy input vs. clean ECG reference (linked time axis "ecg_t").
+    let c_noisy = SingleChart::new("3. ECG Test Signal (Reference vs. 50 Hz + 320 Hz Noise)")
         .series(vec![
-            to_series("Verrauscht", &noisy, [239, 83, 80], 1),
-            to_series("Saubere Referenz", &clean, [102, 187, 106], 2),
+            to_series("Noisy input", &noisy, [239, 83, 80], 1),
+            to_series("Clean reference", &clean, [102, 187, 106], 2),
         ])
         .try_with_x_range(0.0, 300.0)?
-        .x_label("Zeit")
+        .x_label("Time")
         .y_label("Amplitude")
         .with_x_tick_format(TickFormat::unit_fixed(0, " ms"))
         .with_legend_position(LegendPosition::UpperRight)
         .with_linked_x_group("ecg_t");
 
-    let c_filtered = SingleChart::new("4. StreamingSos (kausal) vs. filtfilt (Nullphase)")
+    // Panel 4: Causal phase-shifted output vs. zero-phase `filtfilt` output.
+    let c_filtered = SingleChart::new("4. StreamingSos (Causal) vs. filtfilt (Zero-Phase)")
         .series(vec![
-            to_series("Referenz", &clean, [144, 164, 174], 1),
-            to_series("StreamingSos (verzögert)", &causal, [255, 167, 38], 2),
-            to_series("filtfilt (nullphasig)", &zero_phase, [66, 165, 245], 2),
+            to_series("Reference", &clean, [144, 164, 174], 1),
+            to_series("StreamingSos (delayed)", &causal, [255, 167, 38], 2),
+            to_series("filtfilt (zero-phase)", &zero_phase, [66, 165, 245], 2),
         ])
         .try_with_x_range(0.0, 300.0)?
-        .x_label("Zeit")
+        .x_label("Time")
         .y_label("Amplitude")
         .with_x_tick_format(TickFormat::unit_fixed(0, " ms"))
         .with_legend_position(LegendPosition::UpperRight)
@@ -275,19 +321,32 @@ fn main() -> Result<(), Box<dyn Error>> {
     dispatch_output(TITLE, grid)
 }
 
+/// Routes the constructed `MultiChart` to an HTML file, a browser window, or the interactive
+/// native GUI based on command-line arguments.
+///
+/// # Arguments
+/// * `title` - Window and HTML document title.
+/// * `grid` - Configured multi-panel `cartesius` dashboard to display or export.
+///
+/// # Returns
+/// `Ok(())` when the chosen output mode succeeds.
+///
+/// # Errors
+/// Returns an error if `--save-html` is passed without a following output path, or if writing
+/// HTML, launching the browser, or running the GUI fails.
 fn dispatch_output(title: &'static str, grid: MultiChart) -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--save-html") {
         let path = args
             .get(pos + 1)
-            .ok_or("Nach --save-html fehlt der Ausgabepfad")?;
+            .ok_or("Missing output file path after --save-html")?;
         grid.save_html(title, path)?;
-        println!("HTML gespeichert: {path}");
+        println!("Saved HTML: {path}");
         return Ok(());
     }
     if args.iter().any(|a| a == "--browser") {
         let path = grid.show_in_browser(title)?;
-        println!("Im Browser geöffnet: {}", path.display());
+        println!("Opened in browser: {}", path.display());
         return Ok(());
     }
     run_static(title, grid)?;

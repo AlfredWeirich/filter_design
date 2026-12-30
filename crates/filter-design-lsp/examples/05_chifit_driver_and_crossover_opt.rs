@@ -1,14 +1,35 @@
-//! End-to-End-Workflow mit `chifit`:
-//! 1. 5-Parameter-Impedanzidentifikation (Re/Im) eines Lautsprecher-Treibers mit 1σ-Fehlern
-//! 2. 2-Parameter-Zobel-Tuning (Nyquist-Ortskurve vorher vs. nachher)
-//! 3. Nachoptimierung einer realen verlustbehafteten 3-Wege-Weiche (16 freie L/C-Bauteile ab
-//!    E12-Startwerten mit `chifit` unter Einhaltung der Impedanz-Untergrenze nachgetunt)
+//! End-to-end non-linear least-squares system identification and constrained crossover
+//! optimization powered by `chifit` (requires the default `fitting` feature).
 //!
-//! Aufruf (benötigt Standard-Feature `fitting`):
-//! - Interaktives Fenster: `cargo run -p filter-design-lsp --example 05_chifit_driver_and_crossover_opt`
-//! - Browser-Export:       `cargo run -p filter-design-lsp --example 05_chifit_driver_and_crossover_opt -- --browser`
-//! - HTML-Datei speichern: `cargo run -p filter-design-lsp --example 05_chifit_driver_and_crossover_opt -- --save-html out.html`
-//! - SVG-Schaltplan (opt): `cargo run -p filter-design-lsp --example 05_chifit_driver_and_crossover_opt -- --save-svg out.svg`
+//! # Workflow
+//! - **Part A — Driver Identification & Zobel Compensation:**
+//!   1. Generates a synthetic noisy complex impedance sweep (`1.5%` Gaussian noise on Re and Im)
+//!      for an electro-mechanical woofer model.
+//!   2. Computes a parameter-free initial guess via `guess_driver_from_measurement` and runs a
+//!      5-parameter complex Levenberg-Marquardt fit (`fit_driver_impedance`) returning `1σ`
+//!      uncertainties and reduced chi-squared (`χ²_ν`).
+//!   3. Tunes a 2-parameter high-frequency RC Zobel network (`tune_zobel`) to flatten the
+//!      voice-coil inductance rise, plotted on both Bode and Nyquist (`Re(Z)` vs. `-Im(Z)`) charts.
+//! - **Part B — Constrained 3-Way Crossover Optimization:**
+//!   Starts from a lossy E12-quantized 3-way `LR4` crossover loaded by real reactive drivers and
+//!   frees all 16 reactive L/C crossover elements (`ParamSelector::REACTIVE`, keeping Zobel loads
+//!   fixed) using `optimize_crossover` to flatten the complex acoustic sum (`150 Hz .. 8 kHz`)
+//!   while enforcing a soft minimum input-impedance floor (`|Z_in(f)| >= 3.0 Ω` across
+//!   `20 Hz .. 20 kHz`).
+//!
+//! # Dashboard Layout (2x3 `cartesius` Grid)
+//! 1. Driver impedance Bode plot (`|Z(f)| ± 1σ` and phase `∠Z(f)`).
+//! 2. Nyquist impedance locus (`Re(Z)` vs. `-Im(Z)`): measured, free driver fit, and Zobel-loaded.
+//! 3. 3-way complex acoustic sum: E12 starting values vs. `chifit`-optimized (`"opt_f"`).
+//! 4. Total input impedance before vs. after optimization against the `3.0 Ω` floor (`"opt_f"`).
+//! 5. Rendered schematic BEFORE optimization (E12 starting values).
+//! 6. Rendered schematic AFTER optimization (`chifit`-tuned values).
+//!
+//! # Usage
+//! - Interactive window: `cargo run -p filter-design-lsp --example 05_chifit_driver_and_crossover_opt`
+//! - Open in browser:    `cargo run -p filter-design-lsp --example 05_chifit_driver_and_crossover_opt -- --browser`
+//! - Save static HTML:   `cargo run -p filter-design-lsp --example 05_chifit_driver_and_crossover_opt -- --save-html <path>`
+//! - Save SVG schematic: `cargo run -p filter-design-lsp --example 05_chifit_driver_and_crossover_opt -- --save-svg <path>`
 
 use core::f64::consts::TAU;
 use std::error::Error;
@@ -27,12 +48,18 @@ use filter_design_lsp::{
 };
 use num_complex::Complex64;
 
-const TITLE: &str = "Filterdesign – chifit Treiber-Identifikation & 3-Wege-Weichen-Optimierung";
+/// Window title and HTML document heading for the `chifit` identification and optimization dashboard.
+const TITLE: &str = "Filter Design - chifit Driver Identification & 3-Way Crossover Optimization";
 
-/// Deterministischer Zufallsgenerator (LCG + Box-Muller) für reproduzierbare Messdaten.
+/// Deterministic 64-bit linear congruential generator (LCG) with Box-Muller Gaussian sampling
+/// used to produce reproducible synthetic impedance measurement noise without extra crates.
 struct Lcg(u64);
 
 impl Lcg {
+    /// Advances the internal LCG state and returns a uniformly distributed sample in `(0, 1)`.
+    ///
+    /// # Returns
+    /// Pseudo-random `f64` strictly inside `(0.0, 1.0)` (safe for `.ln()` in Box-Muller).
     fn uniform(&mut self) -> f64 {
         self.0 = self
             .0
@@ -41,6 +68,10 @@ impl Lcg {
         ((self.0 >> 11) as f64 + 0.5) / (1u64 << 53) as f64
     }
 
+    /// Draws a standard normal sample `N(0, 1)` using the Box-Muller transform.
+    ///
+    /// # Returns
+    /// Pseudo-random Gaussian deviate with zero mean and unit variance.
     fn normal(&mut self) -> f64 {
         let u1 = self.uniform();
         let u2 = self.uniform();
@@ -48,13 +79,26 @@ impl Lcg {
     }
 }
 
+/// Runs Part A (driver impedance identification and Zobel tuning) and Part B (16-parameter E12
+/// 3-way crossover optimization), prints parameter and ripple tables, and displays or exports the
+/// 2x3 `cartesius` dashboard.
+///
+/// # Returns
+/// `Ok(())` once the interactive window closes or the requested file export finishes.
+///
+/// # Errors
+/// Returns an error if driver fitting, Zobel tuning, crossover construction or optimization,
+/// extrema evaluation, schematic rendering, chart setup, or output dispatch fails.
 fn main() -> Result<(), Box<dyn Error>> {
-    // --- Teil A: Synthetische Treiber-Impedanzmessung & 5-Parameter-chifit ---
+    // ------------------------------------------------------------------------
+    // Part A: Synthetic driver impedance measurement & 5-parameter chifit
+    // ------------------------------------------------------------------------
     let true_res = DriverResonance::from_thiele_small(6.2, 38.0, 4.2, 0.38)?;
     let true_driver = SpeakerDriverLoad::new(6.2, 1.2e-3, Some(true_res))?;
     let meas_freqs = log_freq_grid(10.0, 20_000.0, 80)?;
     let mut rng = Lcg(20_261_226);
 
+    // Add 1.5% relative complex Gaussian noise to both real and imaginary impedance channels.
     let measurements: Vec<ImpedanceMeasurement> = meas_freqs
         .iter()
         .map(|&f| {
@@ -67,6 +111,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         })
         .collect();
 
+    // Estimate initial parameters directly from the noisy sweep and refine with Levenberg-Marquardt.
     let guess = guess_driver_from_measurement(&measurements)?;
     let fit = fit_driver_impedance(&measurements, &guess, DriverFitConfig::default())?;
     let p = fit.params();
@@ -78,7 +123,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         true_res.c_mes_farad,
     ];
 
-    println!("=== Teil A: 5-Parameter-Treiberfit (1,5 % Messrauschen, χ²_ν = {:.3}, dof = {}) ===", fit.reduced_chi_squared, fit.dof);
+    println!(
+        "=== Part A: 5-Parameter Driver Fit (1.5% measurement noise, χ²_ν = {:.3}, dof = {}) ===",
+        fit.reduced_chi_squared, fit.dof
+    );
     for (name, scale, unit, idx) in [
         ("R_e  ", 1.0, "Ω", 0usize),
         ("L_e  ", 1e3, "mH", 1),
@@ -87,28 +135,29 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("C_mes", 1e6, "µF", 4),
     ] {
         println!(
-            "  {name}: {:8.3} ± {:6.3} {unit:<2}  (Wahr: {:8.3} {unit})",
+            "  {name}: {:8.3} ± {:6.3} {unit:<2}  (true: {:8.3} {unit})",
             p[idx] * scale,
             fit.std_errors[idx] * scale,
             truth[idx] * scale
         );
     }
     if let Some(fs_fit) = fit.resonance_frequency_hz() {
-        println!("  f_s  : {fs_fit:8.2} Hz  (Wahr: 38.00 Hz)");
+        println!("  f_s  : {fs_fit:8.2} Hz  (true: 38.00 Hz)");
     }
 
-    // 2-Parameter-Zobel-Tuning gegen Schwingspuleninduktivität (ohne Resonanzschleife bei HF).
+    // Optimize a 2-parameter RC Zobel network against the high-frequency voice-coil inductance
+    // only (excluding the low-frequency mechanical resonance peak).
     let drv_no_res = SpeakerDriverLoad::new(fit.driver.re_ohm, fit.driver.le_henry, None)?;
     let zobel = tune_zobel(&drv_no_res, 500.0, 20_000.0, 60, None)?;
     println!(
-        "\nZobel-Tuning (HF): R_z = {:.3} Ω, C_z = {:.2} µF | max. Abw. {:.1} % -> {:.2} %",
+        "\nZobel tuning (HF): R_z = {:.3} Ω, C_z = {:.2} µF | max. dev. {:.1}% -> {:.2}%",
         zobel.r_ohm,
         zobel.c_farad * 1e6,
         100.0 * zobel.max_rel_dev_before,
         100.0 * zobel.max_rel_dev_after
     );
 
-    // Kachel 1: Bode |Z(f)| ± 1σ & Phase.
+    // Panel 1: Bode plot of |Z(f)| ± 1σ error bars and impedance phase ∠Z(f).
     let fit_freqs = log_freq_grid(10.0, 20_000.0, 240)?;
     let meas_mag_pts = measurements.iter().map(|m| {
         let z_mag = m.z.norm();
@@ -127,10 +176,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         )
     });
 
-    let c_bode = SingleChart::new("1. Treiber-Impedanzfit (Bode |Z| ± 1σ & Phase)")
+    let c_bode = SingleChart::new("1. Driver Impedance Fit (Bode |Z| ± 1σ & Phase)")
         .series(vec![
             Series::new(
-                "Messung |Z| (±1σ)",
+                "Measured |Z| (±1σ)",
                 SeriesStyle::Scatter {
                     radius: 2,
                     filled: true,
@@ -139,7 +188,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             )
             .with_points(meas_mag_pts),
             Series::new(
-                "chifit-Modell |Z|",
+                "chifit model |Z|",
                 SeriesStyle::Line {
                     width: 2,
                     color: Some([66, 165, 245]),
@@ -147,7 +196,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             )
             .with_points(fit_mag_pts),
             Series::new(
-                "Messung ∠Z (rechts)",
+                "Measured ∠Z (right)",
                 SeriesStyle::Scatter {
                     radius: 2,
                     filled: true,
@@ -157,7 +206,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .on_secondary_y_axis()
             .with_points(meas_phase_pts),
             Series::new(
-                "Modell ∠Z (rechts)",
+                "Model ∠Z (right)",
                 SeriesStyle::Line {
                     width: 1,
                     color: Some([239, 83, 80]),
@@ -168,7 +217,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ])
         .log_scale(true, false)
         .try_with_x_range(10.0, 20_000.0)?
-        .x_label("Frequenz")
+        .x_label("Frequency")
         .y_label("|Z(f)|")
         .y2_label("Phase")
         .with_x_tick_format(TickFormat::si(0, "Hz"))
@@ -176,7 +225,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_y2_tick_format(TickFormat::unit_fixed(0, "°"))
         .with_legend_position(LegendPosition::UpperRight);
 
-    // Kachel 2: Nyquist-Ortskurve (Re(Z) vs. -Im(Z)).
+    // Panel 2: Nyquist locus (Re(Z) vs. -Im(Z)), showing parallel Zobel combination:
+    // Z_total(ω) = (Z_d(ω) * Z_z(ω)) / (Z_d(ω) + Z_z(ω)).
     let nyq_meas = measurements
         .iter()
         .map(|m| PointData::new(m.z.re as f32, (-m.z.im) as f32));
@@ -192,10 +242,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         PointData::new(zt.re as f32, (-zt.im) as f32)
     });
 
-    let c_nyquist = SingleChart::new("2. Nyquist-Ortskurve (frei vs. Zobel-kompensiert)")
+    let c_nyquist = SingleChart::new("2. Nyquist Locus (Free vs. Zobel-Compensated)")
         .series(vec![
             Series::new(
-                "Messung Z(ω)",
+                "Measured Z(ω)",
                 SeriesStyle::Scatter {
                     radius: 2,
                     filled: true,
@@ -204,7 +254,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             )
             .with_points(nyq_meas),
             Series::new(
-                "Freier Treiber (Fit)",
+                "Free driver (fit)",
                 SeriesStyle::Line {
                     width: 2,
                     color: Some([66, 165, 245]),
@@ -212,7 +262,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             )
             .with_points(nyq_free),
             Series::new(
-                "Mit Zobel-Glied (chifit)",
+                "With Zobel (chifit)",
                 SeriesStyle::Line {
                     width: 2,
                     color: Some([102, 187, 106]),
@@ -226,14 +276,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_y_tick_format(TickFormat::unit_fixed(0, " Ω"))
         .with_legend_position(LegendPosition::LowerRight);
 
-    // --- Teil B: 3-Wege-Weiche aus E12-Startwerten per chifit nachoptimieren ---
+    // ------------------------------------------------------------------------
+    // Part B: Re-optimize 16 reactive L/C parts of a lossy E12 3-way crossover
+    // ------------------------------------------------------------------------
     let xo_before = build_e12_three_way(&fit.driver)?;
-    // Alle 16 Weichen-Spulen und -Kondensatoren freigeben (Zobel-Glieder bleiben fest an der Last).
+    // Free all 16 filter inductors and capacitors while keeping Zobel networks fixed on the loads.
     let params_lc: Vec<_> = free_params(&xo_before, ParamSelector::REACTIVE)
         .into_iter()
         .filter(|p| !p.label.starts_with("Zobel"))
         .collect();
 
+    // Target flat 0 dB sum across 150 Hz .. 8 kHz with a soft 3.0 Ω minimum impedance constraint.
     let mut cfg = CrossoverOptConfig::new(log_freq_grid(150.0, 8_000.0, 36)?);
     cfg.sum_sigma_db = 0.05;
     cfg.z_min_ohm = Some(3.0);
@@ -244,22 +297,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     let opt = optimize_crossover(&xo_before, &params_lc, &cfg)?;
     let xo_after = &opt.crossover;
 
+    // Evaluate continuous passband ripple and impedance minimum before and after optimization.
     let rip_before = sum_response_ripple(&xo_before, 150.0, 8_000.0, 140)?;
     let rip_after = sum_response_ripple(xo_after, 150.0, 8_000.0, 140)?;
     let zmin_before = min_total_impedance(&xo_before, 20.0, 20_000.0, 200)?;
     let zmin_after = min_total_impedance(xo_after, 20.0, 20_000.0, 200)?;
 
     println!(
-        "\n=== Teil B: 3-Wege-Optimierung ({} freie L/C-Bauteile ab E12-Startwerten; evals = {}) ===",
+        "\n=== Part B: 3-Way Optimization ({} free L/C elements from E12 seed; evals = {}) ===",
         params_lc.len(),
         opt.evaluations
     );
     println!(
-        "  Summenwelligkeit (150 Hz..8 kHz): {:.3} dB -> {:.3} dB",
+        "  Sum ripple (150 Hz..8 kHz):    {:.3} dB -> {:.3} dB",
         rip_before.ripple_db, rip_after.ripple_db
     );
     println!(
-        "  Impedanzminimum (20 Hz..20 kHz):  {:.2} Ω @ {:.0} Hz -> {:.2} Ω @ {:.0} Hz",
+        "  Impedance min (20 Hz..20 kHz): {:.2} Ω @ {:.0} Hz -> {:.2} Ω @ {:.0} Hz",
         zmin_before.value, zmin_before.freq_hz, zmin_after.value, zmin_after.freq_hz
     );
     for (i, prm) in opt.params.iter().enumerate() {
@@ -288,10 +342,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let sw_before = xo_before.simulate_sweep(&opt_freqs)?;
     let sw_after = xo_after.simulate_sweep(&opt_freqs)?;
 
-    let c_sum = SingleChart::new("3. 3-Wege-Summe: E12-Lehrbuch vs. chifit-Optimiert")
+    // Panel 3: Acoustic sum before vs. after optimization (linked frequency group "opt_f").
+    let c_sum = SingleChart::new("3. 3-Way Sum: E12 Textbook vs. chifit-Optimized")
         .series(vec![
             Series::new(
-                "0 dB Ziel",
+                "0 dB target",
                 SeriesStyle::Line {
                     width: 1,
                     color: Some([120, 144, 156]),
@@ -299,7 +354,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             )
             .with_points([PointData::new(50.0, 0.0), PointData::new(16_000.0, 0.0)]),
             Series::new(
-                "Vorher (E12-Startwerte)",
+                "Before (E12 seed)",
                 SeriesStyle::Line {
                     width: 2,
                     color: Some([239, 83, 80]),
@@ -312,7 +367,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .map(|(&f, db)| PointData::new(f as f32, db.clamp(-25.0, 10.0) as f32)),
             ),
             Series::new(
-                "Nachher (chifit-opt.)",
+                "After (chifit-opt.)",
                 SeriesStyle::Line {
                     width: 2,
                     color: Some([102, 187, 106]),
@@ -325,7 +380,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .map(|(&f, db)| PointData::new(f as f32, db.clamp(-25.0, 10.0) as f32)),
             ),
             Series::new(
-                "Mitteltöner (opt.)",
+                "Midrange (opt.)",
                 SeriesStyle::Line {
                     width: 1,
                     color: Some([66, 165, 245]),
@@ -341,17 +396,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         .log_scale(true, false)
         .try_with_x_range(50.0, 16_000.0)?
         .try_with_y_range(-18.0, 6.0)?
-        .x_label("Frequenz")
-        .y_label("Pegel")
+        .x_label("Frequency")
+        .y_label("Level")
         .with_x_tick_format(TickFormat::si(0, "Hz"))
         .with_y_tick_format(TickFormat::unit_fixed(0, " dB"))
         .with_legend_position(LegendPosition::LowerRight)
         .with_linked_x_group("opt_f");
 
-    let c_imp = SingleChart::new("4. Gesamtimpedanz Vorher vs. Nachher & 3,0-Ω-Grenze")
+    // Panel 4: Total input impedance before vs. after optimization against the 3.0 Ω floor.
+    let c_imp = SingleChart::new("4. Total Impedance Before vs. After & 3.0 Ω Floor")
         .series(vec![
             Series::new(
-                "Grenze 3,0 Ω",
+                "3.0 Ω floor",
                 SeriesStyle::Line {
                     width: 1,
                     color: Some([255, 167, 38]),
@@ -359,7 +415,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             )
             .with_points([PointData::new(50.0, 3.0), PointData::new(16_000.0, 3.0)]),
             Series::new(
-                "Vorher |Z_in|",
+                "Before |Z_in|",
                 SeriesStyle::Line {
                     width: 2,
                     color: Some([239, 83, 80]),
@@ -372,7 +428,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .map(|(&f, z)| PointData::new(f as f32, z as f32)),
             ),
             Series::new(
-                "Nachher |Z_in|",
+                "After |Z_in|",
                 SeriesStyle::Line {
                     width: 2,
                     color: Some([102, 187, 106]),
@@ -387,21 +443,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         ])
         .log_scale(true, false)
         .try_with_x_range(50.0, 16_000.0)?
-        .x_label("Frequenz")
+        .x_label("Frequency")
         .y_label("|Z_in,total|")
         .with_x_tick_format(TickFormat::si(0, "Hz"))
         .with_y_tick_format(TickFormat::unit_fixed(1, " Ω"))
         .with_legend_position(LegendPosition::UpperRight)
         .with_linked_x_group("opt_f");
 
+    // Panels 5 & 6: Before-and-after rasterized circuit schematics for side-by-side value review.
     let c_schem_before = RawImage::try_new(
-        "5. Schaltbild VORHER (E12-Startwerte)",
+        "5. Schematic BEFORE (E12 Seed Values)",
         1360,
         880,
         xo_before.render_schematic_rgb(1360, 880, true)?,
     )?;
     let c_schem_after = RawImage::try_new(
-        "6. Schaltbild NACHHER (chifit-optimiert)",
+        "6. Schematic AFTER (chifit-Optimized)",
         1360,
         880,
         xo_after.render_schematic_rgb(1360, 880, true)?,
@@ -422,12 +479,25 @@ fn main() -> Result<(), Box<dyn Error>> {
     dispatch_output(TITLE, grid, Some(&svg))
 }
 
+/// Builds the E12-quantized, lossy 3-way `LR4` crossover used as the optimization seed, using
+/// the fitted woofer load model from Part A together with realistic midrange and tweeter drivers.
+///
+/// # Arguments
+/// * `woofer_drv` - Fitted [`SpeakerDriverLoad`] for the woofer branch (must have `Le > 0`).
+///
+/// # Returns
+/// Configured [`MultiWayCrossover`] ready for `optimize_crossover`.
+///
+/// # Errors
+/// Returns an error if a driver lacks voice-coil inductance for Zobel synthesis or if LC design,
+/// quantization, loss injection, or crossover assembly fails.
 fn build_e12_three_way(woofer_drv: &SpeakerDriverLoad) -> Result<MultiWayCrossover, Box<dyn Error>> {
     let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
 
+    // Woofer branch: fitted driver + E12 LR4 lowpass + losses + Zobel network.
     let (wz_r, wz_c) = woofer_drv
         .recommended_zobel()
-        .ok_or("Tieftöner benötigt Le > 0")?;
+        .ok_or("Woofer requires inductance Le > 0")?;
     let mut woofer = LcFilter::design(
         FilterFamily::LinkwitzRiley,
         4,
@@ -441,6 +511,7 @@ fn build_e12_three_way(woofer_drv: &SpeakerDriverLoad) -> Result<MultiWayCrossov
     .with_load(LoadModel::SpeakerDriver(*woofer_drv));
     woofer.append_zobel(wz_r, wz_c)?;
 
+    // Midrange branch: cascaded E12 LR4 bandpass (450 Hz .. 3.5 kHz) + losses + Zobel network.
     let mid_drv = SpeakerDriverLoad::new(
         6.8,
         0.35e-3,
@@ -448,7 +519,7 @@ fn build_e12_three_way(woofer_drv: &SpeakerDriverLoad) -> Result<MultiWayCrossov
     )?;
     let (mz_r, mz_c) = mid_drv
         .recommended_zobel()
-        .ok_or("Mitteltöner benötigt Le > 0")?;
+        .ok_or("Midrange requires inductance Le > 0")?;
     let mut mid = design_midrange_bandpass_lc(
         FilterFamily::LinkwitzRiley,
         4,
@@ -463,6 +534,7 @@ fn build_e12_three_way(woofer_drv: &SpeakerDriverLoad) -> Result<MultiWayCrossov
     .with_load(LoadModel::SpeakerDriver(mid_drv));
     mid.append_zobel(mz_r, mz_c)?;
 
+    // Tweeter branch: E12 LR4 highpass (3.5 kHz) + losses without an extra Zobel network.
     let tweeter_drv = SpeakerDriverLoad::new(
         6.4,
         0.05e-3,
@@ -489,6 +561,20 @@ fn build_e12_three_way(woofer_drv: &SpeakerDriverLoad) -> Result<MultiWayCrossov
     )?)
 }
 
+/// Routes the constructed dashboard or optional SVG schematic to a file, browser window, or
+/// interactive native GUI depending on command-line flags.
+///
+/// # Arguments
+/// * `title` - Window and HTML document title.
+/// * `grid` - Configured multi-panel `cartesius` dashboard.
+/// * `svg` - Optional pre-rendered SVG schematic string for `--save-svg`.
+///
+/// # Returns
+/// `Ok(())` once the selected output action completes.
+///
+/// # Errors
+/// Returns an error if `--save-svg` or `--save-html` lacks a following path, if `--save-svg` is
+/// requested when `svg` is `None`, or if file I/O, browser launch, or GUI execution fails.
 fn dispatch_output(
     title: &'static str,
     grid: MultiChart,
@@ -498,23 +584,23 @@ fn dispatch_output(
     if let Some(pos) = args.iter().position(|a| a == "--save-svg") {
         let path = args
             .get(pos + 1)
-            .ok_or("Nach --save-svg fehlt der Ausgabepfad")?;
-        let content = svg.ok_or("Kein SVG-Schaltplan verfügbar")?;
+            .ok_or("Missing output file path after --save-svg")?;
+        let content = svg.ok_or("No SVG schematic available")?;
         std::fs::write(path, content)?;
-        println!("SVG-Schaltplan gespeichert: {path}");
+        println!("Saved SVG schematic: {path}");
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--save-html") {
         let path = args
             .get(pos + 1)
-            .ok_or("Nach --save-html fehlt der Ausgabepfad")?;
+            .ok_or("Missing output file path after --save-html")?;
         grid.save_html(title, path)?;
-        println!("HTML gespeichert: {path}");
+        println!("Saved HTML: {path}");
         return Ok(());
     }
     if args.iter().any(|a| a == "--browser") {
         let path = grid.show_in_browser(title)?;
-        println!("Im Browser geöffnet: {}", path.display());
+        println!("Opened in browser: {}", path.display());
         return Ok(());
     }
     run_static(title, grid)?;

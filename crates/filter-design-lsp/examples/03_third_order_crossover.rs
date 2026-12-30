@@ -1,23 +1,33 @@
-//! Reale 3-Wege-Butterworth-Lautsprecherweiche **3. Ordnung** (N = 3, 18 dB/Okt., T-Topologie)
-//! bei fc1 = 500 Hz und fc2 = 3,2 kHz an einer 20-V_rms-Endstufe (50 W @ 8 Ω).
+//! Realistic 3-way **3rd-order** Butterworth passive loudspeaker crossover (`BW3`, `N = 3`,
+//! `18 dB/oct`, symmetric T-topology) with crossover frequencies `f_c1 = 500 Hz` and
+//! `f_c2 = 3.2 kHz` driven by a `20 V_rms` amplifier (`50 W @ 8 Ω`, `0.08 Ω` cable resistance).
 //!
-//! Besondere Merkmale ungerader 3.-Ordnung-Weichen (Butterworth, 18 dB/Okt.):
-//! - T-Struktur mit eingangs- **und** treiberseitigem Längsbauteil (`S1_L – S2_C – S3_L` bzw.
-//!   `S1_C – S2_L – S3_C`).
-//! - **Mitteltöner verpolt (`Polarity::Inverted`) als Standard:**
-//!   - In einer 2-Wege-BW3-Weiche kürzt sich durch die Verpolung der quadratische Faktor
-//!     $1 + s + s^2$ heraus: $H_{\text{LP3}} - H_{\text{HP3}} = (1 - s)/(1 + s)$ ergibt einen
-//!     **Allpass 1. Ordnung** (180° Gesamtphasendrehung statt 360° beim Allpass 2. Ordnung
-//!     $(s^2 - s + 1)/(s^2 + s + 1)$).
-//!   - In der 3-Wege-Weiche verhindert die Verpolung des Bandpasses, dass die zusätzliche
-//!     Phasendrehung der jeweils anderen Trennseite $|\Delta\varphi|$ über 90° in die destruktive
-//!     Auslöschung schiebt.
+//! # Key Characteristics of Odd 3rd-Order Crossovers (`18 dB/oct`)
+//! - Symmetric T-section ladder containing **both** input-side and driver-side series elements
+//!   (`S1_L - S2_C - S3_L` in the lowpass, `S1_C - S2_L - S3_C` in the highpass).
+//! - **Inverted midrange (`Polarity::Inverted`, `+ / - / +`) as standard:**
+//!   - At the crossover frequency `f_c`, ideal `BW3` lowpass (`-135°`) and highpass (`+135°`)
+//!     branches sit in exact **`90°` phase quadrature** (`|H_LP3| = |H_HP3| = -3.01 dB`).
+//!   - Inverting one branch cancels the quadratic factor `1 + s + s^2`:
+//!     `H_LP3(s) - H_HP3(s) = (1 - s) / (1 + s)` gives a **1st-order allpass** (`180°` total phase
+//!     rotation), whereas normal polarity yields `(s^2 - s + 1) / (s^2 + s + 1)`, a **2nd-order
+//!     allpass** (`360°` total rotation).
+//!   - In a 3-way crossover, inverting the midrange bandpass prevents the extra phase shift from
+//!     the opposite band edge from pushing `|Δφ|` past `90°` into destructive cancellation.
 //!
-//! Aufruf:
-//! - Interaktives Fenster: `cargo run -p filter-design-lsp --example 03_third_order_crossover`
-//! - Browser-Export:       `cargo run -p filter-design-lsp --example 03_third_order_crossover -- --browser`
-//! - HTML-Datei speichern: `cargo run -p filter-design-lsp --example 03_third_order_crossover -- --save-html out.html`
-//! - SVG-Schaltplan:       `cargo run -p filter-design-lsp --example 03_third_order_crossover -- --save-svg out.svg`
+//! # Dashboard Layout (2x3 `cartesius` Grid, Linked Group `"xo3_audio"`)
+//! 1. Rendered schematic of the 3rd-order T-sections with inverted midrange (`cartesius::RawImage`).
+//! 2. Branch levels and sum comparison (midrange inverted, standard, vs. normal, reference).
+//! 3. Unwrapped effective branch phases and pairwise `|Δφ|` against the `90°` quadrature line.
+//! 4. Total amplifier current, individual branch currents, and current phase (dual-Y plot).
+//! 5. T-section component currents contrasting input (`S1`), shunt (`S2`), and output (`S3`) paths.
+//! 6. Total input impedance `|Z_in(f)|` (with minimum marker) and thermal power loss (dual-Y).
+//!
+//! # Usage
+//! - Interactive window: `cargo run -p filter-design-lsp --example 03_third_order_crossover`
+//! - Open in browser:    `cargo run -p filter-design-lsp --example 03_third_order_crossover -- --browser`
+//! - Save static HTML:   `cargo run -p filter-design-lsp --example 03_third_order_crossover -- --save-html <path>`
+//! - Save SVG schematic: `cargo run -p filter-design-lsp --example 03_third_order_crossover -- --save-svg <path>`
 
 use std::error::Error;
 
@@ -31,28 +41,39 @@ use filter_design_lsp::{
     TerminationSpec, design_midrange_bandpass_lc, log_freq_grid, unwrap_phase_deg,
 };
 
-const TITLE: &str = "3-Wege-Butterworth-Weiche 3. Ordnung (18 dB/Okt., T-Topologie) @ 20 V_rms";
+/// Window title and HTML document heading for the 3rd-order Butterworth crossover dashboard.
+const TITLE: &str = "3-Way Butterworth 3rd-Order Crossover (18 dB/oct, T-Topology) @ 20 V_rms";
 
+/// Builds normal and midrange-inverted 3rd-order crossovers, prints the quadrature check and
+/// T-section sizing table, and renders or exports the 2x3 `cartesius` dashboard.
+///
+/// # Returns
+/// `Ok(())` once the interactive window closes or the requested file export finishes.
+///
+/// # Errors
+/// Returns an error if crossover construction, AC simulation, component extrema lookup, schematic
+/// rendering, chart configuration, or output dispatch fails.
 fn main() -> Result<(), Box<dyn Error>> {
+    // Build identical lossy E24 3rd-order crossovers differing only in midrange polarity.
     let (xo_normal, xo_inverted) = build_third_order_pair()?;
     println!("{}", xo_inverted.to_ascii_schematic());
 
-    // Analytische 2-Wege-Butterworth-3-Referenz (rein ohmsch) zur 90°-Quadraturprüfung.
+    // Analytical purely resistive 2-way Butterworth-3 check for 90° phase quadrature at 500 Hz.
     print_ideal_bw3_quadrature_check()?;
 
     let freqs = log_freq_grid(20.0, 20_000.0, 320)?;
     let sweep_norm = xo_normal.simulate_sweep(&freqs)?;
     let sweep_inv = xo_inverted.simulate_sweep(&freqs)?;
 
-    // Kachel 1: Automatisch generiertes Schaltbild (T-Glieder S1 - S2 - S3, Mitteltöner verpolt).
+    // Panel 1: Automatically generated schematic (T-sections S1 - S2 - S3, midrange inverted).
     let c_schematic = RawImage::try_new(
-        "1. Schaltbild: 3-Wege-Weiche 3. Ordnung (18 dB/Okt., Mid verpolt)",
+        "1. Schematic: 3-Way 3rd-Order Crossover (18 dB/oct, Mid Inverted)",
         1360,
         880,
         xo_inverted.render_schematic_rgb(1360, 880, true)?,
     )?;
 
-    // Kachel 2: Zweigpegel & Summenvergleich (Mid verpolt [Standard] vs. unverpolt).
+    // Panel 2: Branch voltage levels and sum comparison (inverted [standard] vs. normal).
     let wf_db = sweep_inv.way_gain_db(0)?;
     let mid_db = sweep_inv.way_gain_db(1)?;
     let tw_db = sweep_inv.way_gain_db(2)?;
@@ -61,13 +82,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let (norm_min, norm_max) = min_max_in_band(&freqs, &sum_norm_db, 100.0, 12_000.0);
     let (inv_min, inv_max) = min_max_in_band(&freqs, &sum_inv_db, 100.0, 12_000.0);
-    println!("=== Summenvergleich (100 Hz .. 12 kHz) ===");
+    println!("=== Acoustic Sum Comparison (100 Hz .. 12 kHz) ===");
     println!(
-        "  Midrange Verpolt (Standard) : min = {inv_min:+.2} dB, max = {inv_max:+.2} dB (Welligkeit {:.2} dB)",
+        "  Midrange Inverted (Standard)  : min = {inv_min:+.2} dB, max = {inv_max:+.2} dB (ripple {:.2} dB)",
         inv_max - inv_min
     );
     println!(
-        "  Midrange Normal  (Referenz) : min = {norm_min:+.2} dB, max = {norm_max:+.2} dB (Welligkeit {:.2} dB)\n",
+        "  Midrange Normal   (Reference) : min = {norm_min:+.2} dB, max = {norm_max:+.2} dB (ripple {:.2} dB)\n",
         norm_max - norm_min
     );
 
@@ -87,25 +108,25 @@ fn main() -> Result<(), Box<dyn Error>> {
         )
     };
 
-    let c_levels = SingleChart::new("2. Zweigpegel & Summe (Mid verpolt [Standard] vs. unverpolt)")
+    let c_levels = SingleChart::new("2. Branch Levels & Sum (Mid Inverted [Std] vs. Normal)")
         .series(vec![
-            to_db_series("Tieftöner (LP3)", &wf_db, [66, 165, 245], 2),
-            to_db_series("Mitteltöner (BP3, -2,5 dB)", &mid_db, [102, 187, 106], 2),
-            to_db_series("Hochtöner (HP3, -4,0 dB)", &tw_db, [255, 167, 38], 2),
-            to_db_series("Summe (Mid verpolt)", &sum_inv_db, [236, 239, 241], 2),
-            to_db_series("Summe (Mid unverpolt)", &sum_norm_db, [239, 83, 80], 2),
+            to_db_series("Woofer (LP3)", &wf_db, [66, 165, 245], 2),
+            to_db_series("Midrange (BP3, -2.5 dB)", &mid_db, [102, 187, 106], 2),
+            to_db_series("Tweeter (HP3, -4.0 dB)", &tw_db, [255, 167, 38], 2),
+            to_db_series("Sum (Mid inverted)", &sum_inv_db, [236, 239, 241], 2),
+            to_db_series("Sum (Mid normal)", &sum_norm_db, [239, 83, 80], 2),
         ])
         .log_scale(true, false)
         .try_with_x_range(20.0, 20_000.0)?
         .try_with_y_range(-45.0, 6.0)?
-        .x_label("Frequenz")
-        .y_label("Pegel")
+        .x_label("Frequency")
+        .y_label("Level")
         .with_x_tick_format(TickFormat::si(0, "Hz"))
         .with_y_tick_format(TickFormat::unit_fixed(0, " dB"))
         .with_legend_position(LegendPosition::LowerLeft)
         .with_linked_x_group("xo3_audio");
 
-    // Kachel 3: Entfaltete effektive Zweigphasen & Quadratur (Mid verpolt).
+    // Panel 3: Unwrapped effective branch phases and pairwise quadrature check (Mid inverted).
     let mut ph_wf = way_phase_deg(&xo_inverted, &sweep_inv, 0);
     let mut ph_mid = way_phase_deg(&xo_inverted, &sweep_inv, 1);
     let mut ph_tw = way_phase_deg(&xo_inverted, &sweep_inv, 2);
@@ -140,15 +161,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         )
     };
 
-    let c_phase = SingleChart::new("3. Effektiver Phasengang & Quadratur (Mid verpolt)")
+    let c_phase = SingleChart::new("3. Effective Phase & Quadrature (Mid Inverted)")
         .series(vec![
             to_deg_series("∠Woofer", &ph_wf, [66, 165, 245], 2),
             to_deg_series("∠Midrange (INV)", &ph_mid, [102, 187, 106], 2),
             to_deg_series("∠Tweeter", &ph_tw, [255, 167, 38], 2),
-            to_deg_series("|Δφ| Woofer–Mid", &diff_wm, [38, 198, 218], 1),
-            to_deg_series("|Δφ| Mid–Tweeter", &diff_mt, [171, 71, 188], 1),
+            to_deg_series("|Δφ| Woofer-Mid", &diff_wm, [38, 198, 218], 1),
+            to_deg_series("|Δφ| Mid-Tweeter", &diff_mt, [171, 71, 188], 1),
             Series::new(
-                "90°-Referenz",
+                "90° reference",
                 SeriesStyle::Line {
                     width: 1,
                     color: Some([148, 163, 184]),
@@ -158,14 +179,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         ])
         .log_scale(true, false)
         .try_with_x_range(20.0, 20_000.0)?
-        .x_label("Frequenz")
+        .x_label("Frequency")
         .y_label("Phase")
         .with_x_tick_format(TickFormat::si(0, "Hz"))
         .with_y_tick_format(TickFormat::unit_fixed(0, "°"))
         .with_legend_position(LegendPosition::LowerLeft)
         .with_linked_x_group("xo3_audio");
 
-    // Kachel 4: Verstärker- & Zweigströme (Dual-Y).
+    // Panel 4: Total amplifier current, branch currents, and current phase (dual-Y).
     let i_amp = sweep_norm.amp_current_rms_amp();
     let i_amp_phase = sweep_norm.amp_current_phase_deg();
     let i_wf = sweep_norm.way_current_rms_amp(0)?;
@@ -188,14 +209,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         )
     };
 
-    let c_currents = SingleChart::new("4. Verstärker- & Zweigströme @ 20 V_rms")
+    let c_currents = SingleChart::new("4. Amplifier & Branch Currents @ 20 V_rms")
         .series(vec![
-            to_amp_series("|I_amp| gesamt", &i_amp, [236, 239, 241], 2),
+            to_amp_series("|I_amp| total", &i_amp, [236, 239, 241], 2),
             to_amp_series("|I_Woofer|", &i_wf, [66, 165, 245], 2),
             to_amp_series("|I_Midrange|", &i_mid, [102, 187, 106], 2),
             to_amp_series("|I_Tweeter|", &i_tw, [255, 167, 38], 2),
             Series::new(
-                "∠I_amp (rechts)",
+                "∠I_amp (right)",
                 SeriesStyle::Line {
                     width: 1,
                     color: Some([171, 71, 188]),
@@ -211,29 +232,33 @@ fn main() -> Result<(), Box<dyn Error>> {
         ])
         .log_scale(true, false)
         .try_with_x_range(20.0, 20_000.0)?
-        .x_label("Frequenz")
-        .y_label("Effektivstrom")
-        .y2_label("Stromphase")
+        .x_label("Frequency")
+        .y_label("RMS Current")
+        .y2_label("Current Phase")
         .with_x_tick_format(TickFormat::si(0, "Hz"))
         .with_y_tick_format(TickFormat::si(2, "A"))
         .with_y2_tick_format(TickFormat::unit_fixed(0, "°"))
         .with_legend_position(LegendPosition::UpperRight)
         .with_linked_x_group("xo3_audio");
 
-    // Kachel 5: T-Glied-Bauteilströme (Eingang S1 vs. Shunt S2 vs. Ausgang S3).
+    // Panel 5: T-section internal currents (input S1 vs. shunt S2 vs. driver-side output S3).
+    // Note: lookup strings ("S1_L", "S2_C", "S3_L", ...) are synthesized schematic labels.
     let tracked: &[(usize, &str, &str, [u8; 3])] = &[
-        (0, "S1_L", "Woofer S1_L (Eing.)", [66, 165, 245]),
+        (0, "S1_L", "Woofer S1_L (In)", [66, 165, 245]),
         (0, "S2_C", "Woofer S2_C (Shunt)", [38, 198, 218]),
-        (0, "S3_L", "Woofer S3_L (Ausg.)", [102, 187, 106]),
-        (2, "S1_C", "Tweeter S1_C (Eing.)", [255, 167, 38]),
+        (0, "S3_L", "Woofer S3_L (Out)", [102, 187, 106]),
+        (2, "S1_C", "Tweeter S1_C (In)", [255, 167, 38]),
         (2, "S2_L", "Tweeter S2_L (Shunt)", [239, 83, 80]),
-        (2, "S3_C", "Tweeter S3_C (Ausg.)", [171, 71, 188]),
+        (2, "S3_C", "Tweeter S3_C (Out)", [171, 71, 188]),
     ];
 
-    println!("=== T-Glied-Dimensionierung (3. Ordnung @ {:.1} V_rms) ===", xo_normal.amp_voltage_rms);
+    println!(
+        "=== T-Section Component Sizing (3rd Order @ {:.1} V_rms) ===",
+        xo_normal.amp_voltage_rms
+    );
     println!(
         "{:<22} {:<8} {:>10} {:>12} {:>11}",
-        "Bauteil", "Label", "I_max,rms", "bei f", "P_loss,max"
+        "Component", "Label", "I_max,rms", "at f", "P_loss,max"
     );
 
     let mut comp_series = Vec::new();
@@ -256,7 +281,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     comp_series.push(
         Series::new(
-            "Stromspitzen (max)",
+            "Peak currents (max)",
             SeriesStyle::Scatter {
                 radius: 5,
                 filled: true,
@@ -266,28 +291,28 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_points(peak_markers),
     );
 
-    let c_components = SingleChart::new("5. T-Glied-Bauteilströme (Eingang S1 vs. Shunt S2 vs. Ausgang S3)")
+    let c_components = SingleChart::new("5. T-Section Currents (Input S1 vs. Shunt S2 vs. Output S3)")
         .series(comp_series)
         .log_scale(true, false)
         .try_with_x_range(20.0, 20_000.0)?
-        .x_label("Frequenz")
-        .y_label("Bauteilstrom")
+        .x_label("Frequency")
+        .y_label("Component Current")
         .with_x_tick_format(TickFormat::si(0, "Hz"))
         .with_y_tick_format(TickFormat::si(2, "A"))
         .with_legend_position(LegendPosition::UpperRight)
         .with_linked_x_group("xo3_audio");
 
-    // Kachel 6: Gesamtimpedanz |Z_in| & Thermische Verlustleistung (Dual-Y).
+    // Panel 6: Total input impedance magnitude |Z_in| and thermal power dissipation (dual-Y).
     let z_mag = sweep_norm.total_impedance_mag_ohm();
     let p_loss = sweep_norm.crossover_loss_watts();
     let p_drivers = sweep_norm.drivers_power_watts();
     let (f_zmin, z_min) = find_z_min(&xo_normal, &sweep_norm)?;
     let (f_imax, i_amp_max) = sweep_norm.max_amp_current_point().unwrap_or((100.0, 0.0));
     println!(
-        "\nGesamtimpedanz-Minimum: {z_min:.2} Ω @ {f_zmin:.1} Hz | Max. Verstärkerstrom: {i_amp_max:.2} A_rms @ {f_imax:.1} Hz"
+        "\nMinimum total impedance: {z_min:.2} Ω @ {f_zmin:.1} Hz | Max. amplifier current: {i_amp_max:.2} A_rms @ {f_imax:.1} Hz"
     );
 
-    let c_z_loss = SingleChart::new("6. Gesamtimpedanz |Z_in| & Thermische Verlustleistung")
+    let c_z_loss = SingleChart::new("6. Total Impedance |Z_in| & Thermal Power Loss")
         .series(vec![
             Series::new(
                 "|Z_in,total| (Ω)",
@@ -312,7 +337,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             )
             .with_points([PointData::new(f_zmin as f32, z_min as f32)]),
             Series::new(
-                "Weichenverlust P_loss (rechts)",
+                "Crossover loss P_loss (right)",
                 SeriesStyle::Line {
                     width: 2,
                     color: Some([255, 167, 38]),
@@ -326,7 +351,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                     .map(|(&f, &p)| PointData::new(f as f32, p as f32)),
             ),
             Series::new(
-                "Treiberleistung P_drv (rechts)",
+                "Driver power P_drv (right)",
                 SeriesStyle::Line {
                     width: 1,
                     color: Some([102, 187, 106]),
@@ -342,9 +367,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         ])
         .log_scale(true, false)
         .try_with_x_range(20.0, 20_000.0)?
-        .x_label("Frequenz")
-        .y_label("Impedanz")
-        .y2_label("Wirkleistung")
+        .x_label("Frequency")
+        .y_label("Impedance")
+        .y2_label("Real Power")
         .with_x_tick_format(TickFormat::si(0, "Hz"))
         .with_y_tick_format(TickFormat::unit_fixed(1, " Ω"))
         .with_y2_tick_format(TickFormat::si(2, "W"))
@@ -366,9 +391,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     dispatch_output(TITLE, grid, Some(&svg))
 }
 
+/// Constructs a pair of realistic, lossy E24-quantized 3-way 3rd-order Butterworth (`BW3`)
+/// crossovers loaded with Thiele-Small driver models, L-pads, and RC Zobel networks.
+///
+/// # Returns
+/// A tuple `(xo_normal, xo_inverted)` where `xo_normal` connects all ways in phase (`+ / + / +`)
+/// and `xo_inverted` flips midrange polarity (`+ / - / +`, standard for 3rd-order crossovers).
+///
+/// # Errors
+/// Returns an error if driver parameters, LC synthesis, E24 quantization, loss injection, or
+/// network assembly fails.
 fn build_third_order_pair() -> Result<(MultiWayCrossover, MultiWayCrossover), Box<dyn Error>> {
+    // Voltage-source drive (R_s = 0 Ω) representing a modern solid-state power amplifier.
     let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
 
+    // Woofer branch: BW3 T-section lowpass at 500 Hz with Zobel compensation.
     let woofer_drv = SpeakerDriverLoad::new(
         6.4,
         1.0e-3,
@@ -376,7 +413,7 @@ fn build_third_order_pair() -> Result<(MultiWayCrossover, MultiWayCrossover), Bo
     )?;
     let (wz_r, wz_c) = woofer_drv
         .recommended_zobel()
-        .ok_or("Tieftöner benötigt Le > 0 für Zobel")?;
+        .ok_or("Woofer requires inductance Le > 0 for Zobel compensation")?;
     let mut woofer = LcFilter::design(
         FilterFamily::Butterworth,
         3,
@@ -390,6 +427,7 @@ fn build_third_order_pair() -> Result<(MultiWayCrossover, MultiWayCrossover), Bo
     .with_load(LoadModel::SpeakerDriver(woofer_drv));
     woofer.append_zobel(wz_r, wz_c)?;
 
+    // Midrange branch: cascaded BW3 highpass (500 Hz) + lowpass (3.2 kHz), -2.5 dB L-pad, Zobel.
     let mid_drv = SpeakerDriverLoad::new(
         6.6,
         0.30e-3,
@@ -397,7 +435,7 @@ fn build_third_order_pair() -> Result<(MultiWayCrossover, MultiWayCrossover), Bo
     )?;
     let (mz_r, mz_c) = mid_drv
         .recommended_zobel()
-        .ok_or("Mitteltöner benötigt Le > 0 für Zobel")?;
+        .ok_or("Midrange requires inductance Le > 0 for Zobel compensation")?;
     let mut mid = design_midrange_bandpass_lc(
         FilterFamily::Butterworth,
         3,
@@ -413,6 +451,7 @@ fn build_third_order_pair() -> Result<(MultiWayCrossover, MultiWayCrossover), Bo
     mid.append_lpad(2.5, 8.0)?;
     mid.append_zobel(mz_r, mz_c)?;
 
+    // Tweeter branch: BW3 T-section highpass at 3.2 kHz with -4.0 dB impedance-neutral L-pad.
     let tweeter_drv = SpeakerDriverLoad::new(
         6.2,
         0.04e-3,
@@ -431,6 +470,7 @@ fn build_third_order_pair() -> Result<(MultiWayCrossover, MultiWayCrossover), Bo
     .with_load(LoadModel::SpeakerDriver(tweeter_drv));
     tweeter.append_lpad(4.0, 8.0)?;
 
+    // 20 V_rms amplifier EMF with 0.08 Ω speaker-cable series resistance.
     let xo_normal = MultiWayCrossover::three_way(
         20.0,
         0.08,
@@ -448,6 +488,15 @@ fn build_third_order_pair() -> Result<(MultiWayCrossover, MultiWayCrossover), Bo
     Ok((xo_normal, xo_inverted))
 }
 
+/// Prints an analytical lossless, purely resistive 2-way `BW3` quadrature check at `500 Hz`,
+/// comparing normal (`H_LP + H_HP`, 2nd-order `360°` allpass) vs. inverted (`H_LP - H_HP`,
+/// 1st-order `180°` allpass) sums.
+///
+/// # Returns
+/// `Ok(())` once the reference summary has been printed.
+///
+/// # Errors
+/// Returns an error if ideal prototype synthesis fails.
 fn print_ideal_bw3_quadrature_check() -> Result<(), Box<dyn Error>> {
     let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
     let lp = LcFilter::design(
@@ -469,25 +518,35 @@ fn print_ideal_bw3_quadrature_check() -> Result<(), Box<dyn Error>> {
     let sum_normal = h_lp + h_hp;
     let sum_inverted = h_lp - h_hp;
     let dphi = wrap_abs_deg(h_lp.arg().to_degrees() - h_hp.arg().to_degrees());
-    println!("=== Ideale 2-Wege-Butterworth-3-Referenz @ 500 Hz ===");
+    println!("=== Ideal 2-Way Butterworth-3 Reference @ 500 Hz ===");
     println!(
-        "  |H_LP| = {:.2} dB, |H_HP| = {:.2} dB, |Δφ| = {dphi:.2}° (theor. 90,00°)",
+        "  |H_LP| = {:.2} dB, |H_HP| = {:.2} dB, |Δφ| = {dphi:.2}° (theor. 90.00°)",
         20.0 * h_lp.norm().log10(),
         20.0 * h_hp.norm().log10()
     );
     println!(
-        "  |H_LP + H_HP| = {:.2} dB (∠ = {:+.1}°, Allpass 2. Ordn. / 360°)",
+        "  |H_LP + H_HP| = {:.2} dB (∠ = {:+.1}°, 2nd-order allpass / 360°)",
         20.0 * sum_normal.norm().log10(),
         sum_normal.arg().to_degrees()
     );
     println!(
-        "  |H_LP - H_HP| = {:.2} dB (∠ = {:+.1}°, Allpass 1. Ordn. / 180°, Standard)\n",
+        "  |H_LP - H_HP| = {:.2} dB (∠ = {:+.1}°, 1st-order allpass / 180°, standard)\n",
         20.0 * sum_inverted.norm().log10(),
         sum_inverted.arg().to_degrees()
     );
     Ok(())
 }
 
+/// Extracts the effective wrapped transfer phase (in degrees) of one crossover way across an AC
+/// sweep, including the way's `Polarity` sign flip (`+1.0` or `-1.0`).
+///
+/// # Arguments
+/// * `xo` - Crossover network supplying the driver polarity for `way_idx`.
+/// * `sweep` - Precomputed frequency-sweep snapshot results.
+/// * `way_idx` - Zero-based index of the crossover way (`0 = Woofer`, `1 = Midrange`, `2 = Tweeter`).
+///
+/// # Returns
+/// Vector of wrapped phase angles in degrees matching `sweep.snapshots`.
 fn way_phase_deg(xo: &MultiWayCrossover, sweep: &CrossoverSweepResult, way_idx: usize) -> Vec<f64> {
     let pol = xo.ways[way_idx].polarity.sign();
     sweep
@@ -497,6 +556,13 @@ fn way_phase_deg(xo: &MultiWayCrossover, sweep: &CrossoverSweepResult, way_idx: 
         .collect()
 }
 
+/// Wraps a phase difference into `[-180°, +180°]` and returns its absolute magnitude in `[0°, 180°]`.
+///
+/// # Arguments
+/// * `diff_deg` - Raw unwrapped or wrapped phase difference in degrees.
+///
+/// # Returns
+/// Shortest angular separation between the two phases in degrees.
 fn wrap_abs_deg(diff_deg: f64) -> f64 {
     let mut d = diff_deg % 360.0;
     if d > 180.0 {
@@ -507,6 +573,16 @@ fn wrap_abs_deg(diff_deg: f64) -> f64 {
     d.abs()
 }
 
+/// Computes the minimum and maximum finite values of `values` within `[f_lo, f_hi]`.
+///
+/// # Arguments
+/// * `freqs` - Frequency grid in Hz aligned with `values`.
+/// * `values` - Sampled curve values (e.g., sum gain in dB).
+/// * `f_lo` - Inclusive lower band edge in Hz.
+/// * `f_hi` - Inclusive upper band edge in Hz.
+///
+/// # Returns
+/// Tuple `(min_value, max_value)` over matching finite samples.
 fn min_max_in_band(freqs: &[f64], values: &[f64], f_lo: f64, f_hi: f64) -> (f64, f64) {
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
@@ -519,6 +595,18 @@ fn min_max_in_band(freqs: &[f64], values: &[f64], f_lo: f64, f_hi: f64) -> (f64,
     (min_v, max_v)
 }
 
+/// Finds the global minimum total input impedance `|Z_in(f)|` across `20 Hz .. 20 kHz` using
+/// Brent refinement (`fitting` feature).
+///
+/// # Arguments
+/// * `xo` - Crossover network to evaluate continuously in `ln(f)`.
+/// * `_sweep` - Unused when `fitting` is enabled; kept for signature parity with the non-`fitting` fallback.
+///
+/// # Returns
+/// Tuple `(freq_hz, min_impedance_ohm)`.
+///
+/// # Errors
+/// Returns an error if the Brent extrema search fails.
 #[cfg(feature = "fitting")]
 fn find_z_min(
     xo: &MultiWayCrossover,
@@ -528,6 +616,18 @@ fn find_z_min(
     Ok((ext.freq_hz, ext.value))
 }
 
+/// Finds the minimum total input impedance `|Z_in(f)|` from the discrete sweep grid (fallback
+/// compiled when the `fitting` feature is disabled).
+///
+/// # Arguments
+/// * `_xo` - Unused without `fitting`; kept for signature parity with the `fitting` implementation.
+/// * `sweep` - Precomputed sweep results scanned for the lowest impedance point.
+///
+/// # Returns
+/// Tuple `(freq_hz, min_impedance_ohm)`, defaulting to `(20.0, 0.0)` if the sweep is empty.
+///
+/// # Errors
+/// Never returns an error in the fallback implementation; returns `Result` for signature parity.
 #[cfg(not(feature = "fitting"))]
 fn find_z_min(
     _xo: &MultiWayCrossover,
@@ -536,6 +636,21 @@ fn find_z_min(
     Ok(sweep.min_impedance_point().unwrap_or((20.0, 0.0)))
 }
 
+/// Finds the peak RMS current of a labeled component across `20 Hz .. 20 kHz` using Brent
+/// refinement (`fitting` feature).
+///
+/// # Arguments
+/// * `xo` - Crossover network containing the component.
+/// * `way_idx` - Zero-based branch index.
+/// * `label` - Synthesized schematic label of the component (e.g., `"S1_L"`).
+/// * `_freqs` - Unused when `fitting` is enabled; kept for signature parity.
+/// * `_curve` - Unused when `fitting` is enabled; kept for signature parity.
+///
+/// # Returns
+/// Tuple `(freq_hz, peak_current_rms_amp)`.
+///
+/// # Errors
+/// Returns an error if the component label is not found or the extrema search fails.
 #[cfg(feature = "fitting")]
 fn find_comp_i_max(
     xo: &MultiWayCrossover,
@@ -548,6 +663,21 @@ fn find_comp_i_max(
     Ok((ext.freq_hz, ext.value))
 }
 
+/// Finds the peak RMS current of a component from its discrete sweep samples (fallback compiled
+/// when the `fitting` feature is disabled).
+///
+/// # Arguments
+/// * `_xo` - Unused without `fitting`; kept for signature parity.
+/// * `_way_idx` - Unused without `fitting`; kept for signature parity.
+/// * `_label` - Unused without `fitting`; kept for signature parity.
+/// * `freqs` - Discrete frequency grid in Hz.
+/// * `curve` - Sampled RMS current values aligned with `freqs`.
+///
+/// # Returns
+/// Tuple `(freq_hz, peak_current_rms_amp)`, defaulting to `(20.0, 0.0)` if `curve` is empty.
+///
+/// # Errors
+/// Never returns an error in the fallback implementation; returns `Result` for signature parity.
 #[cfg(not(feature = "fitting"))]
 fn find_comp_i_max(
     _xo: &MultiWayCrossover,
@@ -564,6 +694,20 @@ fn find_comp_i_max(
         .unwrap_or((20.0, 0.0)))
 }
 
+/// Finds the peak real power dissipation (in watts) of a labeled component across
+/// `20 Hz .. 20 kHz` using Brent refinement (`fitting` feature).
+///
+/// # Arguments
+/// * `xo` - Crossover network containing the component.
+/// * `way_idx` - Zero-based branch index.
+/// * `label` - Synthesized schematic label of the component.
+/// * `_loss_curve` - Unused when `fitting` is enabled; kept for signature parity.
+///
+/// # Returns
+/// Peak dissipated real power in watts.
+///
+/// # Errors
+/// Returns an error if the component label is not found or the extrema search fails.
 #[cfg(feature = "fitting")]
 fn find_comp_p_max(
     xo: &MultiWayCrossover,
@@ -575,6 +719,20 @@ fn find_comp_p_max(
     Ok(ext.value)
 }
 
+/// Finds the peak real power dissipation (in watts) from discrete sweep samples (fallback
+/// compiled when the `fitting` feature is disabled).
+///
+/// # Arguments
+/// * `_xo` - Unused without `fitting`; kept for signature parity.
+/// * `_way_idx` - Unused without `fitting`; kept for signature parity.
+/// * `_label` - Unused without `fitting`; kept for signature parity.
+/// * `loss_curve` - Sampled component real power losses in watts.
+///
+/// # Returns
+/// Maximum sampled loss in watts, or `0.0` if `loss_curve` is empty.
+///
+/// # Errors
+/// Never returns an error in the fallback implementation; returns `Result` for signature parity.
 #[cfg(not(feature = "fitting"))]
 fn find_comp_p_max(
     _xo: &MultiWayCrossover,
@@ -585,6 +743,20 @@ fn find_comp_p_max(
     Ok(loss_curve.iter().copied().fold(0.0_f64, f64::max))
 }
 
+/// Routes the constructed dashboard or optional SVG schematic to a file, browser window, or
+/// interactive native GUI depending on command-line flags.
+///
+/// # Arguments
+/// * `title` - Window and HTML document title.
+/// * `grid` - Configured multi-panel `cartesius` dashboard.
+/// * `svg` - Optional pre-rendered SVG schematic string for `--save-svg`.
+///
+/// # Returns
+/// `Ok(())` once the selected output action completes.
+///
+/// # Errors
+/// Returns an error if `--save-svg` or `--save-html` lacks a following path, if `--save-svg` is
+/// requested when `svg` is `None`, or if file I/O, browser launch, or GUI execution fails.
 fn dispatch_output(
     title: &'static str,
     grid: MultiChart,
@@ -594,23 +766,23 @@ fn dispatch_output(
     if let Some(pos) = args.iter().position(|a| a == "--save-svg") {
         let path = args
             .get(pos + 1)
-            .ok_or("Nach --save-svg fehlt der Ausgabepfad")?;
-        let content = svg.ok_or("Kein SVG-Schaltplan verfügbar")?;
+            .ok_or("Missing output file path after --save-svg")?;
+        let content = svg.ok_or("No SVG schematic available")?;
         std::fs::write(path, content)?;
-        println!("SVG-Schaltplan gespeichert: {path}");
+        println!("Saved SVG schematic: {path}");
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--save-html") {
         let path = args
             .get(pos + 1)
-            .ok_or("Nach --save-html fehlt der Ausgabepfad")?;
+            .ok_or("Missing output file path after --save-html")?;
         grid.save_html(title, path)?;
-        println!("HTML gespeichert: {path}");
+        println!("Saved HTML: {path}");
         return Ok(());
     }
     if args.iter().any(|a| a == "--browser") {
         let path = grid.show_in_browser(title)?;
-        println!("Im Browser geöffnet: {}", path.display());
+        println!("Opened in browser: {}", path.display());
         return Ok(());
     }
     run_static(title, grid)?;

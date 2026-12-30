@@ -1,12 +1,29 @@
-//! Passives Chebyshev-I-LC-Bandpassfilter (50 Ω beidseitig abgeschlossen):
-//! Vergleich zwischen idealen Bauteilen, E24-Normwerten und realen verlustbehafteten E24-Bauteilen
-//! inklusive automatisch generiertem Schaltbild (ASCII, SVG & `cartesius::RawImage`).
+//! Doubly terminated `50 Ω` passive Chebyshev Type I LC bandpass filter (`0.5 dB` ripple,
+//! `N = 5`, `450 Hz .. 3.5 kHz`, `TSeriesFirst` ladder topology).
 //!
-//! Aufruf:
-//! - Interaktives Fenster: `cargo run -p filter-design-lsp --example 01_lc_losses_and_eseries`
-//! - Browser-Export:       `cargo run -p filter-design-lsp --example 01_lc_losses_and_eseries -- --browser`
-//! - HTML-Datei speichern: `cargo run -p filter-design-lsp --example 01_lc_losses_and_eseries -- --save-html out.html`
-//! - SVG-Schaltplan:       `cargo run -p filter-design-lsp --example 01_lc_losses_and_eseries -- --save-svg out.svg`
+//! Compares three progressive realism tiers on the same 10-element resonator ladder (five
+//! series/shunt LC resonator stages):
+//! - **Ideal (`Q = ∞`):** Lossless continuous synthesized component values.
+//! - **E24 (lossless):** Components rounded to standard IEC 60063 E24 (±5%) preferred values.
+//! - **E24 + losses:** Adds realistic inductor DC resistance (`R_DC = 0.35 Ω`) and quality factor
+//!   (`Q_L = 45`) plus capacitor `ESR = 0.03 Ω` and dissipation factor (`tan δ = 0.001`).
+//!
+//! # Dashboard Layout (2x3 `cartesius` Grid)
+//! 1. Rendered circuit schematic of the lossy E24 bandpass (`cartesius::RawImage`).
+//! 2. Wideband transducer gain `S_21(f)` from `100 Hz` to `15 kHz` (linked group `"lc_f"`).
+//! 3. Passband zoom (`350 Hz .. 4.5 kHz`) highlighting ripple shift and insertion loss.
+//! 4. Dual-Y input impedance magnitude `|Z_in(f)|` and return loss `S_11(f)` (`"lc_f"`).
+//! 5. Component-level thermal power dissipation `P_loss` in mW at `10 V_rms` source EMF (`"lc_f"`).
+//! 6. Unwrapped transfer phase `∠H(f)` comparing ideal vs. lossy E24 networks (`"lc_f"`).
+//!
+//! The terminal additionally prints the ASCII schematic with bill of materials (BOM) and an
+//! Ideal-vs-E24 component deviation table.
+//!
+//! # Usage
+//! - Interactive window: `cargo run -p filter-design-lsp --example 01_lc_losses_and_eseries`
+//! - Open in browser:    `cargo run -p filter-design-lsp --example 01_lc_losses_and_eseries -- --browser`
+//! - Save static HTML:   `cargo run -p filter-design-lsp --example 01_lc_losses_and_eseries -- --save-html <path>`
+//! - Save SVG schematic: `cargo run -p filter-design-lsp --example 01_lc_losses_and_eseries -- --save-svg <path>`
 
 use std::error::Error;
 
@@ -20,9 +37,21 @@ use filter_design_lsp::{
 };
 use num_complex::Complex64;
 
-const TITLE: &str = "Filterdesign – Passives LC-Filter: Ideal vs. E24 vs. Verluste";
+/// Window title and HTML document heading for the passive LC loss comparison dashboard.
+const TITLE: &str = "Filter Design - Passive LC Filter: Ideal vs. E24 vs. Losses";
 
+/// Synthesizes ideal, E24-quantized, and lossy E24 bandpass filters, prints the ASCII schematic
+/// and BOM deviation table, evaluates S-parameters and thermal dissipation, and dispatches the
+/// 2x3 `cartesius` dashboard or requested SVG/HTML export.
+///
+/// # Returns
+/// `Ok(())` once the interactive window closes or the requested file export finishes.
+///
+/// # Errors
+/// Returns an error if ladder synthesis, E-series quantization, loss injection, AC simulation,
+/// schematic rendering, chart setup, or output dispatch fails.
 fn main() -> Result<(), Box<dyn Error>> {
+    // Classic doubly terminated 50 Ω RF/measurement system impedance.
     let term = TerminationSpec::DoublyTerminated {
         source_ohm: 50.0,
         load_ohm: 50.0,
@@ -32,6 +61,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         high_hz: 3_500.0,
     };
 
+    // Synthesize the three realism tiers from the same 5th-order Chebyshev I prototype.
     let ideal = LcFilter::design(
         FilterFamily::Chebyshev1 { ripple_db: 0.5 },
         5,
@@ -45,12 +75,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_inductor_losses(0.35, Some(45.0))?
         .with_capacitor_losses(0.03, 0.001)?;
 
-    // Schaltplan + Stückliste (Ideal vs. E24) ausgeben.
+    // Print ASCII circuit diagram and bill-of-materials quantization deviations to stdout.
     println!("{}", e24_lossy.to_ascii_schematic());
-    println!("=== Vergleich Ideal vs. E24 (Chebyshev-I BP, N = 5, 450..3500 Hz, 50 Ω) ===");
+    println!("=== Ideal vs. E24 Comparison (Chebyshev I BP, N = 5, 450..3500 Hz, 50 Ω) ===");
     println!(
         "{:<14} {:>14} {:>14} {:>9}",
-        "Bauteil", "Ideal", "E24", "Abw."
+        "Component", "Ideal", "E24", "Dev."
     );
     for (st_id, st_e24) in ideal.stages.iter().zip(&e24.stages) {
         let mut c_id = Vec::new();
@@ -74,9 +104,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
+    // Wideband grid for full filter skirts and a dense passband grid for ripple inspection.
     let freqs = log_freq_grid(100.0, 15_000.0, 320)?;
     let pass_freqs = log_freq_grid(350.0, 4_500.0, 260)?;
 
+    // Helper closure computing clamped transducer gain S_21(f) in dB.
     let s21_series = |name: &str, f: &LcFilter, grid: &[f64], color: [u8; 3]| {
         Series::new(
             name,
@@ -91,44 +123,48 @@ fn main() -> Result<(), Box<dyn Error>> {
         }))
     };
 
+    // Panel 1: Rasterized schematic view embedded directly inside the `cartesius` dashboard.
     let c_schematic = RawImage::try_new(
-        "1. Schaltbild: E24-LC-Bandpass (real)",
+        "1. Schematic: E24 LC Bandpass (Lossy)",
         1200,
         720,
         e24_lossy.render_schematic_rgb(1200, 720, true)?,
     )?;
 
-    let c_wide = SingleChart::new("2. Transmission S₂₁(f) – Breitband")
+    // Panel 2: Wideband transmission S_21(f) across stopbands and passband.
+    let c_wide = SingleChart::new("2. Transmission S₂₁(f) - Wideband")
         .series(vec![
             s21_series("Ideal (Q = ∞)", &ideal, &freqs, [102, 187, 106]),
-            s21_series("E24 (verlustfrei)", &e24, &freqs, [66, 165, 245]),
-            s21_series("E24 + Verluste (Q_L=45)", &e24_lossy, &freqs, [239, 83, 80]),
+            s21_series("E24 (lossless)", &e24, &freqs, [66, 165, 245]),
+            s21_series("E24 + losses (Q_L=45)", &e24_lossy, &freqs, [239, 83, 80]),
         ])
         .log_scale(true, false)
         .try_with_x_range(100.0, 15_000.0)?
         .try_with_y_range(-75.0, 2.0)?
-        .x_label("Frequenz")
+        .x_label("Frequency")
         .y_label("S₂₁")
         .with_x_tick_format(TickFormat::si(0, "Hz"))
         .with_y_tick_format(TickFormat::unit_fixed(0, " dB"))
         .with_legend_position(LegendPosition::LowerLeft)
         .with_linked_x_group("lc_f");
 
-    let c_zoom = SingleChart::new("3. Durchlassbereich-Zoom (Ripple & Einfügedämpfung)")
+    // Panel 3: Passband zoom exposing finite-Q corner rounding and E24 ripple perturbation.
+    let c_zoom = SingleChart::new("3. Passband Zoom (Ripple & Insertion Loss)")
         .series(vec![
             s21_series("Ideal", &ideal, &pass_freqs, [102, 187, 106]),
-            s21_series("E24 (verlustfrei)", &e24, &pass_freqs, [66, 165, 245]),
-            s21_series("E24 + Verluste", &e24_lossy, &pass_freqs, [239, 83, 80]),
+            s21_series("E24 (lossless)", &e24, &pass_freqs, [66, 165, 245]),
+            s21_series("E24 + losses", &e24_lossy, &pass_freqs, [239, 83, 80]),
         ])
         .log_scale(true, false)
         .try_with_x_range(350.0, 4_500.0)?
         .try_with_y_range(-3.5, 0.5)?
-        .x_label("Frequenz")
+        .x_label("Frequency")
         .y_label("S₂₁")
         .with_x_tick_format(TickFormat::si(0, "Hz"))
         .with_y_tick_format(TickFormat::unit_fixed(1, " dB"))
         .with_legend_position(LegendPosition::LowerLeft);
 
+    // Panel 4: Input impedance magnitude |Z_in(f)| and reflection S_11(f) on a secondary Y-axis.
     let zin_series = |name: &str, f: &LcFilter, color: [u8; 3]| {
         Series::new(
             name,
@@ -143,7 +179,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }))
     };
     let s11_lossy = Series::new(
-        "S₁₁ (E24 real, rechts)",
+        "S₁₁ (E24 lossy, right)",
         SeriesStyle::Line {
             width: 2,
             color: Some([255, 167, 38]),
@@ -155,15 +191,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         PointData::new(hz as f32, db as f32)
     }));
 
-    let c_imp = SingleChart::new("4. Eingangsimpedanz |Z_in(f)| & Reflexion S₁₁(f)")
+    let c_imp = SingleChart::new("4. Input Impedance |Z_in(f)| & Reflection S₁₁(f)")
         .series(vec![
             zin_series("|Z_in| Ideal", &ideal, [102, 187, 106]),
-            zin_series("|Z_in| E24 real", &e24_lossy, [239, 83, 80]),
+            zin_series("|Z_in| E24 lossy", &e24_lossy, [239, 83, 80]),
             s11_lossy,
         ])
         .log_scale(true, false)
         .try_with_x_range(100.0, 15_000.0)?
-        .x_label("Frequenz")
+        .x_label("Frequency")
         .y_label("|Z_in|")
         .y2_label("S₁₁")
         .with_x_tick_format(TickFormat::si(0, "Hz"))
@@ -172,7 +208,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_legend_position(LegendPosition::UpperRight)
         .with_linked_x_group("lc_f");
 
-    // 4. Thermische Verlustleistung ausgewählter Bauteile bei 10 V_rms Quellenspannung.
+    // Panel 5: Thermal power dissipation per component at 10 V_rms source EMF.
+    // Resonator currents (and thus I^2 * R losses) typically peak near the passband edges.
     let v_src = Complex64::new(10.0, 0.0);
     let labels = e24_lossy.component_labels();
     let palette = [
@@ -207,7 +244,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut loss_series = vec![
         Series::new(
-            "Gesamtverluste P_loss",
+            "Total losses P_loss",
             SeriesStyle::Line {
                 width: 2,
                 color: Some([236, 239, 241]),
@@ -228,17 +265,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     }
 
-    let c_loss = SingleChart::new("5. Thermische Bauteilverluste bei 10 V_rms (E24 real)")
+    let c_loss = SingleChart::new("5. Thermal Component Losses @ 10 V_rms (E24 Lossy)")
         .series(loss_series)
         .log_scale(true, false)
         .try_with_x_range(100.0, 15_000.0)?
-        .x_label("Frequenz")
-        .y_label("Verlustleistung")
+        .x_label("Frequency")
+        .y_label("Power Loss")
         .with_x_tick_format(TickFormat::si(0, "Hz"))
         .with_y_tick_format(TickFormat::unit_fixed(0, " mW"))
         .with_legend_position(LegendPosition::UpperRight)
         .with_linked_x_group("lc_f");
 
+    // Panel 6: Unwrapped transfer-function phase comparing ideal vs. lossy E24 realizations.
     let phase_series = |name: &str, f: &LcFilter, color: [u8; 3]| {
         let mut raw: Vec<f64> = freqs
             .iter()
@@ -259,14 +297,14 @@ fn main() -> Result<(), Box<dyn Error>> {
                 .map(|(&hz, deg)| PointData::new(hz as f32, deg as f32)),
         )
     };
-    let c_phase = SingleChart::new("6. Entfalteter Phasengang ∠H(f)")
+    let c_phase = SingleChart::new("6. Unwrapped Phase Response ∠H(f)")
         .series(vec![
             phase_series("Ideal", &ideal, [102, 187, 106]),
-            phase_series("E24 real", &e24_lossy, [239, 83, 80]),
+            phase_series("E24 lossy", &e24_lossy, [239, 83, 80]),
         ])
         .log_scale(true, false)
         .try_with_x_range(100.0, 15_000.0)?
-        .x_label("Frequenz")
+        .x_label("Frequency")
         .y_label("Phase")
         .with_x_tick_format(TickFormat::si(0, "Hz"))
         .with_y_tick_format(TickFormat::unit_fixed(0, "°"))
@@ -288,6 +326,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     dispatch_output(TITLE, grid, Some(&svg_opt))
 }
 
+/// Extracts the schematic label, raw SI value, and base unit string (`"H"`, `"F"`, or `"Ω"`)
+/// from a [`PassiveComponent`].
+///
+/// # Arguments
+/// * `c` - Reference to the synthesized passive component.
+///
+/// # Returns
+/// A tuple `(label, value_si, unit)` suitable for BOM comparison formatting.
 fn component_value_and_unit(c: &PassiveComponent) -> (String, f64, &'static str) {
     match c {
         PassiveComponent::Inductor(l) => (l.label.clone(), l.henry, "H"),
@@ -296,6 +342,20 @@ fn component_value_and_unit(c: &PassiveComponent) -> (String, f64, &'static str)
     }
 }
 
+/// Routes the constructed dashboard or optional SVG schematic to a file, browser window, or
+/// interactive native GUI depending on command-line flags.
+///
+/// # Arguments
+/// * `title` - Window and HTML document title.
+/// * `grid` - Configured multi-panel `cartesius` dashboard.
+/// * `svg` - Optional pre-rendered SVG schematic string for `--save-svg`.
+///
+/// # Returns
+/// `Ok(())` once the selected output action completes.
+///
+/// # Errors
+/// Returns an error if `--save-svg` or `--save-html` lacks a following path, if `--save-svg` is
+/// requested when `svg` is `None`, or if file I/O, browser launch, or GUI execution fails.
 fn dispatch_output(
     title: &'static str,
     grid: MultiChart,
@@ -305,23 +365,23 @@ fn dispatch_output(
     if let Some(pos) = args.iter().position(|a| a == "--save-svg") {
         let path = args
             .get(pos + 1)
-            .ok_or("Nach --save-svg fehlt der Ausgabepfad")?;
-        let content = svg.ok_or("Kein SVG-Schaltplan verfügbar")?;
+            .ok_or("Missing output file path after --save-svg")?;
+        let content = svg.ok_or("No SVG schematic available")?;
         std::fs::write(path, content)?;
-        println!("SVG-Schaltplan gespeichert: {path}");
+        println!("Saved SVG schematic: {path}");
         return Ok(());
     }
     if let Some(pos) = args.iter().position(|a| a == "--save-html") {
         let path = args
             .get(pos + 1)
-            .ok_or("Nach --save-html fehlt der Ausgabepfad")?;
+            .ok_or("Missing output file path after --save-html")?;
         grid.save_html(title, path)?;
-        println!("HTML gespeichert: {path}");
+        println!("Saved HTML: {path}");
         return Ok(());
     }
     if args.iter().any(|a| a == "--browser") {
         let path = grid.show_in_browser(title)?;
-        println!("Im Browser geöffnet: {}", path.display());
+        println!("Opened in browser: {}", path.display());
         return Ok(());
     }
     run_static(title, grid)?;
