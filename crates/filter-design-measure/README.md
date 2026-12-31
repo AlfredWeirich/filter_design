@@ -222,7 +222,7 @@ fn main() -> filter_design_measure::MeasureResult<()> {
 }
 ```
 
-> **Tip (Dual-Channel Timing Reference):** If your audio interface has 2 inputs, loop the amplifier/DAC output back into channel 2 as a hardware reference and call `deconvolve_sweep_with_ref(&sweep, reference_ch, mic_ch, cfg)` instead of `deconvolve_sweep`. This cancels DAC/ADC frequency response and clock jitter and gives reproducible acoustic arrival times across woofer/midrange/tweeter measurements for crossover time alignment.
+> **Tip (Dual-Channel Timing Reference):** If your audio interface has 2 inputs, loop the amplifier/DAC output back into channel 2 as a hardware reference and call `deconvolve_sweep_with_ref(&sweep, mic_ch, Some(reference_ch), cfg)` instead of `deconvolve_sweep`. This cancels DAC/ADC frequency response and clock jitter and gives reproducible acoustic arrival times across woofer/midrange/tweeter measurements for crossover time alignment.
 
 ---
 
@@ -417,6 +417,21 @@ fn main() -> filter_design_measure::MeasureResult<()> {
 - **Check Coherence:** For Welch $H_1$ and impedance measurements, inspect `coherence` — dips below `0.9` reveal room noise, hum, or loose test leads.
 
 ---
+
+## Complete CLI Example
+
+A full-featured measurement program covering all modes (`sweep`, `noise`, `mls`, `impedance`, `loopback`, `devices`) with live `cpal` capture, offline WAV analysis, built-in loudspeaker + room simulation, `.frd`/`.zma`/`.wav` export, and interactive `cartesius` dashboards is included in [`examples/01_loudspeaker_measurement.rs`](examples/01_loudspeaker_measurement.rs):
+
+```bash
+# Simulated Farina log-sweep with 2x2 interactive dashboard:
+cargo run --release -p filter_design_measure --example 01_loudspeaker_measurement
+
+# Simulated 2-channel impedance measurement + automatic driver fit:
+cargo run --release -p filter_design_measure --example 01_loudspeaker_measurement --features fitting -- impedance
+
+# Live soundcard sweep (Ch 1 = mic, Ch 2 = timing ref) + .frd export:
+cargo run --release -p filter_design_measure --example 01_loudspeaker_measurement --features audio -- sweep --live --ref-ch --gate-ms 6.0 --out-frd driver.frd
+```
 
 ## License
 

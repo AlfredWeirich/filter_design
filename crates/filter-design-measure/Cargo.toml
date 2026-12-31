@@ -29,6 +29,7 @@ audio = ["dep:cpal"]
 
 [dev-dependencies]
 approx.workspace = true
+cartesius.workspace = true
 
 [package.metadata.docs.rs]
 all-features = true
