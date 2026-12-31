@@ -21,7 +21,7 @@ serde = { version = "1.0", default-features = false }
 chifit = "0.3.4"
 levenberg-marquardt = "0.14"
 approx = "0.5"
-cartesius = "0.3.10"
+cartesius = "0.3"
 cpal = "0.15"
 
 [profile.test]
