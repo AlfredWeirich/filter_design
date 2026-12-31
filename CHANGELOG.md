@@ -2,13 +2,14 @@
 
 Alle wesentlichen Änderungen an `filter_design` und `filter_design_lsp` werden in dieser Datei dokumentiert.
 
-## [filter_design 0.4.1] - 2026-12-31
+## [filter_design 0.4.1 / filter_design_lsp 0.3.1] - 2026-12-31
 
 ### Behoben
-- **`upfirdn` (`src/digital/multirate.rs`):** Fehler `BufferLengthMismatch` bei `taps.len() < up` behoben (überstehende Null-Phasen des letzten Eingangs-Samples werden sauber auf `n_out` gekürzt).
+- **`filter_design` (`upfirdn`, `src/digital/multirate.rs`):** Fehler `BufferLengthMismatch` bei `taps.len() < up` behoben (überstehende Null-Phasen des letzten Eingangs-Samples werden sauber auf `n_out` gekürzt).
+- **`filter_design_lsp` (`LcFilter::from_pi_sections`, `src/lc/mod.rs` & `src/lc/spice.rs`):** Englische Fehlermeldung und SPICE-Netzlisten-Kommentare vereinheitlicht.
 
 ### Dokumentation
-- Vollständige englische Rustdoc-Dokumentation inkl. lauffähiger Doctests für alle öffentlichen Funktionen, Methoden und Typen (443 Doctests).
+- Vollständige englische Rustdoc-Dokumentation inkl. lauffähiger Doctests für alle öffentlichen Funktionen, Methoden, Typen und Beispiele (`filter_design`: 443 Doctests, `filter_design_lsp`: 280 Doctests).
 
 ## [filter_design 0.4.0 / filter_design_lsp 0.3.0] - 2026-12-31
 
