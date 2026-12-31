@@ -687,9 +687,9 @@ fn dot_f64_unrolled(a: &[f64], b: &[f64]) -> f64 {
 /// // Plain convolution (up = down = 1).
 /// let y = upfirdn(&[1.0, 2.0, 3.0], &[1.0, 1.0], 1, 1)?;
 /// assert_eq!(y, vec![1.0, 3.0, 5.0, 3.0]);
-/// // Zero-stuffing by 2 (taps at least as long as `up`).
-/// let z = upfirdn(&[1.0, 2.0], &[1.0, 0.0], 2, 1)?;
-/// assert_eq!(z, vec![1.0, 0.0, 2.0, 0.0]);
+/// // Zero-stuffing by 2 with a unit impulse (`taps.len() < up` works cleanly).
+/// let z = upfirdn(&[1.0, 2.0], &[1.0], 2, 1)?;
+/// assert_eq!(z, vec![1.0, 0.0, 2.0]);
 /// assert!(upfirdn(&[1.0], &[1.0], 0, 1).is_err());
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
@@ -709,7 +709,29 @@ pub fn upfirdn(input: &[f64], taps: &[f64], up: usize, down: usize) -> FilterRes
     let mut engine = PolyphaseFir::from_raw_taps(taps, up, down)?;
     let mut out = vec![0.0_f64; n_out];
 
-    let mut written = engine.process_into(input, &mut out)?;
+    let mut written = if engine.next_output_len(input.len()) <= n_out {
+        engine.process_into(input, &mut out)?
+    } else {
+        // When `taps.len() < up`, the last input sample produces trailing
+        // zero-padded phases beyond the convolution tail; process the prefix
+        // directly into `out` and truncate only the final sample's output.
+        let prefix_len = input.len() - 1;
+        let mut w = if prefix_len > 0 {
+            engine.process_into(&input[..prefix_len], &mut out)?
+        } else {
+            0
+        };
+        let rem = n_out - w;
+        if rem > 0 {
+            let next = engine.next_output_len(1);
+            let mut tmp = vec![0.0_f64; next];
+            let produced = engine.process_into(&input[prefix_len..], &mut tmp)?;
+            let take = produced.min(rem);
+            out[w..w + take].copy_from_slice(&tmp[..take]);
+            w += take;
+        }
+        w
+    };
     let zero_chunk = [0.0_f64; 64];
     while written < n_out {
         let rem_in = ((n_out - written).saturating_mul(down) + engine.phase).div_ceil(up);
@@ -926,6 +948,12 @@ mod tests {
     fn upfirdn_matches_naive_reference_across_ratios() {
         for &(nx, nh, up, down) in &[
             (1, 1, 1, 1),
+            (2, 1, 2, 1),
+            (1, 1, 5, 1),
+            (1, 2, 5, 2),
+            (3, 2, 5, 3),
+            (7, 2, 5, 1),
+            (10, 3, 7, 4),
             (17, 13, 1, 4),
             (19, 16, 4, 1),
             (25, 31, 3, 2),

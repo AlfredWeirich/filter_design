@@ -856,7 +856,7 @@ impl LcFilter {
     ) -> LspResult<Self> {
         if sections.is_empty() {
             return Err(LspError::SynthesisFailed(
-                "Pi-Kette benötigt mindestens ein PiSection-Glied".into(),
+                "Pi chain requires at least one PiSection".into(),
             ));
         }
         termination.validate()?;
