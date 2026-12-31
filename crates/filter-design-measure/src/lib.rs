@@ -64,3 +64,7 @@ pub use wav::{WavData, WavSampleFormat, read_wav_bytes, read_wav_file, write_wav
 #[cfg(feature = "fitting")]
 pub use workflow::fit_measured_driver_impedance;
 pub use workflow::{ir_to_driver_acoustics, shunt_channels_to_measurements};
+
+#[cfg(all(doctest, feature = "audio"))]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
