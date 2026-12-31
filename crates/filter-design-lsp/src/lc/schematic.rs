@@ -12,10 +12,10 @@
 use core::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
 
-use crate::error::{FilterError, FilterResult};
+use crate::error::{LspError, LspResult};
 use crate::lc::{
-    LadderStage, LcFilter, LoadModel, PassiveComponent, SpeakerDriverLoad, StagePlacement,
-    TwoTerminal,
+    BridgedTRef, LadderStage, LcFilter, LoadModel, PassiveComponent, SpeakerDriverLoad,
+    StagePlacement, TwoTerminal, VoiceCoilHfModel, format_si,
 };
 use crate::sim::{MultiWayCrossover, Polarity};
 
@@ -23,15 +23,16 @@ use crate::sim::{MultiWayCrossover, Polarity};
 // 1. Topologie-Aufbereitung (L-Glied-Gruppierung) & SI-Formatierung
 // ============================================================================
 
-/// Ein L-Glied innerhalb einer Abzweigschaltung (optionaler Längs- plus optionaler Querzweig).
+/// Ein L-Glied oder überbrücktes T-Glied innerhalb einer Abzweigschaltung.
 #[derive(Debug, Clone, Copy)]
 struct LadderCell<'a> {
     series: Option<&'a TwoTerminal>,
     shunt: Option<&'a TwoTerminal>,
+    bridged_t: Option<BridgedTRef<'a>>,
 }
 
-/// Gruppiert aufeinanderfolgende [`LadderStage`]s wie in klassischen Schaltplänen in L-Glieder:
-/// auf ein `Series`-Glied folgt – falls vorhanden – direkt das nachgeschaltete `Shunt`-Glied.
+/// Gruppiert aufeinanderfolgende [`LadderStage`]s wie in klassischen Schaltplänen in L-Glieder
+/// (bzw. eigenständige Bridged-T-Zellen).
 fn group_into_cells(stages: &[LadderStage]) -> Vec<LadderCell<'_>> {
     let mut cells = Vec::new();
     let mut i = 0usize;
@@ -42,12 +43,14 @@ fn group_into_cells(stages: &[LadderStage]) -> Vec<LadderCell<'_>> {
                     cells.push(LadderCell {
                         series: Some(&stages[i].branch),
                         shunt: Some(&stages[i + 1].branch),
+                        bridged_t: None,
                     });
                     i += 2;
                 } else {
                     cells.push(LadderCell {
                         series: Some(&stages[i].branch),
                         shunt: None,
+                        bridged_t: None,
                     });
                     i += 1;
                 }
@@ -56,56 +59,21 @@ fn group_into_cells(stages: &[LadderStage]) -> Vec<LadderCell<'_>> {
                 cells.push(LadderCell {
                     series: None,
                     shunt: Some(&stages[i].branch),
+                    bridged_t: None,
+                });
+                i += 1;
+            }
+            StagePlacement::BridgedT => {
+                cells.push(LadderCell {
+                    series: None,
+                    shunt: None,
+                    bridged_t: stages[i].as_bridged_t(),
                 });
                 i += 1;
             }
         }
     }
     cells
-}
-
-/// Formatiert eine physikalische Bauteilgröße (`H`, `F`, `Ω`) ingenieurmäßig mit SI-Präfix.
-pub fn format_si(val: f64, unit: &str) -> String {
-    if !val.is_finite() {
-        return format!("{val} {unit}");
-    }
-    let a = val.abs();
-    match unit {
-        "H" => {
-            if a >= 1.0 {
-                format!("{val:.2} H")
-            } else if a >= 1e-3 {
-                format!("{:.2} mH", val * 1e3)
-            } else if a >= 1e-6 {
-                format!("{:.1} µH", val * 1e6)
-            } else {
-                format!("{:.1} nH", val * 1e9)
-            }
-        }
-        "F" => {
-            if a >= 1e-3 {
-                format!("{:.2} mF", val * 1e3)
-            } else if a >= 10e-6 {
-                format!("{:.1} µF", val * 1e6)
-            } else if a >= 1e-6 {
-                format!("{:.2} µF", val * 1e6)
-            } else if a >= 1e-9 {
-                format!("{:.1} nF", val * 1e9)
-            } else {
-                format!("{:.1} pF", val * 1e12)
-            }
-        }
-        "Ω" => {
-            if a >= 1e3 {
-                format!("{:.2} kΩ", val * 1e-3)
-            } else if a >= 10.0 {
-                format!("{val:.1} Ω")
-            } else {
-                format!("{val:.2} Ω")
-            }
-        }
-        _ => format!("{val:.3} {unit}"),
-    }
 }
 
 fn component_short_value(comp: &PassiveComponent) -> String {
@@ -158,9 +126,26 @@ fn driver_summary(drv: &SpeakerDriverLoad) -> String {
     if drv.le_henry > 0.0 {
         let _ = write!(s, ", Le={}", format_si(drv.le_henry, "H"));
     }
+    match drv.hf_model {
+        VoiceCoilHfModel::Simple => {}
+        VoiceCoilHfModel::Leach { k_e, n_e } => {
+            let _ = write!(s, ", Ke={k_e:.2e}, ne={n_e:.2}");
+        }
+        VoiceCoilHfModel::EddyLr2 { l2_henry, r2_ohm } => {
+            let _ = write!(
+                s,
+                ", L2={}, R2={}",
+                format_si(l2_henry, "H"),
+                format_si(r2_ohm, "Ω")
+            );
+        }
+    }
     if let Some(res) = drv.resonance {
         let fs = 1.0 / (TAU * (res.l_ces_henry * res.c_mes_farad).sqrt());
         let _ = write!(s, ", fs={fs:.1} Hz");
+    }
+    if let Some(port) = drv.bass_reflex {
+        let _ = write!(s, ", fB={:.1} Hz", port.tuning_frequency_hz());
     }
     s
 }
@@ -243,7 +228,18 @@ fn write_ascii_filter_body(
         } else {
             4
         };
-        let seg = if let Some(ser) = cell.series {
+        let seg = if let Some(bt) = cell.bridged_t {
+            let mut s = format!(
+                "──BT({}─┬─{} || {})──",
+                format_branch_compact(bt.left_series),
+                format_branch_compact(bt.right_series),
+                format_branch_compact(bt.bridge)
+            );
+            while s.chars().count() < min_gap {
+                s.push('─');
+            }
+            s
+        } else if let Some(ser) = cell.series {
             let mut s = format!("──{}──", format_branch_inline(ser));
             while s.chars().count() < min_gap {
                 s.push('─');
@@ -253,7 +249,18 @@ fn write_ascii_filter_body(
             "─".repeat(min_gap)
         };
         top.push_str(&seg);
-        if let Some(sh) = cell.shunt {
+        if let Some(bt) = cell.bridged_t {
+            let col = top.chars().count();
+            top.push('┬');
+            let lines = shunt_display_lines(bt.center_shunt);
+            prev_shunt_width = lines
+                .iter()
+                .map(|l| l.chars().count())
+                .max()
+                .unwrap_or(0);
+            max_shunt_rows = max_shunt_rows.max(lines.len());
+            mid_cols.push((col, lines));
+        } else if let Some(sh) = cell.shunt {
             let col = top.chars().count();
             top.push('┬');
             let lines = shunt_display_lines(sh);
@@ -343,6 +350,7 @@ fn write_bom_table(out: &mut String, prefix: &str, filter: &LcFilter) {
         let placement = match stage.placement {
             StagePlacement::Series => "Serie",
             StagePlacement::Shunt => "Shunt",
+            StagePlacement::BridgedT => "BrdT",
         };
         stage.branch.for_each_component(&mut |comp| {
             let loss = component_losses_note(comp);
@@ -667,11 +675,25 @@ fn way_required_height(filter: &LcFilter) -> f32 {
     let max_ser = filter
         .stages
         .iter()
-        .filter(|s| s.placement == StagePlacement::Shunt)
-        .map(|s| branch_series_count(&s.branch))
+        .filter_map(|s| match s.placement {
+            StagePlacement::Shunt => Some(branch_series_count(&s.branch)),
+            StagePlacement::BridgedT => s
+                .as_bridged_t()
+                .map(|bt| branch_series_count(bt.center_shunt)),
+            StagePlacement::Series => None,
+        })
         .max()
         .unwrap_or(1);
-    (110.0 + (max_ser as f32) * 90.0).max(200.0)
+    let bridge_pad = if filter
+        .stages
+        .iter()
+        .any(|s| s.placement == StagePlacement::BridgedT)
+    {
+        64.0
+    } else {
+        0.0
+    };
+    (110.0 + bridge_pad + (max_ser as f32) * 90.0).max(200.0 + bridge_pad)
 }
 
 fn draw_element_h(scene: &mut Scene, comp: &PassiveComponent, x1: f32, x2: f32, y: f32, pal: Palette) {
@@ -978,17 +1000,35 @@ fn draw_load_symbol(
                 label.push_str(" (INV)");
             }
             scene.text(tx, cy - 22.0, label, 1.8, TextAlign::Left, pal.text);
-            scene.text(
-                tx,
-                cy - 4.0,
-                format!("Re={} Le={}", format_si(drv.re_ohm, "Ω"), format_si(drv.le_henry, "H")),
-                1.5,
-                TextAlign::Left,
-                pal.muted,
-            );
+            let vc_line = match drv.hf_model {
+                VoiceCoilHfModel::Simple => {
+                    format!(
+                        "Re={} Le={}",
+                        format_si(drv.re_ohm, "Ω"),
+                        format_si(drv.le_henry, "H")
+                    )
+                }
+                VoiceCoilHfModel::Leach { k_e, n_e } => {
+                    format!("Re={} Ke={k_e:.1e} ne={n_e:.2}", format_si(drv.re_ohm, "Ω"))
+                }
+                VoiceCoilHfModel::EddyLr2 { l2_henry, .. } => {
+                    format!(
+                        "Re={} Le={} L2={}",
+                        format_si(drv.re_ohm, "Ω"),
+                        format_si(drv.le_henry, "H"),
+                        format_si(l2_henry, "H")
+                    )
+                }
+            };
+            scene.text(tx, cy - 4.0, vc_line, 1.5, TextAlign::Left, pal.muted);
             if let Some(res) = drv.resonance {
                 let fs = 1.0 / (TAU * (res.l_ces_henry * res.c_mes_farad).sqrt());
-                scene.text(tx, cy + 12.0, format!("fs={fs:.1} Hz"), 1.5, TextAlign::Left, pal.muted);
+                let res_line = if let Some(port) = drv.bass_reflex {
+                    format!("fs={fs:.1} Hz fB={:.1} Hz", port.tuning_frequency_hz())
+                } else {
+                    format!("fs={fs:.1} Hz")
+                };
+                scene.text(tx, cy + 12.0, res_line, 1.5, TextAlign::Left, pal.muted);
             }
         }
     }
@@ -997,9 +1037,16 @@ fn draw_load_symbol(
 fn filter_cells_width(cells: &[LadderCell<'_>]) -> f32 {
     let mut w = 0.0_f32;
     for cell in cells {
-        let sw = cell.series.map_or(36.0, branch_h_width);
-        let shw = cell.shunt.map_or(0.0, shunt_cell_width);
-        w += sw + 0.5 * shw;
+        if let Some(bt) = cell.bridged_t {
+            let lw = branch_h_width(bt.left_series);
+            let rw = branch_h_width(bt.right_series);
+            let bw = branch_h_width(bt.bridge);
+            w += (lw + rw + 28.0).max(bw + 40.0);
+        } else {
+            let sw = cell.series.map_or(36.0, branch_h_width);
+            let shw = cell.shunt.map_or(0.0, shunt_cell_width);
+            w += sw + 0.5 * shw;
+        }
     }
     w.max(220.0)
 }
@@ -1019,6 +1066,35 @@ fn draw_ladder_strip(
     let mut cur_x = x_start;
 
     for cell in &cells {
+        if let Some(bt) = cell.bridged_t {
+            let lw = branch_h_width(bt.left_series);
+            let rw = branch_h_width(bt.right_series);
+            let bw = branch_h_width(bt.bridge);
+            let span_w = (lw + rw + 28.0).max(bw + 40.0);
+            let left_x = cur_x + 14.0;
+            let right_x = cur_x + span_w - 14.0;
+            let mid_x = 0.5 * (left_x + right_x);
+            let bridge_y = y_top - 64.0;
+
+            scene.line(cur_x, y_top, left_x, y_top, 2.4, pal.wire);
+            scene.dot(left_x, y_top, pal.wire);
+            scene.dot(mid_x, y_top, pal.wire);
+            scene.dot(mid_x, y_bot, pal.wire);
+            scene.dot(right_x, y_top, pal.wire);
+
+            draw_two_terminal_h(scene, bt.left_series, left_x, mid_x, y_top, pal);
+            draw_two_terminal_h(scene, bt.right_series, mid_x, right_x, y_top, pal);
+            draw_two_terminal_v(scene, bt.center_shunt, mid_x, y_top, y_bot, pal);
+
+            // Überbrückender Zweig oberhalb der Hauptleitung.
+            scene.line(left_x, y_top, left_x, bridge_y, 2.4, pal.wire);
+            scene.line(right_x, y_top, right_x, bridge_y, 2.4, pal.wire);
+            draw_two_terminal_h(scene, bt.bridge, left_x, right_x, bridge_y, pal);
+
+            cur_x = right_x;
+            continue;
+        }
+
         let sw = cell.series.map_or(36.0, branch_h_width);
         let shw = cell.shunt.map_or(0.0, shunt_cell_width);
         let next_x = cur_x + sw;
@@ -1055,8 +1131,12 @@ fn build_lc_scene(filter: &LcFilter, dark_theme: bool) -> Scene {
     let total_w = (margin_x + 48.0 + rs_w + body_w + load_space + margin_x).max(760.0);
 
     let strip_h = way_required_height(filter);
-    let y_top = 86.0;
-    let y_bot = y_top + strip_h - 46.0;
+    let has_bt = filter
+        .stages
+        .iter()
+        .any(|s| s.placement == StagePlacement::BridgedT);
+    let y_top = if has_bt { 150.0 } else { 86.0 };
+    let y_bot = y_top + strip_h - if has_bt { 110.0 } else { 46.0 };
     let total_h = y_bot + 56.0;
 
     let mut scene = Scene::new(total_w, total_h, pal.bg);
@@ -1144,7 +1224,12 @@ fn build_crossover_scene(xo: &MultiWayCrossover, dark_theme: bool) -> Scene {
     let mut bus_bot_points = Vec::with_capacity(xo.ways.len());
 
     for (way, &h) in xo.ways.iter().zip(&way_heights) {
-        let y_top = cur_y + 56.0;
+        let has_bt = way
+            .filter
+            .stages
+            .iter()
+            .any(|s| s.placement == StagePlacement::BridgedT);
+        let y_top = cur_y + if has_bt { 120.0 } else { 56.0 };
         let y_bot = cur_y + h - 32.0;
 
         scene.rect(
@@ -1378,9 +1463,9 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn try_new(width: u32, height: u32, bg: [u8; 3]) -> FilterResult<Self> {
+    fn try_new(width: u32, height: u32, bg: [u8; 3]) -> LspResult<Self> {
         if width == 0 || height == 0 {
-            return Err(FilterError::InvalidComponentValue {
+            return Err(LspError::InvalidComponentValue {
                 name: "schematic_dimension",
                 value: 0.0,
             });
@@ -1390,7 +1475,7 @@ impl Canvas {
         let len = w
             .checked_mul(h)
             .and_then(|n| n.checked_mul(3))
-            .ok_or(FilterError::InvalidComponentValue {
+            .ok_or(LspError::InvalidComponentValue {
                 name: "schematic_buffer_len",
                 value: (w as f64) * (h as f64) * 3.0,
             })?;
@@ -1417,10 +1502,18 @@ impl Canvas {
         if idx + 2 >= self.buf.len() {
             return;
         }
+        if a >= 1.0 {
+            self.buf[idx] = color[0];
+            self.buf[idx + 1] = color[1];
+            self.buf[idx + 2] = color[2];
+            return;
+        }
         let inv = 1.0 - a;
-        self.buf[idx] = (self.buf[idx] as f32 * inv + color[0] as f32 * a).round() as u8;
-        self.buf[idx + 1] = (self.buf[idx + 1] as f32 * inv + color[1] as f32 * a).round() as u8;
-        self.buf[idx + 2] = (self.buf[idx + 2] as f32 * inv + color[2] as f32 * a).round() as u8;
+        for c in 0..3 {
+            let dst_lin = srgb_to_linear(self.buf[idx + c]);
+            let src_lin = srgb_to_linear(color[c]);
+            self.buf[idx + c] = linear_to_srgb(dst_lin * inv + src_lin * a);
+        }
     }
 
     fn draw_line(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, width: f32, color: [u8; 3]) {
@@ -1460,6 +1553,104 @@ impl Canvas {
         for py in y0..y1 {
             for px in x0..x1 {
                 self.blend(px, py, color, 1.0);
+            }
+        }
+    }
+
+    fn fill_rect_aa(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 3]) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let x_end = x + w;
+        let y_end = y + h;
+        let x0 = x.floor().max(0.0) as i32;
+        let y0 = y.floor().max(0.0) as i32;
+        let x1 = x_end.ceil().min(self.w as f32) as i32;
+        let y1 = y_end.ceil().min(self.h as f32) as i32;
+        for py in y0..y1 {
+            let py_f = py as f32;
+            let cov_y = (y_end.min(py_f + 1.0) - y.max(py_f)).max(0.0);
+            if cov_y <= 0.0 {
+                continue;
+            }
+            for px in x0..x1 {
+                let px_f = px as f32;
+                let cov_x = (x_end.min(px_f + 1.0) - x.max(px_f)).max(0.0);
+                let cov = cov_x * cov_y;
+                if cov > 0.0 {
+                    self.blend(px, py, color, cov);
+                }
+            }
+        }
+    }
+
+    fn fill_polygon(&mut self, pts: &[(f32, f32)], color: [u8; 3]) {
+        if pts.len() < 3 {
+            return;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &(px, py) in pts {
+            min_x = min_x.min(px);
+            max_x = max_x.max(px);
+            min_y = min_y.min(py);
+            max_y = max_y.max(py);
+        }
+        let x0 = min_x.floor().max(0.0) as i32;
+        let x1 = max_x.ceil().min(self.w as f32) as i32;
+        let y0 = min_y.floor().max(0.0) as i32;
+        let y1 = max_y.ceil().min(self.h as f32) as i32;
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+
+        // Even-Odd-Scanline-Füllung mit 4×4-Subpixel-Abdeckung für glatte Kanten.
+        const SUB: usize = 4;
+        let inv_sub = 1.0 / (SUB as f32);
+        let weight = 1.0 / ((SUB * SUB) as f32);
+        let width_px = (x1 - x0) as usize;
+        let mut cov_row = vec![0.0_f32; width_px];
+        let mut xs = Vec::with_capacity(pts.len());
+
+        for py in y0..y1 {
+            cov_row.fill(0.0);
+            for sy in 0..SUB {
+                let scan_y = py as f32 + (sy as f32 + 0.5) * inv_sub;
+                xs.clear();
+                for i in 0..pts.len() {
+                    let (ax, ay) = pts[i];
+                    let (bx, by) = pts[(i + 1) % pts.len()];
+                    if (ay <= scan_y && by > scan_y) || (by <= scan_y && ay > scan_y) {
+                        let t = (scan_y - ay) / (by - ay);
+                        xs.push(ax + t * (bx - ax));
+                    }
+                }
+                xs.sort_by(f32::total_cmp);
+                for &[lx, rx] in xs.as_chunks::<2>().0 {
+                    if rx <= lx {
+                        continue;
+                    }
+                    let px_start = lx.floor().max(x0 as f32) as i32;
+                    let px_end = rx.ceil().min(x1 as f32) as i32;
+                    for px in px_start..px_end {
+                        let sx_hits = (0..SUB)
+                            .filter(|&sx| {
+                                let cx = px as f32 + (sx as f32 + 0.5) * inv_sub;
+                                cx >= lx && cx < rx
+                            })
+                            .count();
+                        if sx_hits > 0 {
+                            cov_row[(px - x0) as usize] += sx_hits as f32 * weight;
+                        }
+                    }
+                }
+            }
+            for (dx, &cov) in cov_row.iter().enumerate() {
+                if cov > 0.0 {
+                    self.blend(x0 + dx as i32, py, color, cov);
+                }
             }
         }
     }
@@ -1534,7 +1725,7 @@ impl Canvas {
         align: TextAlign,
         color: [u8; 3],
     ) {
-        let s = scale.max(1.0);
+        let s = scale.max(0.2);
         let char_w = 6.0 * s;
         let total_w = text.chars().count() as f32 * char_w;
         let mut cur_x = match align {
@@ -1542,17 +1733,16 @@ impl Canvas {
             TextAlign::Center => x - 0.5 * total_w,
             TextAlign::Right => x - total_w,
         };
-        let px_w = s.max(1.0);
         for ch in text.chars() {
             let rows = glyph_5x7(ch);
             for (r, &bits) in rows.iter().enumerate() {
                 for c in 0..5 {
                     if (bits & (1 << (4 - c))) != 0 {
-                        self.fill_rect(
+                        self.fill_rect_aa(
                             cur_x + c as f32 * s,
                             y + r as f32 * s,
-                            px_w,
-                            px_w,
+                            s,
+                            s,
                             color,
                         );
                     }
@@ -1563,7 +1753,28 @@ impl Canvas {
     }
 }
 
-fn scene_to_rgb(scene: &Scene, width: u32, height: u32) -> FilterResult<Vec<u8>> {
+#[inline]
+fn srgb_to_linear(v: u8) -> f32 {
+    let s = (v as f32) / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb(lin: f32) -> u8 {
+    let c = lin.clamp(0.0, 1.0);
+    let s = if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn scene_to_rgb(scene: &Scene, width: u32, height: u32) -> LspResult<Vec<u8>> {
     let mut canvas = Canvas::try_new(width, height, scene.bg)?;
     let sx = (width as f32 - 8.0) / scene.width.max(1.0);
     let sy = (height as f32 - 8.0) / scene.height.max(1.0);
@@ -1639,7 +1850,14 @@ fn scene_to_rgb(scene: &Scene, width: u32, height: u32) -> FilterResult<Vec<u8>>
                 width * s,
                 *color,
             ),
-            Prim::Polygon { pts, stroke, .. } => {
+            Prim::Polygon { pts, fill, stroke } => {
+                if let Some(fc) = fill
+                    && pts.len() >= 3
+                {
+                    let mapped: Vec<(f32, f32)> =
+                        pts.iter().map(|&(px, py)| (ox + px * s, oy + py * s)).collect();
+                    canvas.fill_polygon(&mapped, *fc);
+                }
                 if let Some((sw, sc)) = stroke
                     && pts.len() >= 2
                 {
@@ -1789,7 +2007,7 @@ pub fn lc_render_schematic_rgb(
     width: u32,
     height: u32,
     dark_theme: bool,
-) -> FilterResult<Vec<u8>> {
+) -> LspResult<Vec<u8>> {
     scene_to_rgb(&build_lc_scene(filter, dark_theme), width, height)
 }
 
@@ -1804,7 +2022,7 @@ pub fn crossover_render_schematic_rgb(
     width: u32,
     height: u32,
     dark_theme: bool,
-) -> FilterResult<Vec<u8>> {
+) -> LspResult<Vec<u8>> {
     scene_to_rgb(&build_crossover_scene(xo, dark_theme), width, height)
 }
 
@@ -1910,8 +2128,19 @@ mod tests {
         assert!(fg_pixels > 1_000, "zu wenige gezeichnete Pixel: {fg_pixels}");
         assert!(matches!(
             cauer.render_schematic_rgb(0, 400, true),
-            Err(FilterError::InvalidComponentValue { .. })
+            Err(LspError::InvalidComponentValue { .. })
         ));
+
+        // Kleinerer Thumbnail-Render prüft fraktionale Textskalierung (< 1.0).
+        let thumb = cauer.render_schematic_rgb(320, 180, true).unwrap();
+        assert_eq!(thumb.len(), 320 * 180 * 3);
+        let thumb_fg = thumb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .filter(|px| px[0] != bg[0] || px[1] != bg[1] || px[2] != bg[2])
+            .count();
+        assert!(thumb_fg > 100);
 
         // 3-Wege-Weiche inkl. verpoltem Mitteltöner (LR2).
         let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
@@ -1982,5 +2211,25 @@ mod tests {
             short_label("Mitteltöner_Stufe2_Trap1_L"),
             short_label("Mitteltöner_Stufe2_Trap2_C")
         );
+    }
+
+    #[test]
+    fn polygon_fill_renders_interior_pixels_and_blends_in_linear_light() {
+        let mut scene = Scene::new(100.0, 100.0, [0, 0, 0]);
+        scene.polygon(
+            vec![(20.0, 50.0), (50.0, 20.0), (80.0, 50.0), (50.0, 80.0)],
+            Some([255, 0, 0]),
+            None,
+        );
+        let rgb = scene_to_rgb(&scene, 100, 100).unwrap();
+        let center_idx = (50 * 100 + 50) * 3;
+        assert_eq!(&rgb[center_idx..center_idx + 3], &[255, 0, 0]);
+        assert_eq!(&rgb[0..3], &[0, 0, 0]);
+
+        let mut canvas = Canvas::try_new(4, 4, [0, 0, 0]).unwrap();
+        canvas.blend(1, 1, [255, 255, 255], 0.5);
+        // Linear 0.5 -> sRGB ~ 188 (deutlich heller als sRGB-Mittelwert 128).
+        let blended = canvas.buf[(4 + 1) * 3];
+        assert!((185..=190).contains(&blended), "unexpected sRGB blend: {blended}");
     }
 }

@@ -9,11 +9,15 @@ use core::f64::consts::TAU;
 use num_complex::Complex64;
 
 use crate::error::{FilterError, FilterResult};
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::prototypes::{FilterFamily, prototype_zpk};
 use crate::zpk::AnalogZpk;
 
 /// Ziel-Frequenzband und Eckfrequenzen in $\text{Hz}$.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FilterBand {
     /// Tiefpass: lässt Frequenzen unterhalb `cutoff_hz` passieren.
     Lowpass {
@@ -39,30 +43,23 @@ pub enum FilterBand {
         /// Obere Grenzfrequenz in $\text{Hz}$ ($> \text{low\_hz}$).
         high_hz: f64,
     },
-    /// Phasenkorrektur-Allpass 2. Ordnung ($|H(j\omega)| \equiv 1$).
-    Allpass {
-        /// Mittenfrequenz ($-180^\circ$-Phasendrehung) in $\text{Hz}$ ($> 0$).
-        center_hz: f64,
-        /// Gütefaktor $Q > 0$.
-        q: f64,
-    },
 }
 
 /// Transformiert einen normierten Tiefpass-Prototyp in einen Tiefpass mit
 /// Grenz-Kreisfrequenz `wc_rad_s` ($S = s / \omega_c$).
 pub fn lp2lp_zpk(proto: &AnalogZpk, wc_rad_s: f64) -> FilterResult<AnalogZpk> {
     validate_omega(wc_rad_s)?;
-    if proto.zeros.len() > proto.poles.len() {
+    if proto.zeros().len() > proto.poles().len() {
         return Err(FilterError::ImproperTransferFunction {
-            num_zeros: proto.zeros.len(),
-            num_poles: proto.poles.len(),
+            num_zeros: proto.zeros().len(),
+            num_poles: proto.poles().len(),
         });
     }
 
-    let rel_deg = proto.poles.len() - proto.zeros.len();
-    let zeros = proto.zeros.iter().map(|&z| z * wc_rad_s).collect();
-    let poles = proto.poles.iter().map(|&p| p * wc_rad_s).collect();
-    let gain = proto.gain * wc_rad_s.powi(rel_deg as i32);
+    let rel_deg = proto.poles().len() - proto.zeros().len();
+    let zeros = proto.zeros().iter().map(|&z| z * wc_rad_s).collect();
+    let poles = proto.poles().iter().map(|&p| p * wc_rad_s).collect();
+    let gain = proto.gain() * wc_rad_s.powi(rel_deg as i32);
 
     AnalogZpk::new(zeros, poles, gain)
 }
@@ -71,21 +68,21 @@ pub fn lp2lp_zpk(proto: &AnalogZpk, wc_rad_s: f64) -> FilterResult<AnalogZpk> {
 /// Grenz-Kreisfrequenz `wc_rad_s` ($S = \omega_c / s$).
 pub fn lp2hp_zpk(proto: &AnalogZpk, wc_rad_s: f64) -> FilterResult<AnalogZpk> {
     validate_omega(wc_rad_s)?;
-    if proto.zeros.len() > proto.poles.len() {
+    if proto.zeros().len() > proto.poles().len() {
         return Err(FilterError::ImproperTransferFunction {
-            num_zeros: proto.zeros.len(),
-            num_poles: proto.poles.len(),
+            num_zeros: proto.zeros().len(),
+            num_poles: proto.poles().len(),
         });
     }
-    if proto.poles.iter().any(|p| p.norm_sqr() == 0.0) {
+    if proto.poles().iter().any(|p| p.norm_sqr() == 0.0) {
         return Err(FilterError::DegeneratePolynomial {
             context: "lp2hp_zpk: Polstelle bei s = 0",
         });
     }
 
-    let rel_deg = proto.poles.len() - proto.zeros.len();
-    let (nz_zeros, origin_zero_count) = partition_nonzero_zeros(&proto.zeros);
-    let ratio_at_zero = interleaved_neg_ratio(&nz_zeros, &proto.poles);
+    let rel_deg = proto.poles().len() - proto.zeros().len();
+    let (nz_zeros, origin_zero_count) = partition_nonzero_zeros(proto.zeros());
+    let ratio_at_zero = interleaved_neg_ratio(&nz_zeros, proto.poles());
 
     let wc = Complex64::new(wc_rad_s, 0.0);
     let mut zeros = Vec::with_capacity(nz_zeros.len() + rel_deg);
@@ -96,8 +93,8 @@ pub fn lp2hp_zpk(proto: &AnalogZpk, wc_rad_s: f64) -> FilterResult<AnalogZpk> {
         zeros.push(Complex64::new(0.0, 0.0));
     }
 
-    let poles = proto.poles.iter().map(|&p| wc / p).collect();
-    let gain = proto.gain * wc_rad_s.powi(origin_zero_count as i32) * ratio_at_zero;
+    let poles = proto.poles().iter().map(|&p| wc / p).collect();
+    let gain = proto.gain() * wc_rad_s.powi(origin_zero_count as i32) * ratio_at_zero;
 
     AnalogZpk::new(zeros, poles, gain)
 }
@@ -110,16 +107,16 @@ pub fn lp2hp_zpk(proto: &AnalogZpk, wc_rad_s: f64) -> FilterResult<AnalogZpk> {
 pub fn lp2bp_zpk(proto: &AnalogZpk, w0_rad_s: f64, bw_rad_s: f64) -> FilterResult<AnalogZpk> {
     validate_omega(w0_rad_s)?;
     validate_omega(bw_rad_s)?;
-    if proto.zeros.len() > proto.poles.len() {
+    if proto.zeros().len() > proto.poles().len() {
         return Err(FilterError::ImproperTransferFunction {
-            num_zeros: proto.zeros.len(),
-            num_poles: proto.poles.len(),
+            num_zeros: proto.zeros().len(),
+            num_poles: proto.poles().len(),
         });
     }
 
-    let rel_deg = proto.poles.len() - proto.zeros.len();
-    let mut zeros = Vec::with_capacity(2 * proto.zeros.len() + rel_deg);
-    for &z in &proto.zeros {
+    let rel_deg = proto.poles().len() - proto.zeros().len();
+    let mut zeros = Vec::with_capacity(2 * proto.zeros().len() + rel_deg);
+    for &z in proto.zeros() {
         let (z1, z2) = map_quadratic_roots(z, bw_rad_s, w0_rad_s);
         zeros.push(z1);
         zeros.push(z2);
@@ -128,14 +125,14 @@ pub fn lp2bp_zpk(proto: &AnalogZpk, w0_rad_s: f64, bw_rad_s: f64) -> FilterResul
         zeros.push(Complex64::new(0.0, 0.0));
     }
 
-    let mut poles = Vec::with_capacity(2 * proto.poles.len());
-    for &p in &proto.poles {
+    let mut poles = Vec::with_capacity(2 * proto.poles().len());
+    for &p in proto.poles() {
         let (p1, p2) = map_quadratic_roots(p, bw_rad_s, w0_rad_s);
         poles.push(p1);
         poles.push(p2);
     }
 
-    let gain = proto.gain * bw_rad_s.powi(rel_deg as i32);
+    let gain = proto.gain() * bw_rad_s.powi(rel_deg as i32);
     AnalogZpk::new(zeros, poles, gain)
 }
 
@@ -148,24 +145,24 @@ pub fn lp2bp_zpk(proto: &AnalogZpk, w0_rad_s: f64, bw_rad_s: f64) -> FilterResul
 pub fn lp2bs_zpk(proto: &AnalogZpk, w0_rad_s: f64, bw_rad_s: f64) -> FilterResult<AnalogZpk> {
     validate_omega(w0_rad_s)?;
     validate_omega(bw_rad_s)?;
-    if proto.zeros.len() > proto.poles.len() {
+    if proto.zeros().len() > proto.poles().len() {
         return Err(FilterError::ImproperTransferFunction {
-            num_zeros: proto.zeros.len(),
-            num_poles: proto.poles.len(),
+            num_zeros: proto.zeros().len(),
+            num_poles: proto.poles().len(),
         });
     }
-    if proto.poles.iter().any(|p| p.norm_sqr() == 0.0) {
+    if proto.poles().iter().any(|p| p.norm_sqr() == 0.0) {
         return Err(FilterError::DegeneratePolynomial {
             context: "lp2bs_zpk: Polstelle bei s = 0",
         });
     }
 
-    let rel_deg = proto.poles.len() - proto.zeros.len();
-    let (nz_zeros, origin_zero_count) = partition_nonzero_zeros(&proto.zeros);
-    let ratio_at_zero = interleaved_neg_ratio(&nz_zeros, &proto.poles);
+    let rel_deg = proto.poles().len() - proto.zeros().len();
+    let (nz_zeros, origin_zero_count) = partition_nonzero_zeros(proto.zeros());
+    let ratio_at_zero = interleaved_neg_ratio(&nz_zeros, proto.poles());
 
     let one = Complex64::new(1.0, 0.0);
-    let mut zeros = Vec::with_capacity(2 * proto.poles.len());
+    let mut zeros = Vec::with_capacity(2 * proto.poles().len());
     for &z in &nz_zeros {
         let (z1, z2) = map_quadratic_roots(one / z, bw_rad_s, w0_rad_s);
         zeros.push(z1);
@@ -179,14 +176,14 @@ pub fn lp2bs_zpk(proto: &AnalogZpk, w0_rad_s: f64, bw_rad_s: f64) -> FilterResul
         zeros.push(Complex64::new(0.0, -w0_rad_s));
     }
 
-    let mut poles = Vec::with_capacity(2 * proto.poles.len());
-    for &p in &proto.poles {
+    let mut poles = Vec::with_capacity(2 * proto.poles().len());
+    for &p in proto.poles() {
         let (p1, p2) = map_quadratic_roots(one / p, bw_rad_s, w0_rad_s);
         poles.push(p1);
         poles.push(p2);
     }
 
-    let gain = proto.gain * bw_rad_s.powi(origin_zero_count as i32) * ratio_at_zero;
+    let gain = proto.gain() * bw_rad_s.powi(origin_zero_count as i32) * ratio_at_zero;
     AnalogZpk::new(zeros, poles, gain)
 }
 
@@ -223,8 +220,6 @@ pub fn allpass_2nd_order_zpk(center_hz: f64, q: f64) -> FilterResult<AnalogZpk> 
 }
 
 /// Transformiert einen normierten Tiefpass-Prototyp gemäß [`FilterBand`].
-///
-/// Für [`FilterBand::Allpass`] wird ein Allpass 2. Ordnung unabhängig von `proto` geliefert.
 pub fn transform_analog_zpk(proto: &AnalogZpk, band: FilterBand) -> FilterResult<AnalogZpk> {
     match band {
         FilterBand::Lowpass { cutoff_hz } => {
@@ -243,7 +238,6 @@ pub fn transform_analog_zpk(proto: &AnalogZpk, band: FilterBand) -> FilterResult
             let (w0, bw) = band_edges_to_w0_bw_rad(low_hz, high_hz)?;
             lp2bs_zpk(proto, w0, bw)
         }
-        FilterBand::Allpass { center_hz, q } => allpass_2nd_order_zpk(center_hz, q),
     }
 }
 
@@ -254,9 +248,6 @@ pub fn design_analog_zpk(
     order: usize,
     band: FilterBand,
 ) -> FilterResult<AnalogZpk> {
-    if let FilterBand::Allpass { center_hz, q } = band {
-        return allpass_2nd_order_zpk(center_hz, q);
-    }
     let proto = prototype_zpk(family, order)?;
     transform_analog_zpk(&proto, band)
 }
@@ -410,11 +401,11 @@ mod tests {
             .unwrap();
 
             assert!(lp.is_stable() && hp.is_stable() && bp.is_stable() && bs.is_stable());
-            assert_eq!(lp.poles.len(), order);
-            assert_eq!(hp.poles.len(), order);
-            assert_eq!(bp.poles.len(), 2 * order);
-            assert_eq!(bs.poles.len(), 2 * order);
-            assert_eq!(bs.zeros.len(), 2 * order);
+            assert_eq!(lp.poles().len(), order);
+            assert_eq!(hp.poles().len(), order);
+            assert_eq!(bp.poles().len(), 2 * order);
+            assert_eq!(bs.poles().len(), 2 * order);
+            assert_eq!(bs.zeros().len(), 2 * order);
 
             for i in 0..25 {
                 let f = 25.0 * 800.0_f64.powf(i as f64 / 24.0);

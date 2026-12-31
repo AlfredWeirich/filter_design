@@ -1,6 +1,85 @@
 # Changelog
 
-Alle wesentlichen Änderungen an `filter_design` werden in dieser Datei dokumentiert.
+Alle wesentlichen Änderungen an `filter_design` und `filter_design_lsp` werden in dieser Datei dokumentiert.
+
+## [filter_design 0.4.0 / filter_design_lsp 0.3.0] - 2026-12-31
+
+Phase 1–7 aus `review.md`:
+
+### Hinzugefügt (Phase 7 – rein additiv in `filter_design_lsp`)
+- **Unbegrenzter & akustischer Weichen-Optimierer + diskretes E-Reihen-Polishing (`src/fit/crossover_opt.rs`, `src/lc/eseries.rs`):**
+  - 16-Parameter-Limit in `optimize_crossover` über `DynamicFitModel` / `run_dynamic_weighted_lm` aufgehoben.
+  - Akustische Weichenoptimierung (`CrossoverAcousticOptConfig`, `optimize_crossover_acoustic`): Achsensumme, optionale Zweigziele, energetischer Off-Axis-Energiegang, $Z_{\min}$-Boden und thermische Verlustgrenze (`max_crossover_loss_watts`).
+  - `ESeries::{neighbors, parallel_pair_candidates, best_parallel_pair}`, `ParallelCapPair` sowie diskretes E-Reihen-Polishing (`ESeriesPolishConfig`, `ESeriesPolishResult`, `polish_on_eseries`, `polish_on_eseries_with_config`, `polish_acoustic_on_eseries`, `OptimizedCrossover::polish_on_eseries*`) mit Peak-Ripple-Gewichtung, benachbarten 2-Parameter-Schritten, zweistufigem Spulen-Einfrieren + C/R-Retuning und optionalem simultanem $C_1 \parallel C_2$-Matching (3-Wege-LR4 20p auf E12: `0,907 dB` naiv $\to$ `0,620 dB` single-E12 / `0,195 dB` mit $C_1 \parallel C_2$ vs. `0,190 dB` kontinuierlich).
+- **Deterministische Monte-Carlo-Toleranzanalyse (`src/sim/monte_carlo.rs`):** `ToleranceDistribution::{Uniform, TruncatedGaussian3Sigma}`, `ToleranceSpec`, `MonteCarloConfig`, `BandEnvelope`, `ScalarStats`, `ComponentSensitivity`, `MonteCarloResult`, `run_monte_carlo` und `MultiWayCrossover::monte_carlo` inkl. One-At-a-Time-Sensitivitätsranking.
+- **Praxis-Schaltungsglieder, Pi-Ketten, Cauer Typ B/C & SPICE-Export (`src/lc/mod.rs`, `src/lc/synthesis.rs`, `src/lc/spice.rs`, `src/lc/topology.rs`, `src/sim/ac_branch.rs`, `src/lc/schematic.rs`):**
+  - `PiSection`, `LcFilter::{from_pi_sections, pi_chain, cascade_coupled}`, `append_series_notch`, `append_driver_resonance_notch`, `append_parallel_notch`, `append_parallel_notch_from_spec`, `append_baffle_step`, `append_baffle_step_for_width` sowie passiver konstant-resistiver Brücken-T-Allpass (`StagePlacement::BridgedT`, `BridgedTRef`, `LadderStage::{bridged_t, as_bridged_t}`, `append_bridged_t_allpass`, singulärfreier 2×2-Knotensolver inkl. ASCII-/SVG-/RGB8-Schaltbild-Support).
+  - Übertragerlose geradzahlige Chebyshev-II- und Cauer-(Elliptic-)Synthese (`EvenOrderPrototypeMode::{ExactTypeA, AutoTransformerless, TypeB, TypeC}`, `transformed_prototype_zpk`, `synthesize_normalized_lowpass_with_mode`, `LcFilter::design_with_even_mode`).
+  - LTspice-/ngspice-kompatibler `.cir`-Netzlisten-Export (`LcFilter::to_spice_netlist`, `MultiWayCrossover::to_spice_netlist`) verifiziert per unabhängigem MNA-Solver (`< 1e-10`).
+
+### Hinzugefügt (Phase 6 – neues Crate `filter_design_measure 0.1.0`)
+- **Stimuli (`src/stimulus.rs`):** Farina-Log-Sweep inkl. `-6 dB/Okt.`-Inversfilter (`generate_log_sweep`, `LogSweep`, `LogSweepConfig`), Maximalfolgen (`generate_mls`, `MlsSequence`, Ordnungen `4..=20`, primitive Polynome über $\text{GF}(2)$), deterministisches weißes und rosa Rauschen (`generate_white_noise`, `generate_pink_noise`, `NoiseConfig`), `FadeWindow`, `apply_fade_in_out`, `dbfs_to_amplitude`, `amplitude_to_dbfs`.
+- **Auswertung (`src/analysis.rs`):** `estimate_delay_samples` (FFT-Kreuzkorrelation + parabolische Subsample-Interpolation), `deconvolve_sweep` / `deconvolve_sweep_with_ref` (Kirkeby-Regularisierung + THD/$k_2$/$k_3$), `deconvolve_mls` (Sylvester-FHT inkl. Periodenmittelung), `GateConfig` / `apply_time_gate` / `ir_to_frd`, `smooth_fractional_octave_db` / `smooth_frd_fractional_octave`, `estimate_h1_welch` / `H1Spectrum` (inkl. Kohärenz $\gamma^2(f)$ & Laufzeitausrichtung) sowie `estimate_impedance_zma` (`ImpedanceWiring`, `ImpedanceRigConfig`).
+- **WAV, `.cal`, Audio & Workflows (`src/wav.rs`, `src/calibration.rs`, `src/audio.rs`, `src/workflow.rs`, `src/error.rs`):** Abhängigkeitsfreier RIFF/WAVE-Reader/-Writer (PCM 16/24/32, IEEE Float 32/64, `WAVE_FORMAT_EXTENSIBLE`), `MicCalibration` (`.cal`, REW/ARTA/UMIK-1, `compensate_frd`), `monitor_levels`, `ensure_no_clipping`, `DuplexAudioBackend`, `SimulatedLoopbackBackend`, `calibrate_loopback_latency`, optionales `cpal`-Backend (`features = ["audio"]`), `ir_to_driver_acoustics`, `shunt_channels_to_measurements` sowie (Feature `fitting`) `fit_measured_driver_impedance`.
+
+### Hinzugefügt (Phase 5 – rein additiv in `filter_design_lsp`)
+- **Messdaten-I/O & Minimalphasen-Rekonstruktion (`src/io/frd_zma.rs`, `src/error.rs`):** REW-/ARTA-/VituixCAD-kompatible 2-/3-Spalten-Parser und Writer (`FrdCurve`, `FrdPoint`, `ZmaCurve`, `ZmaPoint`, `ImpedanceMeasurement`), stetige logarithmische Interpolation über gewrappte `±180°`-Phasengrenzen, Datei-I/O (`LspError::IoError`, `LspError::MeasurementParseError`) sowie `reconstruct_minimum_phase_deg` (Bode-Hilbert-Integral).
+- **Akustische Übertragungs- & Abstrahlsimulation (`src/sim/crossover.rs`, `src/fit/extrema.rs`):** `DriverAcoustics`, `DriverResponse::{IdealFlat, MeasuredFrd}`, `SPL_REF_VOLTAGE_RMS`, `SPEED_OF_SOUND_MPS`, akustische Summen-/Winkel-/Abstandsberechnung (`way_acoustic_pressure_hz`, `way_spl_db_hz`, `acoustic_sum_hz`, `spl_sum_db_hz`, `spl_sum_db`, `CrossoverSweepResult::{spl_sum_db, way_spl_db, way_acoustic_phase_deg}`), Phasen-Tracking & Reverse-Null-Analyse (`CrossoverPairAlignment`, `analyze_crossover_pair`) sowie `acoustic_spl_ripple`.
+- **Semi-Induktivitäts-, Bassreflex- & skalierte Verlustmodelle (`src/lc/load.rs`, `src/lc/mod.rs`, `src/lc/schematic.rs`, `src/fit/driver_id.rs`):** `VoiceCoilHfModel::{Simple, Leach, EddyLr2}`, `BassReflexPort` (inkl. `from_thiele_small`, Doppelhöcker-Impedanz), `LcFilter::with_inductor_losses_scaled`, erweitertes `recommended_zobel` sowie 5-/6-/7-Parameter-Treiberfit (`DriverHfFitKind`, `ExtendedDriverFitResult`, `guess_driver_model_from_measurement`, `fit_driver_impedance_model`, `fit_driver_zma`).
+
+### Hinzugefügt (Phase 4 – rein additiv in `filter_design`)
+- **Multirate-DSP (`src/digital/multirate.rs`):** Doppelt gespiegelte, allokationsfreie Polyphasen-Engine `PolyphaseFir` (`from_raw_taps`, `from_fir`, `decimator*`, `interpolator*`, `resampler*`, `process_into`, `process_into_f32`) sowie `upfirdn`, `resample_poly`, `resample_poly_with_fir`, `decimate_fir` und `decimate_zero_phase_iir`.
+- **`f32`-Echtzeit-Audio-Streaming (`src/digital/sos.rs`, `src/digital/fir.rs`):** `set_steady_state_f32`, `process_sample_f32`, `process_chunk_f32`, `process_chunk_in_place_f32` und `process_into_f32` auf `StreamingSos` und `StreamingFir` mit interner `f64`-Zustandsarithmetik.
+- **`#![no_std]` + `alloc` & optionales `serde` (`Cargo.toml`, `src/lib.rs`, `src/serde_tests.rs`):** `default = ["std"]`, vollständiger `no_std`+`alloc`+`libm`-Build bei `--no-default-features` sowie invariantensichere `serde`-Unterstützung (DTOs mit Validierung für `AnalogZpk`, `DigitalZpk`, `AnalogTf`, `DigitalTf`, `Biquad`, `SosFilter`, `FirFilter` und kanonisches `Poly`).
+- **Parametrisches EQ-Fitting v2 (`src/fit/mod.rs`, `src/fit/eq_fit.rs`):** Dynamischer `DVector`/`DMatrix`-Levenberg-Marquardt-Löser (`DynamicFitModel`, `run_dynamic_weighted_lm`), unbegrenzte Bandanzahl, gemischte Topologien (`EqSectionKind`, `EqBand`, `EqTopology`, `GlobalGain` + `LowShelf` + `Peaking` + `HighShelf`), glatte Logit-/Tanh-Box-Constraints, separable schnelle Jacobi-Matrix, `fit_eq_topology`, `fit_eq_auto` (Greedy-Seeding) und direkte Rückgabe als stabiles `SosFilter`.
+
+### Hinzugefügt (Phase 3 – rein additiv in `filter_design`)
+- **FFT-Grundbaustein (`src/math/fft.rs`):** `fft_in_place` (Radix-2 Cooley-Tukey mit periodischer Twiddle-Nachführung + Bluestein-Chirp-Z für beliebige Längen) sowie vorberechneter, allokations- und trigonometriefreier `Radix2FftPlan`.
+- **FIR-Performance & Overlap-Save (`src/digital/fir.rs`):**
+  - Gecachte Symmetrieklasse `FirSymmetry::{Symmetric, Antisymmetric, General}` (`O(1)` für `symmetry()`, `is_linear_phase()`, `linear_phase_delay_samples()`).
+  - Schnelle `freq_response`-Auswertung (Tschebyschow-Kosinus-/Sinusrekurrenz für Typ I–IV, 1× `sin_cos` + Phasenrekursion für `General`) sowie FFT-Batch-Auswertung `freqz_fft` / `freqz_fft_hz` in `O(K log K)`.
+  - Branchloses `StreamingFir` mit doppelt gespiegeltem Ringpuffer und Symmetriefaltung für SIMD-Auto-Vektorisierung.
+  - Allokationsfreie `filter_causal_into`, `filter_zero_phase_into`, `filter_zero_phase_with_scratch` (`FirZeroPhaseScratch`) sowie zustandsbehafteter Overlap-Save-FFT-Falter `FirConvolver` (`num_taps >= 128` automatisch in `filter_causal` / `filter_zero_phase`).
+- **Erweiterte Fenster & optimale FIR-Synthese (`src/digital/fir_opt.rs`):**
+  - Neue Fenster in `FirWindow`: `Tukey { alpha }`, `FlatTop`, `Gaussian { std }`, `DolphChebyshev { atten_db }`.
+  - Gewichtetes Least-Squares-Design (`firls`, `firls_with_symmetry`, `FirFilter::design_ls*`, Typ I–IV) mit auslöschungsfreien analytischen Integralen.
+  - Parks-McClellan / baryzentrischer Remez-Austausch (`remez`, `remez_with_config`, `remezord`, `remezord_bands`, `RemezType::{Bandpass, Differentiator, Hilbert}`, `RemezConfig`, `RemezOrderEstimate`, `FirFilter::{design_remez*, design_remez_from_mask, hilbert, differentiator}`).
+  - Homomorphe Cepstrum-Minimalphasen-Faktorisierung (`minimum_phase`, `minimum_phase_with_config`, `MinimumPhaseConfig`, `FirFilter::to_minimum_phase*`).
+
+### Hinzugefügt (Phase 2 – rein additiv in `filter_design`)
+- **Repräsentations-Dreieck (`src/tf.rs`, `src/lti.rs`):**
+  - `AnalogTf`, `DigitalTf`, `zpk2tf`, `tf2zpk`, `analog_zpk2tf`, `analog_tf2zpk`, `tf2sos`, `tf2sos_with_pairing`, `sos2tf`, `sos2zpk` (exakte geschlossene sektionsweise Extraktion), `freqs`, `freqz`.
+  - Kontinuierliche Impuls- und Sprungantworten (`impulse_response`, `impulse_response_at`, `step_response`, `step_response_at`) für `AnalogZpk` und `AnalogTf` über balancierte kaskadierte Zustandsraum-Realisierung und `[10/10]`-Padé-Matrixexponential (Van Loan).
+  - Diskrete `freqz`/`freqz_hz`, `impulse_response` und `step_response` auf `DigitalZpk`, `DigitalTf`, `SosFilter` und `FirFilter`.
+- **Ordnungsschätzung (`src/order.rs`):** `OrderFamily::Bessel` und `besselord` (`1..=MAX_BESSEL_ORDER`).
+- **Audio-EQ-Cookbook & SciPy-Punktfilter (`src/digital/biquad.rs`, `src/digital/sos.rs`):**
+  - `Biquad::{peaking, low_shelf, high_shelf, allpass, lowpass_q, highpass_q, bandpass_skirt, bandpass_peak, notch, peak}`, freie Funktionen `iirnotch`, `iirpeak`.
+  - `CombKind::{Notch, Peak}`, `iircomb_tf`, `iircomb`, `SosFilter::{comb, comb_notch, comb_peak}`.
+- **`zpk2sos` & `filtfilt` auf SciPy-Niveau (`src/digital/zpk2sos.rs`, `src/digital/filtfilt.rs`):**
+  - `SosPairing::{Nearest, KeepOdd, Minimal}`, `zpk2sos_with_pairing`, `SosFilter::from_digital_zpk_with_pairing`, gemeinsame Pol-Sortierung, logarithmisch verdichtetes Skalierungsgitter und kumulative $L_\infty$-Knotenskalierung.
+  - `PadType::{Odd, Even, Constant, None}`, `FiltfiltMethod::{Pad, Gust}` (Gustafsson 1996 via Householder-QR + einseitiger Jacobi-SVD inkl. `irlen`), `FiltfiltConfig`, `SosFilter::{filtfilt_with_config, filtfilt_into_with_config, filtfilt_with_config_and_scratch}` sowie SciPy-exakte `default_padlen`.
+
+### Geändert (Breaking, Phase 1)
+- **`filter_design` (`0.4.0`):**
+  - `FilterError`, `FilterFamily`, `FilterBand` und `FirWindow` sind nun `#[non_exhaustive]`.
+  - Weichen-/LC-spezifische Varianten (`InvalidComponentValue`, `SynthesisFailed`, `WayIndexOutOfBounds`, `ComponentNotFound`) wurden aus `FilterError` entfernt; neue präzise DSP-Varianten: `MissingSampleRate`, `InvalidCoefficients`, `InvalidParameter`, `EvenTapsNotSupported`, `InvalidGridSize`, `UnstableFilter`.
+  - `AnalogZpk`, `DigitalZpk` und `Biquad` kapseln ihre Felder privat über Getter (`zeros()`, `poles()`, `gain()`, `into_parts()`, `b()`, `a()`, `coeffs()`), um Invarianten (`a[0] == 1.0`, Endlichkeit) zu garantieren.
+  - `FilterBand::Allpass` wurde entfernt; Allpass-Filter entstehen explizit über `SosFilter::allpass_1st`, `SosFilter::allpass_2nd`, `design_digital_allpass_1st_zpk` und `design_digital_allpass_2nd_zpk`.
+  - Frequenzgang-Methoden auf `SosFilter` und `FirFilter` wurden auf `*_hz` vereinheitlicht (`*_at` als `#[deprecated(since = "0.4.0")]`-Wrapper erhalten).
+  - `MAX_BESSEL_ORDER` und `mag_to_db` sind öffentlich re-exportiert; gemeinsame `chifit`-Helfer (`FitOutcome`, `fit_err`, `run_weighted_lm`, `dispatch_weighted_lm!`) liegen zentral in `filter_design::fit`.
+- **`filter_design_lsp` (`0.3.0`):**
+  - Eigenes `#[non_exhaustive]`-Fehlertyp-Paar `LspError` / `LspResult<T>` in `crate::error` mit `LspError::Dsp(FilterError)` sowie `InvalidComponentValue`, `SynthesisFailed`, `OptimizationFailed`, `WayIndexOutOfBounds`, `ComponentNotFound` und `DuplicateComponentLabel`.
+  - `ESeries` und `LoadModel` sind `#[non_exhaustive]`; `MAX_LC_ORDER` wird öffentlich re-exportiert.
+  - Neues Default-Feature `schematic` (`default = ["fitting", "schematic"]`); `format_si` wurde nach `lc::mod.rs` verschoben und die `[[example]]`-Targets deklarieren ihre `required-features`.
+  - `LcFilter::cascade` prüft auf eindeutige Bauteil-Labels und gibt bei Kollision `Err(LspError::DuplicateComponentLabel(..))` zurück.
+  - Duplizierte `chifit`-Helfer, `parallel_z` und `mag_to_db` wurden über `filter_design` bzw. `lc::mod.rs` dedupliziert.
+
+### Behoben
+- `eval_zpk_ratio` (`filter_design::zpk`): Multipliziert nun auch überschüssige Nullstellen (`&zeros[pairs..]`).
+- `Biquad::group_delay_samples` (`filter_design::digital::biquad`): Exakte Vieta-Grenzwertbehandlung bei einfachen und doppelten Nullstellen auf dem Einheitskreis (z. B. `(-1.0, 0.5) -> 5/6`).
+- `FirFilter::design_from_mask` (`filter_design::digital::fir`): Dichte Typ-I-Maskenprüfung über Tschebyschow-Kosinusrekurrenz inkl. 32-Punkte-Cluster um die Übergangskanten sowie explizites `Err(FilterError::ConvergenceFailure)` nach 48 Iterationen.
+- `TransientConfig::periodic` (`filter_design_lsp::sim::transient`): Exakte Bluestein-Chirp-Z-FFT für beliebige Signallängen `N` (inkl. ungerader Längen ohne Nyquist-Bin), sodass `periodic` ohne implizites Zero-Padding exakt periodisch rechnet.
+- `lc::schematic`: Scanline-Polygon-Fill mit 4×4-Subpixel-Abdeckung in `scene_to_rgb`, fraktionale Textskalierung (`scale.max(0.2)`) mit `fill_rect_aa` sowie physikalisch korrektes lineares sRGB-Alpha-Blending.
 
 ## [0.2.0] - 2026-12-26
 

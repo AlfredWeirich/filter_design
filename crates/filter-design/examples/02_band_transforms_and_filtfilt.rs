@@ -123,7 +123,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mag_series = |name: &str, sos: &SosFilter, color: [u8; 3]| -> Result<Series, Box<dyn Error>> {
         let mut pts = Vec::with_capacity(freqs.len());
         for &f in &freqs {
-            let db = sos.magnitude_db_at(f, fs_audio)?.clamp(-75.0, 4.0);
+            let db = sos.magnitude_db_hz(f, fs_audio)?.clamp(-75.0, 4.0);
             pts.push(PointData::new(f as f32, db as f32));
         }
         Ok(Series::new(

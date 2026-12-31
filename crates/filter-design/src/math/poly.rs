@@ -9,15 +9,39 @@ use core::ops::{Add, Mul, Sub};
 use num_complex::Complex64;
 
 use crate::error::{FilterError, FilterResult};
+#[allow(unused_imports)]
+use crate::prelude::*;
 
 /// Maximale Iterationszahl für den Aberth-Ehrlich-Wurzelsucher.
 const MAX_ABERTH_ITER: usize = 500;
 
 /// Reelles univariates Polynom in aufsteigender Potenzdarstellung.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(from = "PolySerde", into = "PolySerde"))]
 pub struct Poly {
     /// Koeffizienten `[c_0, c_1, ..., c_n]` ohne führende Nullen (Nullpolynom: `[0.0]`).
     coeffs: Vec<f64>,
+}
+
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PolySerde {
+    coeffs: Vec<f64>,
+}
+
+#[cfg(feature = "serde")]
+impl From<Poly> for PolySerde {
+    fn from(p: Poly) -> Self {
+        Self { coeffs: p.coeffs }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl From<PolySerde> for Poly {
+    fn from(p: PolySerde) -> Self {
+        Self::new(p.coeffs)
+    }
 }
 
 impl Poly {
@@ -356,18 +380,54 @@ impl Poly {
             });
         }
 
-        // 5. Zwei Newton-Nachpolierschritte auf dem skalierten Polynom und Rückskalierung.
+        // 5. Monotonie-gesicherte Newton-Nachpolierung auf dem skalierten Polynom und Rückskalierung.
+        enforce_conjugate_symmetry(&mut w);
         for wi in &mut w {
-            for _ in 0..2 {
-                let (p, dp) = scaled_poly.eval_with_deriv_complex(*wi);
-                if dp.norm_sqr() > 0.0 {
-                    let next = *wi - p / dp;
-                    if next.is_finite() {
-                        *wi = next;
+            if wi.im == 0.0 {
+                let mut r = wi.re;
+                let (mut cur_p, mut cur_dp) =
+                    scaled_poly.eval_with_deriv_complex(Complex64::new(r, 0.0));
+                for _ in 0..4 {
+                    if cur_dp.re == 0.0 {
+                        break;
+                    }
+                    let next = r - cur_p.re / cur_dp.re;
+                    if !next.is_finite() {
+                        break;
+                    }
+                    let (next_p, next_dp) =
+                        scaled_poly.eval_with_deriv_complex(Complex64::new(next, 0.0));
+                    if next_p.re.abs() < cur_p.re.abs() {
+                        r = next;
+                        cur_p = next_p;
+                        cur_dp = next_dp;
+                    } else {
+                        break;
                     }
                 }
+                *wi = Complex64::new(r * scale_r, 0.0);
+            } else {
+                let mut z = *wi;
+                let (mut cur_p, mut cur_dp) = scaled_poly.eval_with_deriv_complex(z);
+                for _ in 0..4 {
+                    if cur_dp.norm_sqr() == 0.0 {
+                        break;
+                    }
+                    let next = z - cur_p / cur_dp;
+                    if !next.is_finite() {
+                        break;
+                    }
+                    let (next_p, next_dp) = scaled_poly.eval_with_deriv_complex(next);
+                    if next_p.norm() < cur_p.norm() {
+                        z = next;
+                        cur_p = next_p;
+                        cur_dp = next_dp;
+                    } else {
+                        break;
+                    }
+                }
+                *wi = z * scale_r;
             }
-            *wi *= scale_r;
         }
 
         enforce_conjugate_symmetry(&mut w);
@@ -398,12 +458,12 @@ fn eval_error_bound(coeffs: &[f64], abs_z: f64) -> f64 {
 }
 
 /// Rundet winzige Imaginärteile auf `0.0` und stellt exakte Konjugationssymmetrie her.
-fn enforce_conjugate_symmetry(roots: &mut [Complex64]) {
+pub(crate) fn enforce_conjugate_symmetry(roots: &mut [Complex64]) {
     let mut pos: Vec<usize> = Vec::new();
     let mut neg: Vec<usize> = Vec::new();
 
     for (idx, r) in roots.iter_mut().enumerate() {
-        let tol = 1e-13 * (1.0 + r.re.abs());
+        let tol = 1e-12 * (1.0 + r.re.abs());
         if r.im.abs() <= tol {
             r.im = 0.0;
         } else if r.im > 0.0 {
@@ -413,20 +473,60 @@ fn enforce_conjugate_symmetry(roots: &mut [Complex64]) {
         }
     }
 
-    let cmp_key = |a: &usize, b: &usize| {
-        let ra = roots[*a];
-        let rb = roots[*b];
-        ra.re
-            .total_cmp(&rb.re)
-            .then_with(|| ra.im.abs().total_cmp(&rb.im.abs()))
-    };
-    pos.sort_by(cmp_key);
-    neg.sort_by(cmp_key);
+    // Bei ungerader Parität zwischen positiver und negativer Halbebene die Wurzeln
+    // mit kleinstem relativem Imaginärteil auf die reelle Achse ziehen.
+    while pos.len() != neg.len() {
+        let list = if pos.len() > neg.len() {
+            &mut pos
+        } else {
+            &mut neg
+        };
+        if let Some((best_pos, _)) = list.iter().enumerate().min_by(|(_, a), (_, b)| {
+            let ra = roots[**a];
+            let rb = roots[**b];
+            let key_a = ra.im.abs() / (1.0 + ra.re.abs());
+            let key_b = rb.im.abs() / (1.0 + rb.re.abs());
+            key_a.total_cmp(&key_b)
+        }) {
+            let idx = list.remove(best_pos);
+            roots[idx].im = 0.0;
+        } else {
+            break;
+        }
+    }
 
-    for (&ip, &in_) in pos.iter().zip(neg.iter()) {
-        let avg = 0.5 * (roots[ip] + roots[in_].conj());
-        roots[ip] = avg;
-        roots[in_] = avg.conj();
+    // Jede Wurzel mit Im > 0 mit ihrem nächstgelegenen konjugierten Partner paaren.
+    let mut used = vec![false; neg.len()];
+    for &ip in &pos {
+        let rp = roots[ip];
+        let best = neg
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| !used[*k])
+            .min_by(|(_, a), (_, b)| {
+                let da = (rp - roots[**a].conj()).norm();
+                let db = (rp - roots[**b].conj()).norm();
+                da.total_cmp(&db)
+            });
+
+        if let Some((k, &in_)) = best {
+            used[k] = true;
+            let rn = roots[in_];
+            let dist = (rp - rn.conj()).norm();
+            let scale = 1.0 + rp.norm().max(rn.norm());
+            if dist <= 1e-3 * scale {
+                let avg = 0.5 * (rp + rn.conj());
+                roots[ip] = avg;
+                roots[in_] = avg.conj();
+            } else {
+                let rel_p = rp.im.abs() / (1.0 + rp.re.abs());
+                let rel_n = rn.im.abs() / (1.0 + rn.re.abs());
+                if rel_p <= 1e-4 && rel_n <= 1e-4 {
+                    roots[ip].im = 0.0;
+                    roots[in_].im = 0.0;
+                }
+            }
+        }
     }
 }
 

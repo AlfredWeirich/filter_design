@@ -1,27 +1,48 @@
 //! Digitale IIR- und FIR-Filterpipeline:
 //! * **IIR:** Bilineare Transformation, optimale Biquad-Faktorisierung (`zpk2sos`),
 //!   Echtzeit-Streaming (*Direct Form II Transposed*) und nullphasiges `filtfilt`.
-//! * **FIR:** Linearphasige Windowed-Sinc-Synthese ([`FirFilter`], [`FirWindow`], [`kaiserord`]),
-//!   Echtzeit-[`StreamingFir`] und nullphasiges `filter_zero_phase`.
+//! * **FIR:** Linearphasige Windowed-Sinc- und optimale FIR-Synthese ([`FirFilter`], [`FirWindow`],
+//!   [`kaiserord`], [`firls`], [`remez`], [`remezord`], [`minimum_phase`]), Echtzeit-[`StreamingFir`],
+//! * **Multirate:** Allokationsfreie Polyphasen-Engine ([`PolyphaseFir`]) sowie [`upfirdn`],
+//!   [`resample_poly`], [`decimate_fir`] und [`decimate_zero_phase_iir`].
 
 pub mod bilinear;
 pub mod biquad;
 pub mod filtfilt;
 pub mod fir;
+pub mod fir_opt;
+pub mod multirate;
 pub mod sos;
 pub mod zpk2sos;
 
-pub use bilinear::{bilinear_zpk, design_digital_allpass_1st_zpk, design_digital_zpk};
-pub use biquad::Biquad;
-pub use filtfilt::FiltfiltScratch;
-pub use fir::{FirFilter, FirWindow, KaiserOrderEstimate, StreamingFir, kaiserord};
-pub use sos::{SosFilter, StreamingSos};
-pub use zpk2sos::zpk2sos;
+pub use bilinear::{
+    bilinear_zpk, design_digital_allpass_1st_zpk, design_digital_allpass_2nd_zpk,
+    design_digital_zpk,
+};
+pub use biquad::{Biquad, iirnotch, iirpeak};
+pub use filtfilt::{FiltfiltConfig, FiltfiltMethod, FiltfiltScratch, PadType};
+pub use fir::{
+    FirConvolver, FirFilter, FirSymmetry, FirWindow, FirZeroPhaseScratch, KaiserOrderEstimate,
+    StreamingFir, kaiserord,
+};
+pub use fir_opt::{
+    FirBandSpec, MinimumPhaseConfig, RemezConfig, RemezOrderEstimate, RemezType, firls,
+    firls_with_symmetry, minimum_phase, minimum_phase_with_config, remez, remez_with_config,
+    remezord, remezord_bands,
+};
+pub use multirate::{
+    PolyphaseFir, decimate_fir, decimate_zero_phase_iir, resample_poly, resample_poly_with_fir,
+    upfirdn,
+};
+pub use sos::{CombKind, SosFilter, StreamingSos, iircomb, iircomb_tf};
+pub use zpk2sos::{SosPairing, zpk2sos, zpk2sos_with_pairing};
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::order::{BandEdgesSpec, FilterMaskSpec, OrderFamily};
+    #[allow(unused_imports)]
+    use crate::prelude::*;
     use crate::prototypes::{BesselNorm, FilterFamily};
     use crate::transform::FilterBand;
     use approx::assert_abs_diff_eq;
@@ -56,10 +77,6 @@ mod tests {
                 low_hz: 800.0,
                 high_hz: 4_000.0,
             },
-            FilterBand::Allpass {
-                center_hz: 1_500.0,
-                q: 1.2,
-            },
         ];
 
         for &family in &families {
@@ -72,7 +89,7 @@ mod tests {
                 for i in 0..30 {
                     let f = 25.0 * 800.0_f64.powf(i as f64 / 29.0);
                     let db_zpk = zpk.magnitude_db_hz(f, fs).unwrap();
-                    let db_sos = sos.magnitude_db_at(f, fs).unwrap();
+                    let db_sos = sos.magnitude_db_hz(f, fs).unwrap();
                     if db_zpk.is_finite() && db_zpk > -100.0 {
                         assert_abs_diff_eq!(db_sos, db_zpk, epsilon = 1e-10);
                     } else if db_zpk.is_finite() && db_zpk > -200.0 {
@@ -87,15 +104,29 @@ mod tests {
         }
 
         // Allpass 1. Ordnung exakt bei fs / 4 -> reines Verzögerungsglied -z^-1.
-        let ap1_zpk = design_digital_allpass_1st_zpk(fs * 0.25, fs).unwrap();
-        let ap1_sos = SosFilter::from_digital_zpk(&ap1_zpk).unwrap();
+        let ap1_sos = SosFilter::allpass_1st(fs * 0.25, fs).unwrap();
         assert!(ap1_sos.is_stable());
         for i in 1..20 {
             let f = 500.0 * i as f64;
-            assert_abs_diff_eq!(ap1_sos.magnitude_at(f, fs).unwrap(), 1.0, epsilon = 1e-12);
+            assert_abs_diff_eq!(ap1_sos.magnitude_hz(f, fs).unwrap(), 1.0, epsilon = 1e-12);
             assert_abs_diff_eq!(
                 ap1_sos.group_delay_seconds(f, fs).unwrap(),
                 1.0 / fs,
+                epsilon = 1e-12
+            );
+        }
+
+        // Allpass 2. Ordnung über eigenen Konstruktor.
+        let ap2_zpk = design_digital_allpass_2nd_zpk(1_500.0, 1.2, fs).unwrap();
+        let ap2_sos = SosFilter::allpass_2nd(1_500.0, 1.2, fs).unwrap();
+        assert!(ap2_zpk.is_stable() && ap2_sos.is_stable());
+        assert_abs_diff_eq!(ap2_sos.phase_deg_hz(1_500.0, fs).unwrap().abs(), 180.0, epsilon = 1e-11);
+        for i in 1..20 {
+            let f = 500.0 * i as f64;
+            assert_abs_diff_eq!(ap2_sos.magnitude_hz(f, fs).unwrap(), 1.0, epsilon = 1e-12);
+            assert_abs_diff_eq!(
+                ap2_sos.group_delay_seconds(f, fs).unwrap(),
+                ap2_zpk.group_delay_seconds(f, fs).unwrap(),
                 epsilon = 1e-12
             );
         }
@@ -145,11 +176,11 @@ mod tests {
         .unwrap();
         assert!(narrow_bp.is_stable());
         assert_abs_diff_eq!(
-            narrow_bp.magnitude_db_at(50.0, fs).unwrap(),
+            narrow_bp.magnitude_db_hz(50.0, fs).unwrap(),
             0.0,
             epsilon = 0.6
         );
-        assert!(narrow_bp.magnitude_db_at(100.0, fs).unwrap() < -50.0);
+        assert!(narrow_bp.magnitude_db_hz(100.0, fs).unwrap() < -50.0);
     }
 
     #[test]
@@ -229,14 +260,14 @@ mod tests {
                 let (_est, sos) = SosFilter::design_from_mask(fam, spec).unwrap();
                 assert!(sos.is_stable());
                 for &fp in &pass_edges {
-                    let atten = -sos.magnitude_db_at(fp, fs).unwrap();
+                    let atten = -sos.magnitude_db_hz(fp, fs).unwrap();
                     assert!(
                         atten <= spec.gpass_db + 1e-9 && atten >= -1e-9,
                         "Digitaler Durchlassfehler ({fam:?}, fp={fp}): {atten} dB"
                     );
                 }
                 for &fstop in &stop_edges {
-                    let atten = -sos.magnitude_db_at(fstop, fs).unwrap();
+                    let atten = -sos.magnitude_db_hz(fstop, fs).unwrap();
                     assert!(
                         atten >= spec.gstop_db - 1e-9,
                         "Digitaler Sperrfehler ({fam:?}, fstop={fstop}): {atten} dB"
@@ -392,7 +423,7 @@ mod tests {
             .map(|&fam| {
                 let sos =
                     SosFilter::design(fam, 6, FilterBand::Lowpass { cutoff_hz: fc }, fs).unwrap();
-                let y_ss = sos.magnitude_at(0.0, fs).unwrap();
+                let y_ss = sos.magnitude_hz(0.0, fs).unwrap();
                 let mut stream = sos.into_streaming();
                 let mut max_y = 0.0_f64;
                 for _ in 0..800 {
@@ -420,7 +451,7 @@ mod tests {
                 SosFilter::design(FilterFamily::Butterworth, 24, FilterBand::Lowpass { cutoff_hz: fc }, fs)
                     .unwrap();
             assert!(sos.is_stable(), "Instabil bei fs={fs:e}");
-            assert_abs_diff_eq!(sos.magnitude_db_at(fc, fs).unwrap(), -3.010_299_956_6, epsilon = 1e-6);
+            assert_abs_diff_eq!(sos.magnitude_db_hz(fc, fs).unwrap(), -3.010_299_956_6, epsilon = 1e-6);
         }
 
         // 2. Biquad mit Pol auf z = 1 (Integrator) liefert endliches steady_state_zi und wird von filtfilt abgelehnt.
@@ -428,22 +459,48 @@ mod tests {
         assert!(!integrator.is_stable());
         assert_eq!(integrator.steady_state_zi(), [0.0, 0.0]);
         let sos_unstable = SosFilter::from_sections(vec![integrator]).unwrap();
-        assert!(sos_unstable.filtfilt(&[1.0; 32]).is_err());
+        assert!(matches!(
+            sos_unstable.filtfilt(&[1.0; 32]),
+            Err(crate::error::FilterError::UnstableFilter { .. })
+        ));
 
-        // 3. Unnormiertes Biquad-Literal (a[0] = 2.0) verhält sich in allen Methoden konsistent.
-        let raw = Biquad {
-            b: [2.0, 0.0, 0.0],
-            a: [2.0, -1.0, 0.0],
-        };
+        // 3. Biquad::new normiert a[0] == 1.0 und weist entartete/nicht-endliche Koeffizienten ab.
         let norm = Biquad::new([2.0, 0.0, 0.0], [2.0, -1.0, 0.0]).unwrap();
-        assert_eq!(raw.is_stable(), norm.is_stable());
-        assert_abs_diff_eq!(raw.dc_gain(), norm.dc_gain(), epsilon = 1e-14);
+        assert_eq!(norm.b(), [1.0, 0.0, 0.0]);
+        assert_eq!(norm.a(), [1.0, -0.5, 0.0]);
+        assert!(norm.is_stable());
+        assert!(matches!(
+            Biquad::new([1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            Err(crate::error::FilterError::InvalidCoefficients { .. })
+        ));
+        assert!(matches!(
+            Biquad::new([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]),
+            Err(crate::error::FilterError::InvalidCoefficients { .. })
+        ));
+
+        // 3b. Analytische Gruppenlaufzeit bei gemischter und verzögerter Einheitskreis-Nullstelle.
+        let mixed = Biquad::new([1.0, 0.5, -0.5], [1.0, 0.0, 0.0]).unwrap();
+        let mixed_zpk = crate::DigitalZpk::new(
+            vec![
+                num_complex::Complex64::new(-1.0, 0.0),
+                num_complex::Complex64::new(0.5, 0.0),
+            ],
+            vec![
+                num_complex::Complex64::new(0.0, 0.0),
+                num_complex::Complex64::new(0.0, 0.0),
+            ],
+            1.0,
+        )
+        .unwrap();
         assert_abs_diff_eq!(
-            (raw.freq_response(0.7) - norm.freq_response(0.7)).norm(),
-            0.0,
-            epsilon = 1e-14
+            mixed.group_delay_samples(PI),
+            mixed_zpk.group_delay_samples(PI),
+            epsilon = 1e-12
         );
-        assert_abs_diff_eq!(raw.steady_state_zi()[0], norm.steady_state_zi()[0], epsilon = 1e-14);
+        assert_abs_diff_eq!(mixed.group_delay_samples(PI), 5.0 / 6.0, epsilon = 1e-12);
+
+        let delayed = Biquad::new([0.0, 1.0, 1.0], [1.0, 0.0, 0.0]).unwrap();
+        assert_abs_diff_eq!(delayed.group_delay_samples(PI), 1.5, epsilon = 1e-12);
 
         // 4. Einheitliche Frequenz- und Maskenvalidierung über SosFilter & FirFilter.
         let fs = 48_000.0;
@@ -472,11 +529,11 @@ mod tests {
         };
         assert_eq!(
             SosFilter::design_from_mask(OrderFamily::Butterworth, &no_fs_spec),
-            Err(crate::error::FilterError::InvalidSampleRate(0.0))
+            Err(crate::error::FilterError::MissingSampleRate)
         );
         assert_eq!(
             FirFilter::design_from_mask(&no_fs_spec),
-            Err(crate::error::FilterError::InvalidSampleRate(0.0))
+            Err(crate::error::FilterError::MissingSampleRate)
         );
     }
 }

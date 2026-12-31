@@ -71,7 +71,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let pts: Vec<PointData> = freqs
             .iter()
             .map(|&f| {
-                let db = fir.magnitude_db_at(f, FS).unwrap_or(-120.0).max(-115.0);
+                let db = fir.magnitude_db_hz(f, FS).unwrap_or(-120.0).max(-115.0);
                 PointData::new(f as f32, db as f32)
             })
             .collect();
@@ -161,7 +161,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         let pts: Vec<PointData> = freqs
             .iter()
             .map(|&f| {
-                let db = fir.magnitude_db_at(f, FS).unwrap_or(-100.0).max(-90.0);
+                let db = fir.magnitude_db_hz(f, FS).unwrap_or(-100.0).max(-90.0);
                 PointData::new(f as f32, db as f32)
             })
             .collect();

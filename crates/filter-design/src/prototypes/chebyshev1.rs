@@ -4,6 +4,8 @@ use core::f64::consts::{LN_10, PI};
 use num_complex::Complex64;
 
 use crate::error::{FilterError, FilterResult};
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::prototypes::butterworth::MAX_PROTOTYPE_ORDER;
 use crate::zpk::AnalogZpk;
 
@@ -100,8 +102,8 @@ mod tests {
             for order in 1..=10 {
                 let zpk = cheb1ap(order, rp).unwrap();
                 assert!(zpk.is_stable());
-                assert_eq!(zpk.poles.len(), order);
-                assert!(zpk.zeros.is_empty());
+                assert_eq!(zpk.poles().len(), order);
+                assert!(zpk.zeros().is_empty());
 
                 let expected_dc_db = if order.is_multiple_of(2) { -rp } else { 0.0 };
                 assert_abs_diff_eq!(zpk.magnitude_db_omega(0.0), expected_dc_db, epsilon = 1e-12);

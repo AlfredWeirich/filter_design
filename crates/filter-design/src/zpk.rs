@@ -11,19 +11,71 @@ use core::f64::consts::{PI, TAU};
 use num_complex::Complex64;
 
 use crate::error::{FilterError, FilterResult};
+#[allow(unused_imports)]
+use crate::prelude::*;
 
 /// Schwellwert für die Erkennung eines direkten Treffers einer Nullstelle auf dem Einheitskreis.
 const UNIT_CIRCLE_ZERO_TOL_SQ: f64 = 1e-30;
 
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ZpkSerde {
+    zeros: Vec<Complex64>,
+    poles: Vec<Complex64>,
+    gain: f64,
+}
+
+#[cfg(feature = "serde")]
+impl From<AnalogZpk> for ZpkSerde {
+    fn from(v: AnalogZpk) -> Self {
+        Self {
+            zeros: v.zeros,
+            poles: v.poles,
+            gain: v.gain,
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<ZpkSerde> for AnalogZpk {
+    type Error = FilterError;
+
+    fn try_from(v: ZpkSerde) -> FilterResult<Self> {
+        Self::new(v.zeros, v.poles, v.gain)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl From<DigitalZpk> for ZpkSerde {
+    fn from(v: DigitalZpk) -> Self {
+        Self {
+            zeros: v.zeros,
+            poles: v.poles,
+            gain: v.gain,
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<ZpkSerde> for DigitalZpk {
+    type Error = FilterError;
+
+    fn try_from(v: ZpkSerde) -> FilterResult<Self> {
+        Self::new(v.zeros, v.poles, v.gain)
+    }
+}
+
 /// Analoge Übertragungsfunktion in ZPK-Form (Zeros, Poles, Gain) im $s$-Bereich.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "ZpkSerde", into = "ZpkSerde"))]
 pub struct AnalogZpk {
     /// Komplexe Nullstellen $z_i$ im $s$-Bereich (Einheit: $\text{rad/s}$).
-    pub zeros: Vec<Complex64>,
+    zeros: Vec<Complex64>,
     /// Komplexe Polstellen $p_k$ im $s$-Bereich (Einheit: $\text{rad/s}$).
-    pub poles: Vec<Complex64>,
+    poles: Vec<Complex64>,
     /// Reeller Verstärkungsfaktor $K$.
-    pub gain: f64,
+    gain: f64,
 }
 
 impl AnalogZpk {
@@ -34,6 +86,30 @@ impl AnalogZpk {
     pub fn new(zeros: Vec<Complex64>, poles: Vec<Complex64>, gain: f64) -> FilterResult<Self> {
         validate_zpk(&zeros, &poles, gain)?;
         Ok(Self { zeros, poles, gain })
+    }
+
+    /// Schreibgeschützte Sicht auf die Nullstellen $z_i$ im $s$-Bereich ($\text{rad/s}$).
+    #[inline]
+    pub fn zeros(&self) -> &[Complex64] {
+        &self.zeros
+    }
+
+    /// Schreibgeschützte Sicht auf die Polstellen $p_k$ im $s$-Bereich ($\text{rad/s}$).
+    #[inline]
+    pub fn poles(&self) -> &[Complex64] {
+        &self.poles
+    }
+
+    /// Reeller Verstärkungsfaktor $K$.
+    #[inline]
+    pub fn gain(&self) -> f64 {
+        self.gain
+    }
+
+    /// Zerlegt die Übertragungsfunktion in `(zeros, poles, gain)`.
+    #[inline]
+    pub fn into_parts(self) -> (Vec<Complex64>, Vec<Complex64>, f64) {
+        (self.zeros, self.poles, self.gain)
     }
 
     /// Gibt `true` zurück, wenn alle Pole strikt in der linken $s$-Halbebene ($\operatorname{Re}(p_k) < 0$) liegen.
@@ -112,17 +188,61 @@ impl AnalogZpk {
     pub fn group_delay_hz(&self, freq_hz: f64) -> f64 {
         self.group_delay_omega(TAU * freq_hz)
     }
+
+    /// Wertet den komplexen Frequenzgang $H(j\omega)$ an einem Vektor von Kreisfrequenzen ($\text{rad/s}$) aus.
+    pub fn freqs_omega(&self, omegas_rad_s: &[f64]) -> Vec<Complex64> {
+        omegas_rad_s
+            .iter()
+            .map(|&w| self.freq_response_omega(w))
+            .collect()
+    }
+
+    /// Wertet den komplexen Frequenzgang $H(j 2\pi f)$ an einem Vektor von Frequenzen ($\text{Hz}$) aus.
+    pub fn freqs_hz(&self, freqs_hz: &[f64]) -> Vec<Complex64> {
+        freqs_hz.iter().map(|&f| self.freq_response_hz(f)).collect()
+    }
+
+    /// Wandelt diese Übertragungsfunktion in die Polynomform [`crate::tf::AnalogTf`] um (`zpk2tf`).
+    pub fn to_tf(&self) -> FilterResult<crate::tf::AnalogTf> {
+        crate::tf::AnalogTf::from_zpk(self)
+    }
+
+    /// Kontinuierliche Impulsantwort $h(t)$ auf einem automatischen Zeitraster.
+    pub fn impulse_response(&self, num_points: usize) -> FilterResult<(Vec<f64>, Vec<f64>)> {
+        let times = crate::lti::default_time_grid(&self.poles, num_points);
+        let values = crate::lti::analog_impulse_response_at(self, &times)?;
+        Ok((times, values))
+    }
+
+    /// Kontinuierliche Impulsantwort $h(t)$ an den Zeitpunkten `times_s`.
+    pub fn impulse_response_at(&self, times_s: &[f64]) -> FilterResult<Vec<f64>> {
+        crate::lti::analog_impulse_response_at(self, times_s)
+    }
+
+    /// Kontinuierliche Einheitssprungantwort $s(t)$ auf einem automatischen Zeitraster.
+    pub fn step_response(&self, num_points: usize) -> FilterResult<(Vec<f64>, Vec<f64>)> {
+        let times = crate::lti::default_time_grid(&self.poles, num_points);
+        let values = crate::lti::analog_step_response_at(self, &times)?;
+        Ok((times, values))
+    }
+
+    /// Kontinuierliche Einheitssprungantwort $s(t)$ an den Zeitpunkten `times_s`.
+    pub fn step_response_at(&self, times_s: &[f64]) -> FilterResult<Vec<f64>> {
+        crate::lti::analog_step_response_at(self, times_s)
+    }
 }
 
 /// Digitale Übertragungsfunktion in ZPK-Form (Zeros, Poles, Gain) im $z$-Bereich.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "ZpkSerde", into = "ZpkSerde"))]
 pub struct DigitalZpk {
     /// Komplexe Nullstellen $z_i$ in der $z$-Ebene.
-    pub zeros: Vec<Complex64>,
+    zeros: Vec<Complex64>,
     /// Komplexe Polstellen $p_k$ in der $z$-Ebene.
-    pub poles: Vec<Complex64>,
+    poles: Vec<Complex64>,
     /// Reeller Verstärkungsfaktor $K$.
-    pub gain: f64,
+    gain: f64,
 }
 
 impl DigitalZpk {
@@ -133,6 +253,30 @@ impl DigitalZpk {
     pub fn new(zeros: Vec<Complex64>, poles: Vec<Complex64>, gain: f64) -> FilterResult<Self> {
         validate_zpk(&zeros, &poles, gain)?;
         Ok(Self { zeros, poles, gain })
+    }
+
+    /// Schreibgeschützte Sicht auf die Nullstellen $z_i$ in der $z$-Ebene.
+    #[inline]
+    pub fn zeros(&self) -> &[Complex64] {
+        &self.zeros
+    }
+
+    /// Schreibgeschützte Sicht auf die Polstellen $p_k$ in der $z$-Ebene.
+    #[inline]
+    pub fn poles(&self) -> &[Complex64] {
+        &self.poles
+    }
+
+    /// Reeller Verstärkungsfaktor $K$.
+    #[inline]
+    pub fn gain(&self) -> f64 {
+        self.gain
+    }
+
+    /// Zerlegt die Übertragungsfunktion in `(zeros, poles, gain)`.
+    #[inline]
+    pub fn into_parts(self) -> (Vec<Complex64>, Vec<Complex64>, f64) {
+        (self.zeros, self.poles, self.gain)
     }
 
     /// Gibt `true` zurück, wenn alle Pole strikt innerhalb des Einheitskreises ($|p_k| < 1$) liegen.
@@ -233,6 +377,24 @@ impl DigitalZpk {
         let omega = digital_freq_to_omega(freq_hz, sample_rate_hz)?;
         Ok(self.group_delay_samples(omega) / sample_rate_hz)
     }
+
+    /// Wertet den komplexen Frequenzgang $H(e^{j\omega})$ an einem Vektor normierter Kreisfrequenzen ($\text{rad/Sample}$) aus.
+    pub fn freqz(&self, omegas: &[f64]) -> Vec<Complex64> {
+        omegas.iter().map(|&w| self.freq_response(w)).collect()
+    }
+
+    /// Wertet den komplexen Frequenzgang $H(e^{j 2\pi f / f_s})$ an einem Vektor von Frequenzen ($\text{Hz}$) aus.
+    pub fn freqz_hz(&self, freqs_hz: &[f64], sample_rate_hz: f64) -> FilterResult<Vec<Complex64>> {
+        freqs_hz
+            .iter()
+            .map(|&f| self.freq_response_hz(f, sample_rate_hz))
+            .collect()
+    }
+
+    /// Wandelt diese digitale Übertragungsfunktion in [`crate::tf::DigitalTf`] um (`zpk2tf`).
+    pub fn to_tf(&self) -> FilterResult<crate::tf::DigitalTf> {
+        crate::tf::DigitalTf::from_zpk(self)
+    }
 }
 
 /// Entfernt $2\pi$-Sprünge in einer Phasenkurve (Radiant) durch kumulatives Unwrapping.
@@ -259,9 +421,9 @@ pub fn log_freq_grid(f_start_hz: f64, f_end_hz: f64, num_points: usize) -> Filte
         });
     }
     if num_points < 2 {
-        return Err(FilterError::SignalTooShort {
-            len: num_points,
-            min_len: 2,
+        return Err(FilterError::InvalidGridSize {
+            count: num_points,
+            min: 2,
         });
     }
 
@@ -328,6 +490,9 @@ fn eval_zpk_ratio(
     for i in 0..pairs {
         acc *= (point - zeros[i]) / (point - poles[i]);
     }
+    for &z in &zeros[pairs..] {
+        acc *= point - z;
+    }
     for &p in &poles[pairs..] {
         acc /= point - p;
     }
@@ -350,9 +515,61 @@ pub(crate) fn digital_freq_to_omega(freq_hz: f64, sample_rate_hz: f64) -> Filter
     Ok(TAU * freq_hz / sample_rate_hz)
 }
 
+/// Zerlegt eine reelle Wurzelmenge in konjugiert-komplexe Paare (nur positive
+/// Imaginärteile) und reelle Wurzeln.
+///
+/// Gibt [`FilterError::InvalidCoefficients`] zurück, falls komplexe Wurzeln nicht
+/// paarweise konjugiert vorliegen.
+pub(crate) fn split_conjugate_pairs(
+    roots: &[Complex64],
+) -> FilterResult<(Vec<Complex64>, Vec<f64>)> {
+    let mut reals = Vec::new();
+    let mut pos = Vec::new();
+    let mut neg = Vec::new();
+
+    for &r in roots {
+        let tol = 1e-12 * (1.0 + r.re.abs());
+        if r.im.abs() <= tol {
+            reals.push(r.re);
+        } else if r.im > 0.0 {
+            pos.push(r);
+        } else {
+            neg.push(r);
+        }
+    }
+
+    if pos.len() != neg.len() {
+        return Err(FilterError::InvalidCoefficients {
+            context: "nicht-konjugierte komplexe Wurzeln",
+        });
+    }
+
+    let cmp = |a: &Complex64, b: &Complex64| {
+        a.re.total_cmp(&b.re)
+            .then_with(|| a.im.abs().total_cmp(&b.im.abs()))
+    };
+    pos.sort_by(cmp);
+    neg.sort_by(cmp);
+
+    let mut pairs = Vec::with_capacity(pos.len());
+    for (p, n) in pos.into_iter().zip(neg) {
+        if (p - n.conj()).norm() > 1e-6 * (1.0 + p.norm()) {
+            return Err(FilterError::InvalidCoefficients {
+                context: "nicht-konjugierte komplexe Wurzeln",
+            });
+        }
+        pairs.push(Complex64::new(0.5 * (p.re + n.re), 0.5 * (p.im - n.im)));
+    }
+
+    Ok((pairs, reals))
+}
+
+/// Rechnet einen linearen Betrag in Dezibel ($20 \log_{10}(\text{mag})$) um.
+///
+/// Nicht-positive Werte werden als `-inf` (`f64::NEG_INFINITY`) abgebildet.
 #[inline]
-fn mag_to_db(mag: f64) -> f64 {
-    if mag == 0.0 {
+pub fn mag_to_db(mag: f64) -> f64 {
+    if mag <= 0.0 {
         f64::NEG_INFINITY
     } else {
         20.0 * mag.log10()
@@ -493,5 +710,19 @@ mod tests {
         for w in grid.windows(2) {
             assert!(w[1] > w[0]);
         }
+        assert_eq!(
+            log_freq_grid(20.0, 20_000.0, 1),
+            Err(FilterError::InvalidGridSize { count: 1, min: 2 })
+        );
+    }
+
+    #[test]
+    fn eval_zpk_ratio_multiplies_excess_zeros() {
+        let z = [Complex64::new(1.0, 0.0), Complex64::new(-1.0, 0.0)];
+        let p = [Complex64::new(0.5, 0.0)];
+        let s = Complex64::new(2.0, 1.0);
+        let got = eval_zpk_ratio(s, &z, &p, 3.0);
+        let expected = 3.0 * (s - z[0]) * (s - z[1]) / (s - p[0]);
+        assert_abs_diff_eq!((got - expected).norm(), 0.0, epsilon = 1e-14);
     }
 }

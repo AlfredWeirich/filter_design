@@ -10,12 +10,13 @@ Cargo-Workspace für Entwurf, Analyse, Simulation und nichtlineare Optimierung *
 
 ---
 
-## Die zwei Crates
+## Die drei Crates
 
 | Crate (crates.io) | Pfad | Inhalt & Default-Features | README |
 | :--- | :--- | :--- | :--- |
-| **`filter_design`** | `crates/filter-design` | Analoge ZPK-Prototypen (6 Familien), `*ord`-Ordnungsschätzung, Frequenztransformationen, digitale IIR (`SosFilter`, `StreamingSos`, `filtfilt`), linearphasige FIR (`FirFilter`, `FirWindow`, `kaiserord`, `StreamingFir`), `log_freq_grid`. Optional (`features = ["fitting"]`): Brent-Extremwertsuche & parametrisches EQ-Fitting. | [crates/filter-design/README.md](crates/filter-design/README.md) |
-| **`filter_design_lsp`** | `crates/filter-design-lsp` | Passive LC-Abzweigsynthese (Darlington/Fujisawa, T/Pi, E6..E96, Verluste), Lautsprecher-Treibermodelle, Zobel/L-Pad, 2-/3-Wege-Weichensimulation (AC & FFT-Zeitbereich), automatische Schaltbilder (ASCII/SVG/`RawImage`) und `chifit`-Optimierung (`default = ["fitting"]`). Re-exportiert die benötigten Typen aus `filter_design`. | [crates/filter-design-lsp/README.md](crates/filter-design-lsp/README.md) |
+| **`filter_design`** | `crates/filter-design` | Analoge ZPK-Prototypen (6 Familien), `*ord` inkl. `besselord`, `TF`/`ZPK`/`SOS`-Konverter, `freqs`/`freqz`/Impuls-/Sprungantworten, RBJ-Cookbook & `iirnotch`/`iirpeak`/`iircomb`, digitale IIR (`SosFilter`, `SosPairing`, `StreamingSos` `f64`/`f32`, `filtfilt` inkl. `PadType` & `Gust`), linearphasige & optimale FIR (`FirFilter`, `FirSymmetry`, 10 Fenster, `kaiserord`, `firls`, `remez`, `remezord`, `minimum_phase`, `freqz_fft`, `StreamingFir` `f64`/`f32`, `FirConvolver`), Multirate (`PolyphaseFir`, `upfirdn`, `resample_poly`, `decimate_*`), `no_std` + `alloc` (`default = ["std"]`), optionales `serde`. Optional (`features = ["fitting"]`): Brent-Extremwertsuche & parametrisches EQ-Fitting v2 (unbegrenzt, gemischte Topologien). | [crates/filter-design/README.md](crates/filter-design/README.md) |
+| **`filter_design_lsp`** | `crates/filter-design-lsp` | Passive LC-Abzweigsynthese (Darlington/Fujisawa, geradzahlige Cauer/Chebyshev-II Typ B/C, T/Pi, `PiSection`/`pi_chain`/`cascade_coupled`, Saug-/Sperrkreise, Baffle-Step, Bridged-T-Allpass, E6..E96 inkl. `C1 \|\| C2`, Verluste inkl. `with_inductor_losses_scaled`), `.frd`/`.zma`-I/O inkl. Minimalphasen-Rekonstruktion, Lautsprecher-Treibermodelle (Leach, `EddyLr2`, Bassreflex), Zobel/L-Pad, 2-/3-Wege-Weichensimulation (elektrisch & akustisch inkl. Abstrahlwinkel/Reverse-Null, Monte-Carlo-Toleranzanalyse, FFT-Zeitbereich mit Bluestein-FFT), LTspice-/ngspice-`.cir`-Export (`to_spice_netlist`), automatische Schaltbilder (ASCII/SVG/`RawImage`, Feature `schematic`) und `chifit`-Optimierung (5-/6-/7-Parameter-`.zma`-Fit, unbegrenzter & akustischer Weichen-Optimierer, diskretes E-Reihen-Polishing, `default = ["fitting", "schematic"]`). Re-exportiert die benötigten Typen aus `filter_design`. | [crates/filter-design-lsp/README.md](crates/filter-design-lsp/README.md) |
+| **`filter_design_measure`** | `crates/filter-design-measure` | Akustische & elektrische Messtechnik (`default = []`): Farina-Log-Sweep inkl. inversem Filter & THD/$k_2$/$k_3$, MLS (`4..=20`, FHT), weißes/rosa Rauschen, Welch-$H_1(f)$ & Kohärenz, quasi-reflexionsfreies Gating, Bruchteil-Oktav-Glättung, Shunt-Impedanz → `.zma`, WAV-I/O, `.cal`-Kompensation, Loopback-Latenzkalibrierung, optionales `cpal`-Backend (`audio`) und direkte `filter_design_lsp`-Integration (`fitting`). | [crates/filter-design-measure/README.md](crates/filter-design-measure/README.md) |
 
 ---
 
@@ -24,13 +25,16 @@ Cargo-Workspace für Entwurf, Analyse, Simulation und nichtlineare Optimierung *
 ```toml
 [dependencies]
 # Nur digitales & analoges Filterdesign (schlank, ohne chifit):
-filter_design = "0.3"
+filter_design = "0.4"
 
 # Digitales Filterdesign inkl. EQ-Fitting & Brent-Extremwertsuche:
-# filter_design = { version = "0.3", features = ["fitting"] }
+# filter_design = { version = "0.4", features = ["fitting"] }
 
 # Passive LC-Filter, Schaltbilder & 2-/3-Wege-Lautsprecherweichen (inkl. chifit):
-filter_design_lsp = "0.2"
+filter_design_lsp = "0.3"
+
+# Akustische & elektrische Messtechnik (optional mit Soundkarten-I/O via `audio`):
+# filter_design_measure = { version = "0.1", features = ["audio", "fitting"] }
 ```
 
 ---

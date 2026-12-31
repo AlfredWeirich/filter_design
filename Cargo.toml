@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/filter-design",
     "crates/filter-design-lsp",
+    "crates/filter-design-measure",
 ]
 
 [workspace.package]
@@ -14,10 +15,14 @@ repository = "https://github.com/AlfredWeirich/filter_design"
 
 [workspace.dependencies]
 num-complex = "0.4"
+num-traits = { version = "0.2", default-features = false }
 thiserror = "2.0"
+serde = { version = "1.0", default-features = false }
 chifit = "0.3.4"
+levenberg-marquardt = "0.14"
 approx = "0.5"
 cartesius = "0.3.10"
+cpal = "0.15"
 
 [profile.test]
 opt-level = 2

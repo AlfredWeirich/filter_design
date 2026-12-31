@@ -3,14 +3,18 @@
 //!
 //! Modell: $Z(j\omega) = R_e + j\omega L_e + \left(\frac{1}{R_{\text{es}}} + j\omega C_{\text{mes}} + \frac{1}{j\omega L_{\text{ces}}}\right)^{-1}$.
 
-use core::f64::consts::TAU;
+use core::f64::consts::{FRAC_PI_2, TAU};
 use chifit::nalgebra::SVector;
 use chifit::FitModel;
 use num_complex::Complex64;
 
-use crate::error::{FilterError, FilterResult};
+use filter_design::FilterError;
+
+use crate::error::{LspError, LspResult};
 use crate::fit::run_weighted_lm;
-use crate::lc::{DriverResonance, SpeakerDriverLoad};
+use crate::io::ZmaCurve;
+pub use crate::io::ImpedanceMeasurement;
+use crate::lc::{DriverResonance, SpeakerDriverLoad, VoiceCoilHfModel};
 
 /// Messkanal einer komplexen Impedanz: Real- oder Imaginärteil bei Kreisfrequenz $\omega$ ($\text{rad/s}$).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,13 +25,50 @@ pub enum ImpedanceChannel {
     Imag(f64),
 }
 
-/// Gemessene komplexe Impedanz bei einer Frequenz.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ImpedanceMeasurement {
-    /// Messfrequenz in $\text{Hz}$.
-    pub freq_hz: f64,
-    /// Komplexe Impedanz in $\Omega$.
-    pub z: Complex64,
+/// Auswahl des Hochfrequenz-Schwingspulenmodells für den Impedanzfit.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DriverHfFitKind {
+    /// 5 Parameter: `[R_e, L_e, R_es, L_ces, C_mes]`.
+    Simple,
+    /// 6 Parameter (Leach-Semi-Induktivität): `[R_e, K_e, n_e, R_es, L_ces, C_mes]`.
+    Leach,
+    /// 7 Parameter (kausales Wirbelstromnetzwerk $L_2 \parallel R_2$): `[R_e, L_e, R_es, L_ces, C_mes, L_2, R_2]`.
+    EddyLr2,
+}
+
+/// Ergebnis eines erweiterten 5-, 6- oder 7-Parameter-Treiber-Impedanzfits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExtendedDriverFitResult {
+    /// Identifiziertes Treibermodell inkl. [`VoiceCoilHfModel`].
+    pub driver: SpeakerDriverLoad,
+    /// Verwendete HF-Modellklasse.
+    pub model_kind: DriverHfFitKind,
+    /// Namen der gefitteten Parameter in derselben Reihenfolge wie `param_values`.
+    pub param_names: Vec<&'static str>,
+    /// Optimierte Parameterwerte in SI-Einheiten.
+    pub param_values: Vec<f64>,
+    /// $1\sigma$-Standardfehler der Parameter in SI-Einheiten.
+    pub std_errors: Vec<f64>,
+    /// Relative $1\sigma$-Fehler.
+    pub rel_std_errors: Vec<f64>,
+    /// Reduziertes $\chi^2_\nu$.
+    pub reduced_chi_squared: f64,
+    /// Freiheitsgrade.
+    pub dof: usize,
+    /// `true`, wenn der Solver regulär konvergiert ist.
+    pub converged: bool,
+    /// Anzahl der Modellauswertungen.
+    pub evaluations: usize,
+}
+
+impl ExtendedDriverFitResult {
+    /// Mechanische Resonanzfrequenz $f_s = 1 / (2\pi\sqrt{L_{\text{ces}} C_{\text{mes}}})$ in $\text{Hz}$.
+    pub fn resonance_frequency_hz(&self) -> Option<f64> {
+        self.driver
+            .resonance
+            .map(|r| 1.0 / (TAU * (r.l_ces_henry * r.c_mes_farad).sqrt()))
+    }
 }
 
 /// Konfiguration des Treiber-Impedanzfits.
@@ -92,6 +133,21 @@ impl DriverFitResult {
     }
 }
 
+fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        let e = (-x).exp();
+        1.0 / (1.0 + e)
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}
+
+fn logit(p: f64) -> f64 {
+    let c = p.clamp(1e-6, 1.0 - 1e-6);
+    (c / (1.0 - c)).ln()
+}
+
 fn driver_from_log_params(theta: &[f64]) -> SpeakerDriverLoad {
     SpeakerDriverLoad {
         re_ohm: theta[0].exp(),
@@ -101,6 +157,43 @@ fn driver_from_log_params(theta: &[f64]) -> SpeakerDriverLoad {
             l_ces_henry: theta[3].exp(),
             c_mes_farad: theta[4].exp(),
         }),
+        hf_model: VoiceCoilHfModel::Simple,
+        bass_reflex: None,
+    }
+}
+
+fn leach_driver_from_params(theta: &[f64]) -> SpeakerDriverLoad {
+    let n_e = sigmoid(theta[2]).clamp(1e-4, 1.0 - 1e-4);
+    SpeakerDriverLoad {
+        re_ohm: theta[0].exp(),
+        le_henry: 0.0,
+        resonance: Some(DriverResonance {
+            r_es_ohm: theta[3].exp(),
+            l_ces_henry: theta[4].exp(),
+            c_mes_farad: theta[5].exp(),
+        }),
+        hf_model: VoiceCoilHfModel::Leach {
+            k_e: theta[1].exp(),
+            n_e,
+        },
+        bass_reflex: None,
+    }
+}
+
+fn eddy_driver_from_params(theta: &[f64]) -> SpeakerDriverLoad {
+    SpeakerDriverLoad {
+        re_ohm: theta[0].exp(),
+        le_henry: theta[1].exp(),
+        resonance: Some(DriverResonance {
+            r_es_ohm: theta[2].exp(),
+            l_ces_henry: theta[3].exp(),
+            c_mes_farad: theta[4].exp(),
+        }),
+        hf_model: VoiceCoilHfModel::EddyLr2 {
+            l2_henry: theta[5].exp(),
+            r2_ohm: theta[6].exp(),
+        },
+        bass_reflex: None,
     }
 }
 
@@ -117,19 +210,46 @@ impl FitModel<ImpedanceChannel, 5> for DriverModel {
     }
 }
 
-fn validate_measurements(meas: &[ImpedanceMeasurement], min_len: usize) -> FilterResult<()> {
+/// 6-Parameter-Leach-Modell: `[ln R_e, ln K_e, logit n_e, ln R_es, ln L_ces, ln C_mes]`.
+struct LeachDriverModel;
+
+impl FitModel<ImpedanceChannel, 6> for LeachDriverModel {
+    fn eval(&self, x: &ImpedanceChannel, p: &SVector<f64, 6>) -> f64 {
+        let driver = leach_driver_from_params(p.as_slice());
+        match *x {
+            ImpedanceChannel::Real(w) => driver.impedance(w).re,
+            ImpedanceChannel::Imag(w) => driver.impedance(w).im,
+        }
+    }
+}
+
+/// 7-Parameter-Wirbelstrommodell: `[ln R_e, ln L_e, ln R_es, ln L_ces, ln C_mes, ln L_2, ln R_2]`.
+struct EddyDriverModel;
+
+impl FitModel<ImpedanceChannel, 7> for EddyDriverModel {
+    fn eval(&self, x: &ImpedanceChannel, p: &SVector<f64, 7>) -> f64 {
+        let driver = eddy_driver_from_params(p.as_slice());
+        match *x {
+            ImpedanceChannel::Real(w) => driver.impedance(w).re,
+            ImpedanceChannel::Imag(w) => driver.impedance(w).im,
+        }
+    }
+}
+
+fn validate_measurements(meas: &[ImpedanceMeasurement], min_len: usize) -> LspResult<()> {
     if meas.len() < min_len {
         return Err(FilterError::SignalTooShort {
             len: meas.len(),
             min_len,
-        });
+        }
+        .into());
     }
     for m in meas {
         if !m.freq_hz.is_finite() || m.freq_hz <= 0.0 {
-            return Err(FilterError::InvalidAnalogFrequency(m.freq_hz));
+            return Err(FilterError::InvalidAnalogFrequency(m.freq_hz).into());
         }
         if !m.z.re.is_finite() || !m.z.im.is_finite() {
-            return Err(FilterError::InvalidComponentValue {
+            return Err(LspError::InvalidComponentValue {
                 name: "z_meas",
                 value: m.z.norm(),
             });
@@ -146,7 +266,7 @@ fn validate_measurements(meas: &[ImpedanceMeasurement], min_len: usize) -> Filte
 /// * $Q_{ms}$: Halbwertsbreite der Resonanzüberhöhung.
 pub fn guess_driver_from_measurement(
     meas: &[ImpedanceMeasurement],
-) -> FilterResult<SpeakerDriverLoad> {
+) -> LspResult<SpeakerDriverLoad> {
     validate_measurements(meas, 8)?;
 
     let re = meas
@@ -157,11 +277,11 @@ pub fn guess_driver_from_measurement(
     let peak = meas
         .iter()
         .max_by(|a, b| a.z.re.total_cmp(&b.z.re))
-        .ok_or(FilterError::SignalTooShort { len: 0, min_len: 8 })?;
+        .ok_or_else(|| LspError::from(FilterError::SignalTooShort { len: 0, min_len: 8 }))?;
     let hf = meas
         .iter()
         .max_by(|a, b| a.freq_hz.total_cmp(&b.freq_hz))
-        .ok_or(FilterError::SignalTooShort { len: 0, min_len: 8 })?;
+        .ok_or_else(|| LspError::from(FilterError::SignalTooShort { len: 0, min_len: 8 }))?;
 
     let fs = peak.freq_hz;
     let le = (hf.z.im / (TAU * hf.freq_hz)).max(1e-6);
@@ -219,16 +339,16 @@ pub fn fit_driver_impedance(
     meas: &[ImpedanceMeasurement],
     initial: &SpeakerDriverLoad,
     config: DriverFitConfig,
-) -> FilterResult<DriverFitResult> {
+) -> LspResult<DriverFitResult> {
     validate_measurements(meas, 4)?;
     if !config.rel_sigma.is_finite() || config.rel_sigma <= 0.0 {
-        return Err(FilterError::InvalidComponentValue {
+        return Err(LspError::InvalidComponentValue {
             name: "rel_sigma",
             value: config.rel_sigma,
         });
     }
     let res = initial.resonance.ok_or_else(|| {
-        FilterError::OptimizationFailed("Startwert benötigt eine mechanische Resonanz".into())
+        LspError::OptimizationFailed("Startwert benötigt eine mechanische Resonanz".into())
     })?;
     let le0 = initial.le_henry.max(1e-9);
     let theta0 = [
@@ -255,7 +375,7 @@ pub fn fit_driver_impedance(
 
     let out = run_weighted_lm::<_, _, 5>(DriverModel, x, y, sigma, &theta0, config.patience)?;
     let (Some(std_theta), Some(chi2)) = (out.std_errors.as_ref(), out.reduced_chi_squared) else {
-        return Err(FilterError::OptimizationFailed(
+        return Err(LspError::OptimizationFailed(
             "Fit-Statistik nicht berechenbar (singuläre Normalmatrix)".into(),
         ));
     };
@@ -284,6 +404,286 @@ pub fn fit_driver_impedance(
         converged: out.converged,
         evaluations: out.evaluations,
     })
+}
+
+/// Schätzt robuste Startwerte für eine beliebige [`DriverHfFitKind`]-Modellklasse.
+pub fn guess_driver_model_from_measurement(
+    meas: &[ImpedanceMeasurement],
+    kind: DriverHfFitKind,
+) -> LspResult<SpeakerDriverLoad> {
+    let base = guess_driver_from_measurement(meas)?;
+    match kind {
+        DriverHfFitKind::Simple => Ok(base),
+        DriverHfFitKind::Leach => {
+            let hf = meas
+                .iter()
+                .max_by(|a, b| a.freq_hz.total_cmp(&b.freq_hz))
+                .ok_or_else(|| LspError::from(FilterError::SignalTooShort { len: 0, min_len: 8 }))?;
+            let z_diff = hf.z - Complex64::new(base.re_ohm, 0.0);
+            let n_e0 = if z_diff.re > 0.0 && z_diff.im > 0.0 {
+                (z_diff.im.atan2(z_diff.re) / FRAC_PI_2).clamp(0.25, 0.92)
+            } else {
+                0.7
+            };
+            let w_hi = TAU * hf.freq_hz;
+            let k_e0 = (z_diff.norm() / w_hi.powf(n_e0)).max(1e-7);
+            base.with_leach(k_e0, n_e0)
+        }
+        DriverHfFitKind::EddyLr2 => {
+            let hf = meas
+                .iter()
+                .max_by(|a, b| a.freq_hz.total_cmp(&b.freq_hz))
+                .ok_or_else(|| LspError::from(FilterError::SignalTooShort { len: 0, min_len: 8 }))?;
+            let le_hi = (hf.z.im / (TAU * hf.freq_hz)).max(1e-6);
+            let target_mid = 0.1 * hf.freq_hz;
+            let mid = meas
+                .iter()
+                .min_by(|a, b| {
+                    (a.freq_hz - target_mid)
+                        .abs()
+                        .total_cmp(&(b.freq_hz - target_mid).abs())
+                })
+                .unwrap_or(hf);
+            let le_mid = (mid.z.im / (TAU * mid.freq_hz)).max(le_hi);
+            let l_e0 = (0.85 * le_hi).max(1e-6);
+            let l_20 = (le_mid - l_e0).max(0.5 * l_e0).max(1e-5);
+            let r_20 = (hf.z.re - base.re_ohm).clamp(0.5 * base.re_ohm, 20.0 * base.re_ohm);
+            SpeakerDriverLoad::new(base.re_ohm, l_e0, base.resonance)?.with_eddy_lr2(l_20, r_20)
+        }
+    }
+}
+
+fn build_impedance_channels(
+    meas: &[ImpedanceMeasurement],
+    rel_sigma: f64,
+) -> (Vec<ImpedanceChannel>, Vec<f64>, Vec<f64>) {
+    let mut x = Vec::with_capacity(2 * meas.len());
+    let mut y = Vec::with_capacity(2 * meas.len());
+    let mut sigma = Vec::with_capacity(2 * meas.len());
+    for m in meas {
+        let w = TAU * m.freq_hz;
+        let s = (rel_sigma * m.z.norm()).max(1e-12);
+        x.push(ImpedanceChannel::Real(w));
+        y.push(m.z.re);
+        sigma.push(s);
+        x.push(ImpedanceChannel::Imag(w));
+        y.push(m.z.im);
+        sigma.push(s);
+    }
+    (x, y, sigma)
+}
+
+/// Identifiziert ein 5-, 6- (`Leach`) oder 7-Parameter-Treibermodell (`EddyLr2`) aus komplexen
+/// Impedanzmessungen.
+pub fn fit_driver_impedance_model(
+    meas: &[ImpedanceMeasurement],
+    initial: &SpeakerDriverLoad,
+    kind: DriverHfFitKind,
+    config: DriverFitConfig,
+) -> LspResult<ExtendedDriverFitResult> {
+    let min_len = match kind {
+        DriverHfFitKind::Simple => 4,
+        DriverHfFitKind::Leach => 4,
+        DriverHfFitKind::EddyLr2 => 5,
+    };
+    validate_measurements(meas, min_len)?;
+    if !config.rel_sigma.is_finite() || config.rel_sigma <= 0.0 {
+        return Err(LspError::InvalidComponentValue {
+            name: "rel_sigma",
+            value: config.rel_sigma,
+        });
+    }
+    let res = initial.resonance.ok_or_else(|| {
+        LspError::OptimizationFailed("Startwert benötigt eine mechanische Resonanz".into())
+    })?;
+    let (x, y, sigma) = build_impedance_channels(meas, config.rel_sigma);
+
+    match kind {
+        DriverHfFitKind::Simple => {
+            let le0 = initial.le_henry.max(1e-9);
+            let theta0 = [
+                initial.re_ohm.ln(),
+                le0.ln(),
+                res.r_es_ohm.ln(),
+                res.l_ces_henry.ln(),
+                res.c_mes_farad.ln(),
+            ];
+            let out =
+                run_weighted_lm::<_, _, 5>(DriverModel, x, y, sigma, &theta0, config.patience)?;
+            let (Some(std_theta), Some(chi2)) =
+                (out.std_errors.as_ref(), out.reduced_chi_squared)
+            else {
+                return Err(LspError::OptimizationFailed(
+                    "Fit-Statistik nicht berechenbar (singuläre Normalmatrix)".into(),
+                ));
+            };
+            let driver = driver_from_log_params(&out.params);
+            let r = driver.resonance.unwrap_or(res);
+            let vals = vec![
+                driver.re_ohm,
+                driver.le_henry,
+                r.r_es_ohm,
+                r.l_ces_henry,
+                r.c_mes_farad,
+            ];
+            let std_errors = vals.iter().zip(std_theta).map(|(&v, &st)| v * st).collect();
+            Ok(ExtendedDriverFitResult {
+                driver,
+                model_kind: kind,
+                param_names: vec!["R_e", "L_e", "R_es", "L_ces", "C_mes"],
+                param_values: vals,
+                std_errors,
+                rel_std_errors: std_theta.clone(),
+                reduced_chi_squared: chi2,
+                dof: out.dof,
+                converged: out.converged,
+                evaluations: out.evaluations,
+            })
+        }
+        DriverHfFitKind::Leach => {
+            let (k_e0, n_e0) = match initial.hf_model {
+                VoiceCoilHfModel::Leach { k_e, n_e } => (k_e.max(1e-7), n_e.clamp(0.05, 0.99)),
+                _ => (initial.le_henry.max(1e-4) * 10.0, 0.7),
+            };
+            let theta0 = [
+                initial.re_ohm.ln(),
+                k_e0.ln(),
+                logit(n_e0),
+                res.r_es_ohm.ln(),
+                res.l_ces_henry.ln(),
+                res.c_mes_farad.ln(),
+            ];
+            let out = run_weighted_lm::<_, _, 6>(
+                LeachDriverModel,
+                x,
+                y,
+                sigma,
+                &theta0,
+                config.patience,
+            )?;
+            let (Some(std_theta), Some(chi2)) =
+                (out.std_errors.as_ref(), out.reduced_chi_squared)
+            else {
+                return Err(LspError::OptimizationFailed(
+                    "Fit-Statistik nicht berechenbar (singuläre Normalmatrix)".into(),
+                ));
+            };
+            let driver = leach_driver_from_params(&out.params);
+            let r = driver.resonance.unwrap_or(res);
+            let (k_e, n_e) = match driver.hf_model {
+                VoiceCoilHfModel::Leach { k_e, n_e } => (k_e, n_e),
+                _ => (k_e0, n_e0),
+            };
+            let vals = vec![
+                driver.re_ohm,
+                k_e,
+                n_e,
+                r.r_es_ohm,
+                r.l_ces_henry,
+                r.c_mes_farad,
+            ];
+            let std_errors = vec![
+                driver.re_ohm * std_theta[0],
+                k_e * std_theta[1],
+                n_e * (1.0 - n_e) * std_theta[2],
+                r.r_es_ohm * std_theta[3],
+                r.l_ces_henry * std_theta[4],
+                r.c_mes_farad * std_theta[5],
+            ];
+            let rel_std_errors = vec![
+                std_theta[0],
+                std_theta[1],
+                (1.0 - n_e) * std_theta[2],
+                std_theta[3],
+                std_theta[4],
+                std_theta[5],
+            ];
+            Ok(ExtendedDriverFitResult {
+                driver,
+                model_kind: kind,
+                param_names: vec!["R_e", "K_e", "n_e", "R_es", "L_ces", "C_mes"],
+                param_values: vals,
+                std_errors,
+                rel_std_errors,
+                reduced_chi_squared: chi2,
+                dof: out.dof,
+                converged: out.converged,
+                evaluations: out.evaluations,
+            })
+        }
+        DriverHfFitKind::EddyLr2 => {
+            let le0 = initial.le_henry.max(1e-9);
+            let (l20, r20) = match initial.hf_model {
+                VoiceCoilHfModel::EddyLr2 { l2_henry, r2_ohm } => {
+                    (l2_henry.max(1e-9), r2_ohm.max(1e-3))
+                }
+                _ => (le0.max(1e-5), initial.re_ohm.max(1.0)),
+            };
+            let theta0 = [
+                initial.re_ohm.ln(),
+                le0.ln(),
+                res.r_es_ohm.ln(),
+                res.l_ces_henry.ln(),
+                res.c_mes_farad.ln(),
+                l20.ln(),
+                r20.ln(),
+            ];
+            let out = run_weighted_lm::<_, _, 7>(
+                EddyDriverModel,
+                x,
+                y,
+                sigma,
+                &theta0,
+                config.patience,
+            )?;
+            let (Some(std_theta), Some(chi2)) =
+                (out.std_errors.as_ref(), out.reduced_chi_squared)
+            else {
+                return Err(LspError::OptimizationFailed(
+                    "Fit-Statistik nicht berechenbar (singuläre Normalmatrix)".into(),
+                ));
+            };
+            let driver = eddy_driver_from_params(&out.params);
+            let r = driver.resonance.unwrap_or(res);
+            let (l2, r2) = match driver.hf_model {
+                VoiceCoilHfModel::EddyLr2 { l2_henry, r2_ohm } => (l2_henry, r2_ohm),
+                _ => (l20, r20),
+            };
+            let vals = vec![
+                driver.re_ohm,
+                driver.le_henry,
+                r.r_es_ohm,
+                r.l_ces_henry,
+                r.c_mes_farad,
+                l2,
+                r2,
+            ];
+            let std_errors = vals.iter().zip(std_theta).map(|(&v, &st)| v * st).collect();
+            Ok(ExtendedDriverFitResult {
+                driver,
+                model_kind: kind,
+                param_names: vec!["R_e", "L_e", "R_es", "L_ces", "C_mes", "L_2", "R_2"],
+                param_values: vals,
+                std_errors,
+                rel_std_errors: std_theta.clone(),
+                reduced_chi_squared: chi2,
+                dof: out.dof,
+                converged: out.converged,
+                evaluations: out.evaluations,
+            })
+        }
+    }
+}
+
+/// Führt Startwertschätzung und Treiber-Impedanzfit direkt auf einer `.zma`-Kurve aus.
+pub fn fit_driver_zma(
+    zma: &ZmaCurve,
+    kind: DriverHfFitKind,
+    config: DriverFitConfig,
+) -> LspResult<ExtendedDriverFitResult> {
+    let meas = zma.to_measurements();
+    let guess = guess_driver_model_from_measurement(&meas, kind)?;
+    fit_driver_impedance_model(&meas, &guess, kind, config)
 }
 
 /// Ergebnis des Zobel-Tunings.
@@ -334,22 +734,24 @@ pub fn tune_zobel(
     f_hi_hz: f64,
     num_points: usize,
     r_target_ohm: Option<f64>,
-) -> FilterResult<ZobelFitResult> {
+) -> LspResult<ZobelFitResult> {
     if !f_lo_hz.is_finite() || !f_hi_hz.is_finite() || f_lo_hz <= 0.0 || f_lo_hz >= f_hi_hz {
         return Err(FilterError::InvalidBandEdges {
             low_hz: f_lo_hz,
             high_hz: f_hi_hz,
-        });
+        }
+        .into());
     }
     if num_points < 4 {
         return Err(FilterError::SignalTooShort {
             len: num_points,
             min_len: 4,
-        });
+        }
+        .into());
     }
     let r_target = r_target_ohm.unwrap_or(driver.re_ohm);
     if !r_target.is_finite() || r_target <= 0.0 {
-        return Err(FilterError::InvalidComponentValue {
+        return Err(LspError::InvalidComponentValue {
             name: "r_target_ohm",
             value: r_target,
         });
@@ -490,5 +892,131 @@ mod tests {
         assert!(fit_driver_impedance(&meas[..2], &guess, DriverFitConfig::default()).is_err());
         let no_res = SpeakerDriverLoad::new(6.0, 1e-3, None).unwrap();
         assert!(fit_driver_impedance(&meas, &no_res, DriverFitConfig::default()).is_err());
+    }
+
+    #[test]
+    fn zma_fit_recovers_leach_and_eddy_lr2_with_chi2_near_one() {
+        let make_zma = |driver: &SpeakerDriverLoad, seed: u64| -> ZmaCurve {
+            let mut rng = Lcg(seed);
+            let meas: Vec<ImpedanceMeasurement> = (0..100)
+                .map(|i| {
+                    let f = 10.0 * 2_000.0_f64.powf(i as f64 / 99.0);
+                    let z = driver.impedance(TAU * f);
+                    let s = 0.015 * z.norm();
+                    ImpedanceMeasurement {
+                        freq_hz: f,
+                        z: Complex64::new(z.re + rng.normal() * s, z.im + rng.normal() * s),
+                    }
+                })
+                .collect();
+            let raw = ZmaCurve::from_measurements(&meas).unwrap();
+            ZmaCurve::parse_str(&raw.to_zma_string()).unwrap()
+        };
+
+        let res = DriverResonance::from_thiele_small(6.2, 42.0, 4.0, 0.40).unwrap();
+        let cfg = DriverFitConfig {
+            rel_sigma: 0.015,
+            patience: 300,
+        };
+
+        // 1) Leach-Semi-Induktivitäts-Tieftöner (6 Parameter).
+        let leach_true = SpeakerDriverLoad::new(6.2, 0.0, Some(res))
+            .unwrap()
+            .with_leach(0.012, 0.68)
+            .unwrap();
+        let leach_zma = make_zma(&leach_true, 20_260_501);
+        let leach_simple = fit_driver_zma(&leach_zma, DriverHfFitKind::Simple, cfg).unwrap();
+        assert!(
+            leach_simple.reduced_chi_squared > 5.0,
+            "Simple sollte auf Leach abweichen: chi2={}",
+            leach_simple.reduced_chi_squared
+        );
+        let leach_fit = fit_driver_zma(&leach_zma, DriverHfFitKind::Leach, cfg).unwrap();
+        assert!(leach_fit.converged);
+        assert!(
+            (0.6..1.5).contains(&leach_fit.reduced_chi_squared),
+            "Leach chi2={}",
+            leach_fit.reduced_chi_squared
+        );
+        let leach_truth = [
+            6.2,
+            0.012,
+            0.68,
+            res.r_es_ohm,
+            res.l_ces_henry,
+            res.c_mes_farad,
+        ];
+        for (k, (&got, &t)) in leach_fit.param_values.iter().zip(&leach_truth).enumerate() {
+            let dev = (got - t).abs() / leach_fit.std_errors[k];
+            assert!(
+                dev < 3.5,
+                "Leach param {} ({got:e} vs {t:e}): dev={dev:.2}σ",
+                leach_fit.param_names[k]
+            );
+        }
+
+        // 2) Wirbelstrom-Tieftöner L_e + L_2 || R_2 (7 Parameter).
+        let eddy_true = SpeakerDriverLoad::new(6.2, 0.45e-3, Some(res))
+            .unwrap()
+            .with_eddy_lr2(0.95e-3, 14.0)
+            .unwrap();
+        let eddy_zma = make_zma(&eddy_true, 20_260_502);
+        let eddy_simple = fit_driver_zma(&eddy_zma, DriverHfFitKind::Simple, cfg).unwrap();
+        assert!(
+            eddy_simple.reduced_chi_squared > 5.0,
+            "Simple sollte auf EddyLr2 abweichen: chi2={}",
+            eddy_simple.reduced_chi_squared
+        );
+        let eddy_fit = fit_driver_zma(&eddy_zma, DriverHfFitKind::EddyLr2, cfg).unwrap();
+        assert!(eddy_fit.converged);
+        assert!(
+            (0.6..1.5).contains(&eddy_fit.reduced_chi_squared),
+            "EddyLr2 chi2={}",
+            eddy_fit.reduced_chi_squared
+        );
+        let eddy_truth = [
+            6.2,
+            0.45e-3,
+            res.r_es_ohm,
+            res.l_ces_henry,
+            res.c_mes_farad,
+            0.95e-3,
+            14.0,
+        ];
+        for (k, (&got, &t)) in eddy_fit.param_values.iter().zip(&eddy_truth).enumerate() {
+            let dev = (got - t).abs() / eddy_fit.std_errors[k];
+            assert!(
+                dev < 3.5,
+                "EddyLr2 param {} ({got:e} vs {t:e}): dev={dev:.2}σ",
+                eddy_fit.param_names[k]
+            );
+        }
+
+        // 3) Zobel-Tuning auf Leach- (mathem. Minimax-Grenze ~12,6 % für 2-Element-RC bei R_e)
+        // und EddyLr2-Treibern.
+        let leach_hf = SpeakerDriverLoad::new(6.2, 0.0, None)
+            .unwrap()
+            .with_leach(0.012, 0.68)
+            .unwrap();
+        let eddy_hf = SpeakerDriverLoad::new(6.2, 0.45e-3, None)
+            .unwrap()
+            .with_eddy_lr2(0.95e-3, 14.0)
+            .unwrap();
+        let z_leach = tune_zobel(&leach_hf, 1_000.0, 20_000.0, 50, None).unwrap();
+        assert!(
+            z_leach.max_rel_dev_after < 0.20
+                && z_leach.max_rel_dev_after < 0.05 * z_leach.max_rel_dev_before,
+            "Leach-Zobel-Flachheit unzureichend: before={}, after={}",
+            z_leach.max_rel_dev_before,
+            z_leach.max_rel_dev_after
+        );
+        let z_eddy = tune_zobel(&eddy_hf, 1_000.0, 20_000.0, 50, None).unwrap();
+        assert!(
+            z_eddy.max_rel_dev_after < 0.15
+                && z_eddy.max_rel_dev_after < 0.02 * z_eddy.max_rel_dev_before,
+            "EddyLr2-Zobel-Flachheit unzureichend: before={}, after={}",
+            z_eddy.max_rel_dev_before,
+            z_eddy.max_rel_dev_after
+        );
     }
 }

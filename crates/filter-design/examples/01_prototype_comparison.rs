@@ -114,9 +114,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         // Evaluate magnitude, wrapped phase, and analytical group delay on the log grid.
         for &f in &freqs {
             // Clamp deep Cauer and Chebyshev II transmission zeros so chart axes remain readable.
-            let db = sos.magnitude_db_at(f, fs)?.clamp(-85.0, 5.0);
+            let db = sos.magnitude_db_hz(f, fs)?.clamp(-85.0, 5.0);
             mag_pts.push(PointData::new(f as f32, db as f32));
-            raw_phase_deg.push(sos.phase_deg_at(f, fs)?);
+            raw_phase_deg.push(sos.phase_deg_hz(f, fs)?);
 
             // Clamp group-delay spikes near sharp notches and convert seconds to milliseconds.
             let gd_ms = (1_000.0 * sos.group_delay_seconds(f, fs)?).clamp(-0.5, 4.0);
@@ -137,7 +137,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         // Simulate the unit step response via sample-by-sample causal streaming.
         // Normalizing by |H(0)| aligns even-order Chebyshev I and Elliptic responses at 1.0,
         // because their equiripple passband starts `ripple_db` (here -1 dB) below unity at DC.
-        let dc_gain = sos.magnitude_at(0.0, fs)?.max(1e-12);
+        let dc_gain = sos.magnitude_hz(0.0, fs)?.max(1e-12);
         let mut stream = sos.streaming();
         let mut step_pts = Vec::with_capacity(n_step);
         let mut y_max = 0.0_f64;
@@ -150,7 +150,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         // Report percentage overshoot and stopband gain one octave above cutoff (2 kHz).
         let overshoot_pct = ((y_max - 1.0).max(0.0)) * 100.0;
-        let att_2k = sos.magnitude_db_at(2_000.0, fs)?;
+        let att_2k = sos.magnitude_db_hz(2_000.0, fs)?;
         println!(
             "{name:<22} {:>7.3} ms {:>10.2} % {:>9.2} dB",
             max_gd_ms, overshoot_pct, att_2k

@@ -1,0 +1,35 @@
+[package]
+name = "filter_design_measure"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+documentation = "https://docs.rs/filter_design_measure"
+readme = "README.md"
+description = "Acoustic and impedance measurement DSP: Farina log-sweep, MLS (FHT), white/pink noise, H1/coherence, time gating, THD, WAV/.cal I/O, optional cpal audio backend, and direct .frd/.zma export."
+keywords = ["acoustics", "loudspeaker", "measurement", "audio", "dsp"]
+categories = ["science", "multimedia::audio", "simulation", "algorithms"]
+
+[dependencies]
+filter_design = { version = "0.4", path = "../filter-design" }
+filter_design_lsp = { version = "0.3", path = "../filter-design-lsp", default-features = false }
+num-complex.workspace = true
+thiserror.workspace = true
+serde = { workspace = true, optional = true, features = ["derive", "std"] }
+cpal = { workspace = true, optional = true }
+
+[features]
+default = []
+fitting = ["filter_design_lsp/fitting", "filter_design/fitting"]
+schematic = ["filter_design_lsp/schematic"]
+serde = ["dep:serde", "filter_design/serde"]
+audio = ["dep:cpal"]
+
+[dev-dependencies]
+approx.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs", "--html-in-header", "katex-header.html"]

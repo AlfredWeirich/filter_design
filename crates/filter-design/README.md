@@ -32,14 +32,17 @@ Entwurf, Analyse und Optimierung **analoger Filter** sowie **digitaler IIR- und 
 ## Features
 
 - **6 klassische Filterfamilien:** Butterworth, Chebyshev Typ I, Chebyshev Typ II (invers), Elliptisch (Cauer), Bessel-Thomson (`Cutoff3dB`, `GroupDelay`, `Phase`) und Linkwitz-Riley (`LR2`, `LR4`, `LR6`, `LR8`, …).
-- **Alle Frequenzbänder:** Tiefpass (`LP`), Hochpass (`HP`), Bandpass (`BP`), Bandsperre/Notch (`BS`) sowie Allpass 1. und 2. Ordnung.
-- **Automatische Ordnungsbestimmung (`*ord`):** `buttord`, `cheb1ord`, `cheb2ord`, `ellipord` für analoge und vorgewarpte digitale Toleranzmasken.
-- **Digitale IIR-Pipeline:** Skalierungsinvariante bilineare Transformation, `zpk2sos` mit Pol-Nullstellen-Paarung und Gain-Verteilung, `Biquad`, `SosFilter`, kausales Echtzeit-`StreamingSos` (*Direct Form II Transposed*) sowie allokationsarmes, nullphasiges `filtfilt` (`FiltfiltScratch`).
-- **Linearphasige digitale FIR-Filter (`digital::fir`):** Windowed-Sinc-Synthese (`FirFilter`) für `LP`, `HP`, `BP`, `BS` mit 6 Fenstern (`Rectangular`, `Hann`, `Hamming`, `Blackman`, `BlackmanHarris`, `Kaiser`), automatische Ordnungsabschätzung (`kaiserord`, `design_from_mask` mit strikter Bandkanten-Nachprüfung), Echtzeit-Ringpuffer (`StreamingFir`) sowie nullphasige Offline-Filterung (`filter_zero_phase`) ohne Betragsquadrierung `|H|²`.
+- **Alle Frequenzbänder:** Tiefpass (`LP`), Hochpass (`HP`), Bandpass (`BP`), Bandsperre/Notch (`BS`) sowie Allpass 1. und 2. Ordnung (`SosFilter::allpass_1st` / `allpass_2nd`).
+- **Automatische Ordnungsbestimmung (`*ord`):** `buttord`, `cheb1ord`, `cheb2ord`, `ellipord`, `besselord` (`OrderFamily::Bessel`) für analoge und vorgewarpte digitale Toleranzmasken.
+- **Vollständiges Repräsentations-Dreieck (`tf`, `zpk`, `sos`):** `AnalogTf`, `DigitalTf`, `zpk2tf`, `tf2zpk`, `analog_zpk2tf`, `analog_tf2zpk`, `tf2sos`, `tf2sos_with_pairing`, `sos2tf`, `sos2zpk` sowie Batch-`freqs` / `freqz` und kontinuierliche/diskrete Impuls- und Sprungantworten (`impulse_response`, `step_response`).
+- **Digitale IIR-Pipeline & Audio-Cookbook:** Skalierungsinvariante bilineare Transformation, `zpk2sos_with_pairing` (`SosPairing::{Nearest, KeepOdd, Minimal}` + kumulative $L_\infty$-Knotenskalierung), vollständiger `Biquad`-Baukasten (`peaking`, `low_shelf`, `high_shelf`, `allpass`, `lowpass_q`, `highpass_q`, `bandpass_skirt`, `bandpass_peak`, `iirnotch`, `iirpeak`), `iircomb` (`CombKind::{Notch, Peak}`), `SosFilter`, kausales Echtzeit-`StreamingSos` (*Direct Form II Transposed*) sowie nullphasiges `filtfilt` (`FiltfiltConfig`, `PadType::{Odd, Even, Constant, None}`, Gustafsson `FiltfiltMethod::Gust`).
+- **Linearphasige & optimale digitale FIR-Filter (`digital::fir`, `digital::fir_opt`):** Windowed-Sinc-Synthese (`FirFilter`) für `LP`, `HP`, `BP`, `BS` mit 10 Fenstern (`Rectangular`, `Hann`, `Hamming`, `Blackman`, `BlackmanHarris`, `Kaiser`, `Tukey`, `FlatTop`, `Gaussian`, `DolphChebyshev`), gecachter `FirSymmetry` (`Symmetric`, `Antisymmetric`, `General`), `kaiserord`, `design_from_mask`, gewichtetes Least-Squares (`firls`, Typ I–IV), Parks-McClellan/Remez (`remez`, `remezord`, `design_remez_from_mask`, Hilbert, Differenzierer), homomorphe Minimalphasen-Transformation (`minimum_phase`, `to_minimum_phase`), FFT-Batch-`freqz_fft`, branchloses `StreamingFir` mit Symmetriefaltung, allokationsfreies `filter_causal_into` / `filter_zero_phase_with_scratch` sowie Overlap-Save-FFT-Falter (`FirConvolver`).
+- **Multirate-DSP & `f32`-Echtzeit-Streaming (`digital::multirate`, `StreamingSos`, `StreamingFir`):** Doppelt gespiegelte, allokationsfreie `PolyphaseFir`-Engine (`1/M`, `L`, `L/M`) sowie `upfirdn`, `resample_poly`, `resample_poly_with_fir`, `decimate_fir` und `decimate_zero_phase_iir`; `process_sample_f32` / `process_chunk_f32` / `process_into_f32` mit interner `f64`-Zustandsarithmetik.
+- **`#![no_std]` + `alloc` & optionales `serde`:** Standardmäßig `default = ["std"]`; mit `--no-default-features` läuft das komplette DSP-Crate rein in `no_std` + `alloc` (via `libm`). Optionales Feature `serde` mit Invarianten-Prüfung beim Deserialisieren.
 - **Optionales Feature `fitting` (via [`chifit`](https://crates.io/crates/chifit)):**
   - Exakte 1D-Extremwertsuche in `ln(f)` mit Brent-Verfeinerung (`find_min_over_freq`, `find_max_over_freq`, `find_ripple_over_freq`).
-  - Parametrisches digitales Peaking-EQ-Fitting (`fit_parametric_eq`, bis zu 5 Sektionen).
-- **Schlank im Default-Build:** `default = []` — ohne `chifit`/`nalgebra`, nur `num-complex` und `thiserror`.
+  - Parametrisches digitales EQ-Fitting v2 (`fit_parametric_eq`, `fit_eq_topology`, `fit_eq_auto`): unbegrenzte Bandanzahl über dynamisches `DVector`-LM, gemischte Topologien (`GlobalGain` + `LowShelf` + `Peaking` + `HighShelf`), glatte Box-Constraints und direkte Rückgabe als stabiles `SosFilter`.
+- **Schlank im Default-Build:** `default = ["std"]` — ohne `chifit`/`nalgebra`, nur `num-complex`, `num-traits` und `thiserror`.
 
 ---
 
@@ -50,15 +53,18 @@ In `Cargo.toml` einbinden (benötigt **Rust 1.88+, Edition 2024**):
 ```toml
 [dependencies]
 # Schlankes DSP-Crate (nur num-complex + thiserror):
-filter_design = "0.3"
+filter_design = "0.4"
 
 # Mit optionaler chifit-Extremwertsuche & parametrischem EQ-Fitting:
-# filter_design = { version = "0.3", features = ["fitting"] }
+# filter_design = { version = "0.4", features = ["fitting"] }
 ```
 
 | Feature | Standard | Bedeutung |
 | :--- | :---: | :--- |
-| `fitting` | nein | Aktiviert das Modul `fit` (`extrema`, `eq_fit`) und die optionale Abhängigkeit [`chifit`](https://crates.io/crates/chifit). |
+| `std` | ja | Aktiviert `std`-Mathematik und `std::error::Error` (für `no_std` + `alloc` mit `--no-default-features` deaktivierbar). |
+| `libm` | nein | Kompatibilitäts-Feature (die `libm`-Basis ist für `--no-default-features` bereits automatisch aktiv). |
+| `serde` | nein | Aktiviert invariantensichere `Serialize`/`Deserialize`-Implementierungen für Filter-, Konfigurations- und Spezifikationstypen. |
+| `fitting` | nein | Aktiviert `std` sowie das Modul `fit` (`extrema`, `eq_fit` v2) via [`chifit`](https://crates.io/crates/chifit) und `levenberg-marquardt`. |
 
 ---
 
@@ -164,7 +170,7 @@ fn main() -> FilterResult<()> {
         "Elliptisch N = {} ({} Biquads) | |H(1 kHz)| = {:.2} dB | τ_g(500 Hz) = {:.3} ms",
         est.order,
         sos.sections().len(),
-        sos.magnitude_db_at(1_000.0, fs)?,
+        sos.magnitude_db_hz(1_000.0, fs)?,
         sos.group_delay_seconds(500.0, fs)? * 1_000.0,
     );
 
@@ -243,6 +249,15 @@ fn main() -> FilterResult<()> {
     // Exakte Nullphase OHNE Betragsquadrierung (im Gegensatz zu IIR-filtfilt):
     let zero_phase = fir_lp.filter_zero_phase(&signal)?;
     assert_eq!(zero_phase.len(), signal.len());
+
+    // Equiripple-Remez mit deutlich weniger Taps + Minimalphase + Overlap-Save-Falter:
+    let (r_est, remez_lp) = FirFilter::design_remez_from_mask(&spec)?;
+    assert!(r_est.num_taps < fir_lp.num_taps());
+    let min_phase = remez_lp.to_minimum_phase()?;
+    let mut conv = min_phase.convolver();
+    let mut fft_out = vec![0.0; signal.len()];
+    conv.convolve_causal_into(&signal, &mut fft_out)?;
+    assert_eq!(fft_out.len(), signal.len());
     Ok(())
 }
 ```
@@ -335,12 +350,13 @@ cargo run -p filter_design --example 03_fir_windowed_sinc -- --save-html /tmp/fi
 | Modul | Verantwortung |
 | :--- | :--- |
 | `error` | Einheitlicher Fehlertyp `FilterError` (`thiserror`) & `FilterResult<T>`. |
-| `math` | Elliptische Integrale (AGM, Carlson), Jacobi-Funktionen & Polynomarithmetik mit Aberth-Ehrlich-Wurzelsuche. |
+| `math` | Elliptische Integrale (AGM, Carlson), Jacobi-Funktionen, Polynomarithmetik (Aberth-Ehrlich) & FFT/IFFT (Radix-2 + Bluestein). |
 | `zpk` | `AnalogZpk`, `DigitalZpk`, analytische Gruppenlaufzeit, Phasen-Unwrapping & `log_freq_grid`. |
 | `prototypes` | Normierte Tiefpass-Prototypen für alle 6 Filterfamilien. |
 | `transform` | Analoge Frequenztransformationen (`lp2lp`, `lp2hp`, `lp2bp`, `lp2bs`) & Allpass 1./2. Ordnung. |
-| `order` | Automatische Ordnungsbestimmung (`buttord`, `cheb1ord`, `cheb2ord`, `ellipord`). |
-| `digital` | IIR (`bilinear_zpk`, `zpk2sos`, `Biquad`, `SosFilter`, `StreamingSos`, `filtfilt`) & linearphasige FIR (`FirFilter`, `FirWindow`, `kaiserord`, `StreamingFir`). |
+| `order` | Automatische Ordnungsbestimmung (`buttord`, `cheb1ord`, `cheb2ord`, `ellipord`, `besselord`). |
+| `tf` | Rationale Übertragungsfunktionen (`AnalogTf`, `DigitalTf`), Konverter (`zpk2tf`, `tf2zpk`, `tf2sos`, `sos2zpk`, `sos2tf`), `freqs`, `freqz`. |
+| `digital` | IIR (`bilinear_zpk`, `zpk2sos_with_pairing`, `Biquad`-Cookbook, `iirnotch`/`iirpeak`/`iircomb`, `SosFilter`, `StreamingSos` `f64`/`f32`, `filtfilt` inkl. `Gust`), FIR (`FirFilter`, `FirSymmetry`, 10 Fenster, `kaiserord`, `firls`, `remez`, `remezord`, `minimum_phase`, `freqz_fft`, `StreamingFir` `f64`/`f32`, `FirConvolver`) & Multirate (`PolyphaseFir`, `upfirdn`, `resample_poly`, `decimate_*`). |
 | `fit` *(optional: `fitting`)* | Brent-Extremwertsuche (`extrema`) & digitales Peaking-EQ-Fitting (`eq_fit`). |
 
 ---

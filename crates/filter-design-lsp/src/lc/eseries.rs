@@ -1,6 +1,6 @@
 //! IEC-60063-Normwertreihen (`E6` bis `E96`) zur Bauteil-Quantisierung realer LC-Filter.
 
-use crate::error::{FilterError, FilterResult};
+use crate::error::{LspError, LspResult};
 
 /// Offizielle IEC-60063-E6-Mantissen (Toleranz $\pm 20\,\%$).
 const E6_MANTISSAS: [f64; 6] = [1.0, 1.5, 2.2, 3.3, 4.7, 6.8];
@@ -34,6 +34,7 @@ const E96_MANTISSAS: [f64; 96] = [
 ];
 
 /// Standardisierte IEC-60063-Bauteilreihe.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ESeries {
     /// 6 Werte pro Dekade ($\pm 20\,\%$ Toleranz).
@@ -46,6 +47,20 @@ pub enum ESeries {
     E48,
     /// 96 Werte pro Dekade ($\pm 1\,\%$ Toleranz).
     E96,
+}
+
+/// Parallelschaltung zweier Kondensatoren derselben E-Reihe ($C_{\text{ges}} = C_1 + C_2$)
+/// zur präziseren Annäherung an einen Zielwert.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ParallelCapPair {
+    /// Größerer Kondensatorwert $C_1 \ge C_2$ in Farad (exakter Wert der E-Reihe).
+    pub c1_farad: f64,
+    /// Kleinerer Kondensatorwert $C_2$ in Farad (exakter Wert der E-Reihe).
+    pub c2_farad: f64,
+    /// Exakte Gesamtkapazität $C_1 + C_2$ in Farad.
+    pub total_farad: f64,
+    /// Absoluter relativer Fehler $|C_{\text{ges}} - C_{\text{ziel}}| / C_{\text{ziel}}$.
+    pub rel_error: f64,
 }
 
 impl ESeries {
@@ -73,31 +88,150 @@ impl ESeries {
 
     /// Rundet einen positiven Bauteilwert geometrisch (im Log-Raum) auf den
     /// nächstgelegenen Normwert dieser E-Reihe.
-    pub fn quantize(&self, value: f64) -> FilterResult<f64> {
+    pub fn quantize(&self, value: f64) -> LspResult<f64> {
+        let g_idx = self.nearest_global_index(value)?;
+        Ok(self.value_at_global_index(g_idx))
+    }
+
+    /// Liefert den globalen Gitterindex des nächstgelegenen E-Reihen-Werts zu `value`.
+    fn nearest_global_index(&self, value: f64) -> LspResult<i32> {
         if !value.is_finite() || value <= 0.0 {
-            return Err(FilterError::InvalidComponentValue {
+            return Err(LspError::InvalidComponentValue {
                 name: "E-Reihen-Wert",
                 value,
             });
         }
 
+        let mantissas = self.mantissas();
+        let m_len = mantissas.len() as i32;
         let exp10 = value.log10().floor() as i32;
         let base = 10.0_f64.powi(exp10);
-        let norm = value / base;
-        let ln_norm = norm.ln();
+        let ln_norm = (value / base).ln();
 
-        let mut best_m = 10.0_f64;
+        // Startkandidat ist 1.0 der nächsten Dekade (Mantisse 10.0).
+        let mut best_g = (exp10 + 1) * m_len;
         let mut best_dist = (ln_norm - 10.0_f64.ln()).abs();
 
-        for &m in self.mantissas() {
+        for (idx, &m) in mantissas.iter().enumerate() {
             let d = (ln_norm - m.ln()).abs();
             if d < best_dist {
                 best_dist = d;
-                best_m = m;
+                best_g = exp10 * m_len + idx as i32;
             }
         }
 
-        Ok(best_m * base)
+        Ok(best_g)
+    }
+
+    /// Berechnet den exakten Normwert zum globalen Gitterindex `g_idx` (dekadenübergreifend).
+    fn value_at_global_index(&self, g_idx: i32) -> f64 {
+        let mantissas = self.mantissas();
+        let m_len = mantissas.len() as i32;
+        let exp10 = g_idx.div_euclid(m_len);
+        let m_idx = g_idx.rem_euclid(m_len) as usize;
+        mantissas[m_idx] * 10.0_f64.powi(exp10)
+    }
+
+    /// Liefert die sortierten Nachbarwerte rund um den nächstgelegenen Normwert zu `value`
+    /// (insgesamt `2 * radius + 1` Einträge inklusive Dekadenübergängen).
+    pub fn neighbors(&self, value: f64, radius: usize) -> LspResult<Vec<f64>> {
+        let center = self.nearest_global_index(value)?;
+        let r = i32::try_from(radius).unwrap_or(i32::MAX / 4);
+        let mut out = Vec::with_capacity(radius.saturating_mul(2).saturating_add(1));
+        for g in (center - r)..=(center + r) {
+            let v = self.value_at_global_index(g);
+            if v.is_finite() && v > 0.0 {
+                out.push(v);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Sucht die besten parallelen E-Reihen-Kondensatorpaare ($C_1 \parallel C_2$, $C_1 \ge C_2$)
+    /// zur Approximation von `target` mit höchstens `max_ratio` für $C_1 / C_2$.
+    pub fn parallel_pair_candidates(
+        &self,
+        target: f64,
+        max_candidates: usize,
+        max_ratio: f64,
+    ) -> LspResult<Vec<ParallelCapPair>> {
+        if !target.is_finite() || target <= 0.0 {
+            return Err(LspError::InvalidComponentValue {
+                name: "target",
+                value: target,
+            });
+        }
+        if !max_ratio.is_finite() || max_ratio < 1.0 {
+            return Err(LspError::InvalidComponentValue {
+                name: "max_ratio",
+                value: max_ratio,
+            });
+        }
+        if max_candidates == 0 {
+            return Err(LspError::InvalidComponentValue {
+                name: "max_candidates",
+                value: 0.0,
+            });
+        }
+
+        let min_c = target / (max_ratio + 1.0) * 0.8;
+        let max_c = target * 1.2;
+        let g_lo = self.nearest_global_index(min_c)? - 1;
+        let g_hi = self.nearest_global_index(max_c)? + 1;
+        let values: Vec<f64> = (g_lo..=g_hi)
+            .map(|g| self.value_at_global_index(g))
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .collect();
+
+        let mut pairs = Vec::new();
+        for (j, &c1) in values.iter().enumerate() {
+            for &c2 in &values[..=j] {
+                if c1 / c2 > max_ratio + 1e-12 {
+                    continue;
+                }
+                let total = c1 + c2;
+                let rel_error = ((total - target) / target).abs();
+                pairs.push(ParallelCapPair {
+                    c1_farad: c1,
+                    c2_farad: c2,
+                    total_farad: total,
+                    rel_error,
+                });
+            }
+        }
+
+        pairs.sort_by(|a, b| {
+            a.rel_error.total_cmp(&b.rel_error).then_with(|| {
+                let ra = a.c1_farad / a.c2_farad;
+                let rb = b.c1_farad / b.c2_farad;
+                ra.total_cmp(&rb)
+            })
+        });
+
+        let mut deduped: Vec<ParallelCapPair> = Vec::with_capacity(max_candidates);
+        for p in pairs {
+            if deduped
+                .iter()
+                .any(|d| ((d.total_farad - p.total_farad) / p.total_farad).abs() < 1e-12)
+            {
+                continue;
+            }
+            deduped.push(p);
+            if deduped.len() >= max_candidates {
+                break;
+            }
+        }
+        Ok(deduped)
+    }
+
+    /// Liefert das beste parallele E-Reihen-Kondensatorpaar ($C_1 \parallel C_2$) für `target`.
+    pub fn best_parallel_pair(&self, target: f64, max_ratio: f64) -> LspResult<ParallelCapPair> {
+        let mut cands = self.parallel_pair_candidates(target, 1, max_ratio)?;
+        cands.pop().ok_or_else(|| {
+            LspError::SynthesisFailed(format!(
+                "Kein gültiges paralleles E-Reihen-Paar für Zielwert {target:e} gefunden"
+            ))
+        })
     }
 }
 
@@ -138,5 +272,44 @@ mod tests {
             assert!((q12 - v).abs() / v < 0.12);
             assert!((q96 - v).abs() / v < 0.015);
         }
+    }
+
+    #[test]
+    fn eseries_neighbors_wrap_decades_and_parallel_pairs_improve_accuracy() {
+        let nb = ESeries::E12.neighbors(10.0e-6, 2).unwrap();
+        assert_eq!(nb.len(), 5);
+        assert_relative_eq!(nb[0], 6.8e-6, max_relative = 1e-12);
+        assert_relative_eq!(nb[1], 8.2e-6, max_relative = 1e-12);
+        assert_relative_eq!(nb[2], 10.0e-6, max_relative = 1e-12);
+        assert_relative_eq!(nb[3], 12.0e-6, max_relative = 1e-12);
+        assert_relative_eq!(nb[4], 15.0e-6, max_relative = 1e-12);
+
+        let mut max_rel_err = 0.0_f64;
+        for i in 0..100 {
+            let target = 1.0e-6 * 10.0_f64.powf(i as f64 / 99.0);
+            let pair = ESeries::E12.best_parallel_pair(target, 10.0).unwrap();
+            assert!(pair.c1_farad >= pair.c2_farad);
+            assert!(pair.c1_farad / pair.c2_farad <= 10.0 + 1e-12);
+            assert_relative_eq!(
+                ESeries::E12.quantize(pair.c1_farad).unwrap(),
+                pair.c1_farad,
+                max_relative = 1e-12
+            );
+            assert_relative_eq!(
+                ESeries::E12.quantize(pair.c2_farad).unwrap(),
+                pair.c2_farad,
+                max_relative = 1e-12
+            );
+            assert_relative_eq!(
+                pair.c1_farad + pair.c2_farad,
+                pair.total_farad,
+                max_relative = 1e-12
+            );
+            max_rel_err = max_rel_err.max(pair.rel_error);
+        }
+        assert!(
+            max_rel_err < 0.02,
+            "E12 parallel pair max_rel_err = {max_rel_err:.4}"
+        );
     }
 }

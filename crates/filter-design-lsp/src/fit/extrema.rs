@@ -7,7 +7,7 @@ pub use filter_design::fit::extrema::{
     Extremum, ResponseRipple, find_max_over_freq, find_min_over_freq, find_ripple_over_freq,
 };
 
-use crate::error::{FilterError, FilterResult};
+use crate::error::{LspError, LspResult};
 use crate::lc::LcFilter;
 use crate::sim::MultiWayCrossover;
 
@@ -17,13 +17,13 @@ pub fn min_input_impedance(
     f_lo_hz: f64,
     f_hi_hz: f64,
     steps: usize,
-) -> FilterResult<Extremum> {
-    find_min_over_freq(
+) -> LspResult<Extremum> {
+    Ok(find_min_over_freq(
         |f| filter.input_impedance_hz(f).norm(),
         f_lo_hz,
         f_hi_hz,
         steps,
-    )
+    )?)
 }
 
 /// Tatsächlicher Durchlass-Ripple des Spannungsübertragungsmaßes eines [`LcFilter`] (z. B. nach E-Reihen-Quantisierung).
@@ -32,13 +32,13 @@ pub fn passband_ripple_db(
     f_lo_hz: f64,
     f_hi_hz: f64,
     steps: usize,
-) -> FilterResult<ResponseRipple> {
-    find_ripple_over_freq(
+) -> LspResult<ResponseRipple> {
+    Ok(find_ripple_over_freq(
         |f| filter.voltage_gain_db_hz(f),
         f_lo_hz,
         f_hi_hz,
         steps,
-    )
+    )?)
 }
 
 /// Ripple der phasenrichtigen Gesamtsumme einer Mehrwege-Weiche in $\text{dB}$.
@@ -47,13 +47,33 @@ pub fn sum_response_ripple(
     f_lo_hz: f64,
     f_hi_hz: f64,
     steps: usize,
-) -> FilterResult<ResponseRipple> {
-    find_ripple_over_freq(
+) -> LspResult<ResponseRipple> {
+    Ok(find_ripple_over_freq(
         |f| xo.solve_ac_hz(f).map_or(f64::NAN, |s| s.h_sum_db),
         f_lo_hz,
         f_hi_hz,
         steps,
-    )
+    )?)
+}
+
+/// Ripple des akustischen Summen-Schalldruckpegels in $\text{dB SPL}$ unter Winkel `angle_deg`
+/// und Abstand `distance_m`.
+pub fn acoustic_spl_ripple(
+    xo: &MultiWayCrossover,
+    angle_deg: f64,
+    distance_m: f64,
+    f_lo_hz: f64,
+    f_hi_hz: f64,
+    steps: usize,
+) -> LspResult<ResponseRipple> {
+    // Vorabvalidierung: jeder Zweig benötigt ein akustisches Treibermodell.
+    let _ = xo.spl_sum_db_hz(f_lo_hz, angle_deg, distance_m)?;
+    Ok(find_ripple_over_freq(
+        |f| xo.spl_sum_db_hz(f, angle_deg, distance_m).unwrap_or(f64::NAN),
+        f_lo_hz,
+        f_hi_hz,
+        steps,
+    )?)
 }
 
 /// Exaktes Minimum von $|Z_{\text{in,total}}(f)|$ der Gesamtweiche in $\Omega$.
@@ -62,13 +82,13 @@ pub fn min_total_impedance(
     f_lo_hz: f64,
     f_hi_hz: f64,
     steps: usize,
-) -> FilterResult<Extremum> {
-    find_min_over_freq(
+) -> LspResult<Extremum> {
+    Ok(find_min_over_freq(
         |f| xo.solve_ac_hz(f).map_or(f64::NAN, |s| s.z_total.norm()),
         f_lo_hz,
         f_hi_hz,
         steps,
-    )
+    )?)
 }
 
 /// Exaktes Maximum des Verstärker-Gesamtstroms $|I_{\text{amp,rms}}(f)|$ in $\text{A}$.
@@ -77,27 +97,27 @@ pub fn max_amp_current(
     f_lo_hz: f64,
     f_hi_hz: f64,
     steps: usize,
-) -> FilterResult<Extremum> {
-    find_max_over_freq(
+) -> LspResult<Extremum> {
+    Ok(find_max_over_freq(
         |f| xo.solve_ac_hz(f).map_or(f64::NAN, |s| s.i_amp_rms.norm()),
         f_lo_hz,
         f_hi_hz,
         steps,
-    )
+    )?)
 }
 
-fn validate_component(xo: &MultiWayCrossover, way_idx: usize, label: &str) -> FilterResult<()> {
+fn validate_component(xo: &MultiWayCrossover, way_idx: usize, label: &str) -> LspResult<()> {
     let way = xo
         .ways
         .get(way_idx)
-        .ok_or(FilterError::WayIndexOutOfBounds {
+        .ok_or(LspError::WayIndexOutOfBounds {
             index: way_idx,
             num_ways: xo.ways.len(),
         })?;
     if way.filter.component_labels().iter().any(|l| l == label) {
         Ok(())
     } else {
-        Err(FilterError::ComponentNotFound(label.to_owned()))
+        Err(LspError::ComponentNotFound(label.to_owned()))
     }
 }
 
@@ -109,9 +129,9 @@ pub fn max_component_current(
     f_lo_hz: f64,
     f_hi_hz: f64,
     steps: usize,
-) -> FilterResult<Extremum> {
+) -> LspResult<Extremum> {
     validate_component(xo, way_idx, label)?;
-    find_max_over_freq(
+    Ok(find_max_over_freq(
         |f| {
             xo.solve_ac_hz(f).map_or(f64::NAN, |s| {
                 s.branches[way_idx]
@@ -122,7 +142,7 @@ pub fn max_component_current(
         f_lo_hz,
         f_hi_hz,
         steps,
-    )
+    )?)
 }
 
 /// Exaktes Verlustleistungsmaximum $\max_f P_{\text{loss},k}(f)$ eines benannten Bauteils in $\text{W}$.
@@ -133,9 +153,9 @@ pub fn max_component_loss(
     f_lo_hz: f64,
     f_hi_hz: f64,
     steps: usize,
-) -> FilterResult<Extremum> {
+) -> LspResult<Extremum> {
     validate_component(xo, way_idx, label)?;
-    find_max_over_freq(
+    Ok(find_max_over_freq(
         |f| {
             xo.solve_ac_hz(f).map_or(f64::NAN, |s| {
                 s.branches[way_idx]
@@ -146,7 +166,7 @@ pub fn max_component_loss(
         f_lo_hz,
         f_hi_hz,
         steps,
-    )
+    )?)
 }
 
 #[cfg(test)]

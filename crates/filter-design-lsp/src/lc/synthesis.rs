@@ -11,14 +11,34 @@
 use core::f64::consts::{LN_10, PI};
 use num_complex::Complex64;
 
-use crate::error::{FilterError, FilterResult};
+use filter_design::{AnalogZpk, FilterError};
+
+use crate::error::{LspError, LspResult};
 use crate::lc::topology::{LcTopology, StagePlacement, TerminationSpec};
 use crate::math::elliptic_fn::{ellipk, jacobi_elliptic};
 use crate::math::poly::Poly;
 use crate::prototypes::{FilterFamily, elliptic_selectivity_k, prototype_zpk};
 
 /// Maximal unterstützte Ordnung für die passive LC-Netzwerksynthese.
-const MAX_LC_ORDER: usize = 12;
+pub const MAX_LC_ORDER: usize = 12;
+
+/// Modus zur Behandlung geradzahliger Chebyshev-II- und Cauer-(Elliptic-)Prototypen.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvenOrderPrototypeMode {
+    /// Unveränderter Standard-Prototyp (Typ A); besitzt bei gerader Ordnung $H(\infty) \neq 0$.
+    ExactTypeA,
+    /// Wählt für beidseitig abgeschlossene geradzahlige Filter automatisch die übertragerlose
+    /// Realisierung: `TypeB` für Chebyshev II, `TypeC` für Elliptic mit $R_S = R_L$, sonst `TypeB`.
+    AutoTransformerless,
+    /// Möbius-Transformation Typ B: bildet die höchste endliche Übertragungsnullstelle
+    /// $\omega_{z,m}$ nach $\infty$ ab ($\Omega = 0 \mapsto 0$, $\Omega = 1 \mapsto 1$, $H(\infty) = 0$).
+    TypeB,
+    /// Möbius-Transformation Typ C (nur geradzahlige Elliptic-Filter): bildet zusätzlich die
+    /// niedrigste positive Reflexionsnullstelle $\omega_0$ nach $0$ ab ($|H(0)| = 1$, $H(\infty) = 0$,
+    /// somit exakt $R_S = R_L$ ohne Übertrager).
+    TypeC,
+}
 
 /// Normierter passiver Zweipol ($R_{\text{ref}} = 1\,\Omega, \Omega_c = 1\,\text{rad/s}$).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -52,8 +72,208 @@ pub struct NormLadderStage {
     pub branch: NormBranch,
 }
 
+/// Berechnet die (ggf. per Typ-B-/Typ-C-Möbius-Transformation umgeformte) normierte
+/// Tiefpass-Übertragungsfunktion [`AnalogZpk`] als exakte analytische Referenz.
+pub fn transformed_prototype_zpk(
+    family: FilterFamily,
+    order: usize,
+    mode: EvenOrderPrototypeMode,
+) -> LspResult<AnalogZpk> {
+    if order == 0 {
+        return Err(FilterError::InvalidOrder(0).into());
+    }
+    if order > MAX_LC_ORDER {
+        return Err(FilterError::OrderTooHigh {
+            order,
+            max: MAX_LC_ORDER,
+        }
+        .into());
+    }
+
+    let proto = prototype_zpk(family, order)?;
+    match mode {
+        EvenOrderPrototypeMode::ExactTypeA => Ok(proto),
+        EvenOrderPrototypeMode::AutoTransformerless => {
+            if !order.is_multiple_of(2) {
+                return Ok(proto);
+            }
+            match family {
+                FilterFamily::Chebyshev2 { .. } => {
+                    Ok(transform_prototype_internal(family, order, &proto, EvenOrderPrototypeMode::TypeB)?.0)
+                }
+                FilterFamily::Elliptic { .. } => {
+                    Ok(transform_prototype_internal(family, order, &proto, EvenOrderPrototypeMode::TypeC)?.0)
+                }
+                _ => Ok(proto),
+            }
+        }
+        EvenOrderPrototypeMode::TypeB | EvenOrderPrototypeMode::TypeC => {
+            Ok(transform_prototype_internal(family, order, &proto, mode)?.0)
+        }
+    }
+}
+
+/// Ergebnis der Typ-B-/Typ-C-Transformation inkl. analytisch transformierter Reflexions-Nullstellen.
+struct TransformedPrototypeInfo {
+    effective_mode: EvenOrderPrototypeMode,
+    transformed_refl_zeros: Option<Vec<f64>>,
+    has_dc_refl_zero_pair: bool,
+}
+
+fn transform_prototype_internal(
+    family: FilterFamily,
+    order: usize,
+    proto: &AnalogZpk,
+    mode: EvenOrderPrototypeMode,
+) -> LspResult<(AnalogZpk, TransformedPrototypeInfo)> {
+    if mode == EvenOrderPrototypeMode::ExactTypeA {
+        return Ok((
+            proto.clone(),
+            TransformedPrototypeInfo {
+                effective_mode: EvenOrderPrototypeMode::ExactTypeA,
+                transformed_refl_zeros: None,
+                has_dc_refl_zero_pair: false,
+            },
+        ));
+    }
+
+    if !order.is_multiple_of(2) || order < 2 {
+        return Err(LspError::SynthesisFailed(format!(
+            "Typ-B-/Typ-C-Transformation erfordert gerade Ordnung >= 2, erhalten: {order}"
+        )));
+    }
+    if !matches!(
+        family,
+        FilterFamily::Chebyshev2 { .. } | FilterFamily::Elliptic { .. }
+    ) {
+        return Err(LspError::SynthesisFailed(
+            "Typ-B-/Typ-C-Transformation ist nur für Chebyshev2 und Elliptic definiert".into(),
+        ));
+    }
+    if mode == EvenOrderPrototypeMode::TypeC && !matches!(family, FilterFamily::Elliptic { .. }) {
+        return Err(LspError::SynthesisFailed(
+            "Typ-C-Transformation ist nur für geradzahlige Elliptic-Filter definiert".into(),
+        ));
+    }
+
+    let mut wzs: Vec<f64> = proto
+        .zeros()
+        .iter()
+        .filter(|z| z.im > 0.0)
+        .map(|z| z.im)
+        .collect();
+    wzs.sort_by(f64::total_cmp);
+    let Some(&w_inf) = wzs.last() else {
+        return Err(LspError::SynthesisFailed(
+            "Prototyp besitzt keine endlichen Sperrbereichs-Nullstellen für Typ B/C".into(),
+        ));
+    };
+    let w_inf_sq = w_inf * w_inf;
+
+    // Optional: bei Elliptic die analytischen Durchlassbereichs-Reflexionsnullstellen bestimmen.
+    let (ellip_refl_zeros, w0, dc_gain) = match family {
+        FilterFamily::Elliptic {
+            ripple_db,
+            stopband_atten_db,
+        } => {
+            let k = elliptic_selectivity_k(order, ripple_db, stopband_atten_db)?;
+            let cap_k = ellipk(k)?;
+            let mut rzs = Vec::with_capacity(order / 2);
+            for m in 1..=(order / 2) {
+                let u = (2 * m - 1) as f64 / order as f64;
+                let wp = jacobi_elliptic(u * cap_k, k)?.cd;
+                rzs.push(wp);
+            }
+            rzs.sort_by(f64::total_cmp);
+            let eps_p_sq = (0.1 * ripple_db * LN_10).exp_m1();
+            if mode == EvenOrderPrototypeMode::TypeC {
+                (Some(rzs.clone()), rzs[0], 1.0)
+            } else {
+                (Some(rzs), 0.0, 1.0 / (1.0 + eps_p_sq).sqrt())
+            }
+        }
+        _ => (None, 0.0, 1.0),
+    };
+
+    let w0_sq = w0 * w0;
+    let alpha = (w_inf_sq - 1.0) / (1.0 - w0_sq);
+
+    // Pole abbilden: s_hat^2 = alpha * (s^2 + w0^2) / (w_inf^2 + s^2), LHP-Wurzel wählen.
+    let mut new_poles = Vec::with_capacity(order);
+    let mut prod_poles_sq = 1.0_f64;
+    for &p in proto.poles() {
+        if p.im < -1e-12 {
+            continue;
+        }
+        let p_sq = p * p;
+        let num = p_sq + Complex64::new(w0_sq, 0.0);
+        let den = p_sq + Complex64::new(w_inf_sq, 0.0);
+        let s_hat_sq = (num / den) * alpha;
+        let rt = s_hat_sq.sqrt();
+        let p_hat = if rt.re <= 0.0 { rt } else { -rt };
+        if p.im.abs() <= 1e-12 {
+            new_poles.push(Complex64::new(p_hat.re, 0.0));
+            prod_poles_sq *= p_hat.re.abs();
+        } else {
+            let p_lhp = Complex64::new(p_hat.re, p_hat.im.abs());
+            new_poles.push(p_lhp);
+            new_poles.push(p_lhp.conj());
+            prod_poles_sq *= p_lhp.norm_sqr();
+        }
+    }
+
+    // Verbleibende (order/2 - 1) endliche Nullstellenpaare abbilden.
+    let mut new_zeros = Vec::with_capacity(2 * (wzs.len() - 1));
+    let mut prod_zeros_sq = 1.0_f64;
+    for &wz in &wzs[..wzs.len() - 1] {
+        let wz_sq = wz * wz;
+        let w_hat_sq = alpha * (wz_sq - w0_sq) / (w_inf_sq - wz_sq);
+        if !w_hat_sq.is_finite() || w_hat_sq <= 0.0 {
+            return Err(LspError::SynthesisFailed(
+                "Ungültige transformierte Übertragungsnullstelle in Typ-B-/Typ-C-Synthese".into(),
+            ));
+        }
+        let w_hat = w_hat_sq.sqrt();
+        new_zeros.push(Complex64::new(0.0, w_hat));
+        new_zeros.push(Complex64::new(0.0, -w_hat));
+        prod_zeros_sq *= w_hat_sq;
+    }
+
+    let gain = dc_gain * prod_poles_sq / prod_zeros_sq;
+    let zpk = AnalogZpk::new(new_zeros, new_poles, gain)?;
+
+    let (transformed_refl_zeros, has_dc_refl_zero_pair) = if let Some(rzs) = ellip_refl_zeros {
+        let start_idx = usize::from(mode == EvenOrderPrototypeMode::TypeC);
+        let mut mapped = Vec::with_capacity(rzs.len() - start_idx);
+        for &wr in &rzs[start_idx..] {
+            let wr_sq = wr * wr;
+            let w_hat_sq = alpha * (wr_sq - w0_sq) / (w_inf_sq - wr_sq);
+            if !w_hat_sq.is_finite() || w_hat_sq <= 0.0 {
+                return Err(LspError::SynthesisFailed(
+                    "Ungültige transformierte Reflexionsnullstelle in Typ-B-/Typ-C-Synthese"
+                        .into(),
+                ));
+            }
+            mapped.push(w_hat_sq.sqrt());
+        }
+        (Some(mapped), mode == EvenOrderPrototypeMode::TypeC)
+    } else {
+        (None, false)
+    };
+
+    Ok((
+        zpk,
+        TransformedPrototypeInfo {
+            effective_mode: mode,
+            transformed_refl_zeros,
+            has_dc_refl_zero_pair,
+        },
+    ))
+}
+
 /// Synthetisiert eine normierte passive Tiefpass-Abzweigschaltung für beliebige
-/// [`FilterFamily`], Ordnung `order`, [`TerminationSpec`] und [`LcTopology`].
+/// [`FilterFamily`], Ordnung `order`, [`TerminationSpec`] und [`LcTopology`]
+/// (verwendet [`EvenOrderPrototypeMode::AutoTransformerless`]).
 ///
 /// Die zurückgegebenen Stufen sind von der **Quelle (Port 1) zur Last (Port 2)** geordnet.
 pub fn synthesize_normalized_lowpass(
@@ -61,33 +281,97 @@ pub fn synthesize_normalized_lowpass(
     order: usize,
     termination: TerminationSpec,
     topology: LcTopology,
-) -> FilterResult<Vec<NormLadderStage>> {
+) -> LspResult<Vec<NormLadderStage>> {
+    synthesize_normalized_lowpass_with_mode(
+        family,
+        order,
+        termination,
+        topology,
+        EvenOrderPrototypeMode::AutoTransformerless,
+    )
+}
+
+/// Synthetisiert eine normierte passive Tiefpass-Abzweigschaltung mit expliziter Wahl des
+/// [`EvenOrderPrototypeMode`] (z. B. übertragerlose Cauer-/Chebyshev-II-Synthese Typ B/C).
+pub fn synthesize_normalized_lowpass_with_mode(
+    family: FilterFamily,
+    order: usize,
+    termination: TerminationSpec,
+    topology: LcTopology,
+    mode: EvenOrderPrototypeMode,
+) -> LspResult<Vec<NormLadderStage>> {
     if order == 0 {
-        return Err(FilterError::InvalidOrder(0));
+        return Err(FilterError::InvalidOrder(0).into());
     }
     if order > MAX_LC_ORDER {
         return Err(FilterError::OrderTooHigh {
             order,
             max: MAX_LC_ORDER,
-        });
+        }
+        .into());
     }
     termination.validate()?;
 
-    let proto = prototype_zpk(family, order)?;
+    let raw_proto = prototype_zpk(family, order)?;
+
+    let (proto, info) = match termination {
+        TerminationSpec::VoltageSource { .. } => {
+            if mode == EvenOrderPrototypeMode::TypeB || mode == EvenOrderPrototypeMode::TypeC {
+                transform_prototype_internal(family, order, &raw_proto, mode)?
+            } else {
+                (
+                    raw_proto,
+                    TransformedPrototypeInfo {
+                        effective_mode: EvenOrderPrototypeMode::ExactTypeA,
+                        transformed_refl_zeros: None,
+                        has_dc_refl_zero_pair: false,
+                    },
+                )
+            }
+        }
+        TerminationSpec::DoublyTerminated {
+            source_ohm,
+            load_ohm,
+        } => {
+            let r_l = load_ohm / source_ohm;
+            let resolved_mode = match mode {
+                EvenOrderPrototypeMode::AutoTransformerless => {
+                    if order.is_multiple_of(2) {
+                        match family {
+                            FilterFamily::Chebyshev2 { .. } => EvenOrderPrototypeMode::TypeB,
+                            FilterFamily::Elliptic { .. } => {
+                                if (r_l - 1.0).abs() <= 1e-9 {
+                                    EvenOrderPrototypeMode::TypeC
+                                } else {
+                                    EvenOrderPrototypeMode::TypeB
+                                }
+                            }
+                            _ => EvenOrderPrototypeMode::ExactTypeA,
+                        }
+                    } else {
+                        EvenOrderPrototypeMode::ExactTypeA
+                    }
+                }
+                other => other,
+            };
+            transform_prototype_internal(family, order, &raw_proto, resolved_mode)?
+        }
+    };
+
     let mut wzs: Vec<f64> = proto
-        .zeros
+        .zeros()
         .iter()
         .filter(|z| z.im > 0.0)
         .map(|z| z.im)
         .collect();
     wzs.sort_by(f64::total_cmp);
 
-    let d_poly = build_dc_normalized_hurwitz(&proto.poles);
+    let d_poly = build_dc_normalized_hurwitz(proto.poles());
 
     match termination {
         TerminationSpec::VoltageSource { .. } => {
             if topology != LcTopology::TSeriesFirst {
-                return Err(FilterError::SynthesisFailed(
+                return Err(LspError::SynthesisFailed(
                     "VoltageSource (R_s = 0) erfordert LcTopology::TSeriesFirst".into(),
                 ));
             }
@@ -100,10 +384,20 @@ pub fn synthesize_normalized_lowpass(
         TerminationSpec::DoublyTerminated {
             source_ohm,
             load_ohm,
-        } => synthesize_doubly_terminated(family, order, source_ohm, load_ohm, topology, &d_poly, &wzs),
+        } => synthesize_doubly_terminated(
+            family,
+            order,
+            source_ohm,
+            load_ohm,
+            topology,
+            &d_poly,
+            &wzs,
+            &info,
+        ),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn synthesize_doubly_terminated(
     family: FilterFamily,
     order: usize,
@@ -112,15 +406,17 @@ fn synthesize_doubly_terminated(
     topology: LcTopology,
     d_poly: &Poly,
     wzs: &[f64],
-) -> FilterResult<Vec<NormLadderStage>> {
+    info: &TransformedPrototypeInfo,
+) -> LspResult<Vec<NormLadderStage>> {
     if order.is_multiple_of(2)
+        && info.effective_mode == EvenOrderPrototypeMode::ExactTypeA
         && matches!(
             family,
             FilterFamily::Chebyshev2 { .. } | FilterFamily::Elliptic { .. }
         )
     {
-        return Err(FilterError::SynthesisFailed(
-            "Geradzahlige Chebyshev-II- und Elliptische Prototypen besitzen H(∞) != 0 und benötigen ohne Übertrager ungerade Ordnung oder VoltageSource-Speisung".into(),
+        return Err(LspError::SynthesisFailed(
+            "Geradzahlige Chebyshev-II- und Elliptische Prototypen (Typ A) besitzen H(∞) != 0 und benötigen ohne Übertrager Typ B/C, ungerade Ordnung oder VoltageSource-Speisung".into(),
         ));
     }
 
@@ -136,7 +432,7 @@ fn synthesize_doubly_terminated(
     if let FilterFamily::Chebyshev1 { ripple_db } = family {
         let eps_sq = (0.1 * ripple_db * LN_10).exp_m1();
         if order.is_multiple_of(2) && s21_dc_sq > 1.0 / (1.0 + eps_sq) + 1e-10 {
-            return Err(FilterError::SynthesisFailed(
+            return Err(LspError::SynthesisFailed(
                 "Geradzahliges Chebyshev-I-Filter mit R_s = R_L verletzt Passivität; nutze TerminationSpec::chebyshev1_even_matched oder ungerade Ordnung".into(),
             ));
         }
@@ -152,10 +448,23 @@ fn synthesize_doubly_terminated(
         }
     }
 
+    // Passivitätsprüfung für geradzahlige Elliptic-Filter vom Typ B.
+    if info.effective_mode == EvenOrderPrototypeMode::TypeB
+        && let FilterFamily::Elliptic { ripple_db, .. } = family
+    {
+        let eps_sq = (0.1 * ripple_db * LN_10).exp_m1();
+        if s21_dc_sq > 1.0 / (1.0 + eps_sq) + 1e-10 {
+            return Err(LspError::SynthesisFailed(
+                "Geradzahliges Elliptic-Typ-B-Filter mit R_s = R_L verletzt Passivität; nutze Typ C (R_s = R_L) oder TerminationSpec::chebyshev1_even_matched".into(),
+            ));
+        }
+    }
+
     // Allgemeiner Darlington-Ansatz über den Eingangsreflexionsfaktor rho(s) = N_rho(s) / D(s)
     // mit unabhängiger Vorzeichenwahl für rho(∞) (Topologie) und rho(0) = (r_L - 1)/(r_L + 1).
-    let n_rho =
-        build_reflection_numerator(family, order, r_l, s21_dc_sq, topology, d_poly, wzs)?;
+    let n_rho = build_reflection_numerator(
+        family, order, r_l, s21_dc_sq, topology, d_poly, wzs, info,
+    )?;
 
     let num_z = d_poly + &n_rho;
     let den_z = d_poly - &n_rho;
@@ -227,6 +536,7 @@ fn g_values_to_stages(g_values: &[f64], topology: LcTopology) -> Vec<NormLadderS
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_reflection_numerator(
     family: FilterFamily,
     order: usize,
@@ -235,12 +545,43 @@ fn build_reflection_numerator(
     topology: LcTopology,
     d_poly: &Poly,
     wzs: &[f64],
-) -> FilterResult<Poly> {
+    info: &TransformedPrototypeInfo,
+) -> LspResult<Poly> {
     let desired_lead_sign = match topology {
         LcTopology::TSeriesFirst => 1.0,
         LcTopology::PiShuntFirst => -1.0,
     };
     let equal_loads = (r_l - 1.0).abs() <= 1e-11;
+
+    // Exakte analytische Reflexions-Nullstellen für geradzahlige Elliptic-Filter vom Typ B / Typ C.
+    if let FilterFamily::Elliptic { ripple_db, .. } = family
+        && let Some(ref mapped_rzs) = info.transformed_refl_zeros
+    {
+        let use_exact_analytic = if info.effective_mode == EvenOrderPrototypeMode::TypeC {
+            equal_loads
+        } else if info.effective_mode == EvenOrderPrototypeMode::TypeB {
+            let matched = TerminationSpec::chebyshev1_even_matched(1.0, ripple_db, topology)?;
+            (r_l - matched.load_ohm()).abs() <= 1e-9
+        } else {
+            false
+        };
+
+        if use_exact_analytic {
+            let mut refl_roots = Vec::with_capacity(order);
+            if info.has_dc_refl_zero_pair {
+                refl_roots.push(Complex64::new(0.0, 0.0));
+                refl_roots.push(Complex64::new(0.0, 0.0));
+            }
+            for &wp in mapped_rzs {
+                refl_roots.push(Complex64::new(0.0, wp));
+                refl_roots.push(Complex64::new(0.0, -wp));
+            }
+            let raw = Poly::from_roots_symmetric(&refl_roots);
+            let scale =
+                desired_lead_sign * d_poly.leading_coeff().abs() / raw.leading_coeff().abs();
+            return Ok(raw.scale(scale));
+        }
+    }
 
     // Exakte analytische Reflexions-Nullstellen für ungeradzahliges angepasstes Elliptic-Filter
     // vermeiden numerische Verluste durch doppelte Wurzeln auf den Durchlass-Maxima.
@@ -291,7 +632,7 @@ fn build_reflection_numerator(
 
     let g_lead = g_coeffs[order];
     if !g_lead.is_finite() || g_lead == 0.0 {
-        return Err(FilterError::SynthesisFailed(
+        return Err(LspError::SynthesisFailed(
             "Entartetes Feldtkeller-Polynom in Darlington-Synthese".into(),
         ));
     }
@@ -353,7 +694,7 @@ fn build_reflection_numerator(
     } else {
         "LcTopology::PiShuntFirst"
     };
-    Err(FilterError::SynthesisFailed(format!(
+    Err(LspError::SynthesisFailed(format!(
         "Geradzahliges beidseitig abgeschlossenes LC-Filter (N = {order}) mit R_L != R_S (r_L = {r_l:.4}) ist ohne Übertrager nur mit {required_topo} passiv realisierbar"
     )))
 }
@@ -364,7 +705,7 @@ fn extract_foster_zero_shifted_ladder(
     num_init: &Poly,
     den_init: &Poly,
     wzs: &[f64],
-) -> FilterResult<Vec<NormLadderStage>> {
+) -> LspResult<Vec<NormLadderStage>> {
     let mut num = num_init.clone();
     let mut den = den_init.clone();
     let mut rem_zeros: Vec<f64> = wzs.to_vec();
@@ -391,7 +732,7 @@ fn extract_foster_zero_shifted_ladder(
 
             let Some((l_shift_raw, idx, wz)) = best else {
                 if !l_inf.is_finite() || l_inf <= 0.0 {
-                    return Err(FilterError::SynthesisFailed(
+                    return Err(LspError::SynthesisFailed(
                         "Negative oder ungültige Serieninduktivität bei Unendlichkeits-Polabspaltung".into(),
                     ));
                 }
@@ -418,7 +759,7 @@ fn extract_foster_zero_shifted_ladder(
             let c_t = (den.eval_complex(jw) / (jw * num2.eval_complex(jw))).re;
             let l_t = 1.0 / (wz * wz * c_t);
             if !c_t.is_finite() || !l_t.is_finite() || c_t <= 0.0 || l_t <= 0.0 {
-                return Err(FilterError::SynthesisFailed(
+                return Err(LspError::SynthesisFailed(
                     "Ungültiger Parallel-Sperrkreis (Shunt Series-LC) in Zero-Shifting-Synthese".into(),
                 ));
             }
@@ -448,7 +789,7 @@ fn extract_foster_zero_shifted_ladder(
 
             let Some((c_shift_raw, idx, wz)) = best else {
                 if !c_inf.is_finite() || c_inf <= 0.0 {
-                    return Err(FilterError::SynthesisFailed(
+                    return Err(LspError::SynthesisFailed(
                         "Negative oder ungültige Parallelkapazität bei Unendlichkeits-Polabspaltung".into(),
                     ));
                 }
@@ -475,7 +816,7 @@ fn extract_foster_zero_shifted_ladder(
             let l_t = (num.eval_complex(jw) / (jw * den2.eval_complex(jw))).re;
             let c_t = 1.0 / (wz * wz * l_t);
             if !l_t.is_finite() || !c_t.is_finite() || l_t <= 0.0 || c_t <= 0.0 {
-                return Err(FilterError::SynthesisFailed(
+                return Err(LspError::SynthesisFailed(
                     "Ungültiger Serien-Sperrkreis (Series Parallel-LC) in Zero-Shifting-Synthese".into(),
                 ));
             }
@@ -495,7 +836,7 @@ fn extract_foster_zero_shifted_ladder(
     while !num.is_zero() && !den.is_zero() && (num.degree() > 0 || den.degree() > 0) {
         safety += 1;
         if safety > MAX_LC_ORDER * 2 {
-            return Err(FilterError::SynthesisFailed(
+            return Err(LspError::SynthesisFailed(
                 "Cauer-Kettenbruchentwicklung überschritt Sicherheitslimit".into(),
             ));
         }
@@ -503,7 +844,7 @@ fn extract_foster_zero_shifted_ladder(
         if num.degree() > den.degree() {
             let l_val = num.leading_coeff() / den.leading_coeff();
             if !l_val.is_finite() || l_val <= 0.0 {
-                return Err(FilterError::SynthesisFailed(format!(
+                return Err(LspError::SynthesisFailed(format!(
                     "Ungültige Induktivität in Cauer-Entwicklung: {l_val}"
                 )));
             }
@@ -515,7 +856,7 @@ fn extract_foster_zero_shifted_ladder(
         } else if den.degree() > num.degree() {
             let c_val = den.leading_coeff() / num.leading_coeff();
             if !c_val.is_finite() || c_val <= 0.0 {
-                return Err(FilterError::SynthesisFailed(format!(
+                return Err(LspError::SynthesisFailed(format!(
                     "Ungültige Kapazität in Cauer-Entwicklung: {c_val}"
                 )));
             }
@@ -599,5 +940,139 @@ fn div_exact_one_plus_s2_over_w2(p: &Poly, wz: f64) -> Poly {
 fn trim_tol(coeffs: &mut Vec<f64>, tol: f64) {
     while coeffs.len() > 1 && coeffs.last().is_some_and(|&c| c.abs() <= tol) {
         coeffs.pop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lc::LcFilter;
+    use crate::transform::FilterBand;
+    use approx::assert_abs_diff_eq;
+
+    #[test]
+    fn even_order_chebyshev2_type_b_and_elliptic_type_b_c_match_exact_zpk() {
+        let eq_50 = TerminationSpec::DoublyTerminated {
+            source_ohm: 50.0,
+            load_ohm: 50.0,
+        };
+        let band_lp = FilterBand::Lowpass { cutoff_hz: 1_000.0 };
+
+        // 1. Geradzahliges Chebyshev-II (N = 4, 6), Typ B, R_S = R_L = 50 Ohm.
+        for order in [4usize, 6] {
+            let fam = FilterFamily::Chebyshev2 {
+                stopband_atten_db: 45.0,
+            };
+            let ref_zpk =
+                transformed_prototype_zpk(fam, order, EvenOrderPrototypeMode::TypeB).unwrap();
+            let ref_scaled = filter_design::transform::lp2lp_zpk(&ref_zpk, 2.0 * PI * 1_000.0).unwrap();
+
+            for topo in [LcTopology::TSeriesFirst, LcTopology::PiShuntFirst] {
+                let stages = synthesize_normalized_lowpass_with_mode(
+                    fam,
+                    order,
+                    eq_50,
+                    topo,
+                    EvenOrderPrototypeMode::TypeB,
+                )
+                .unwrap();
+                let lc = LcFilter {
+                    termination: eq_50,
+                    stages: crate::lc::scale_normalized_ladder(&stages, 50.0, band_lp).unwrap(),
+                    load: crate::lc::LoadModel::resistive(50.0).unwrap(),
+                };
+                assert_abs_diff_eq!(lc.s21_transducer_db_hz(1.0), 0.0, epsilon = 1e-8);
+                assert!(lc.s21_transducer_db_hz(50_000.0) < -60.0);
+
+                for i in 0..40 {
+                    let f = 50.0 * 200.0_f64.powf(i as f64 / 39.0);
+                    let ref_db = ref_scaled.magnitude_db_hz(f);
+                    if ref_db.is_finite() && ref_db > -80.0 {
+                        let got_db = lc.s21_transducer_db_hz(f);
+                        assert!(
+                            (got_db - ref_db).abs() < 1e-7,
+                            "Cheb2 Typ-B Abweichung (N={order}, {topo:?}, f={f:.1}): got={got_db}, ref={ref_db}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Geradzahliges Elliptic (N = 4, 6), Typ C, übertragerlos R_S = R_L = 50 Ohm.
+        for order in [4usize, 6] {
+            let fam = FilterFamily::Elliptic {
+                ripple_db: 0.5,
+                stopband_atten_db: 45.0,
+            };
+            let ref_zpk =
+                transformed_prototype_zpk(fam, order, EvenOrderPrototypeMode::TypeC).unwrap();
+            let ref_scaled = filter_design::transform::lp2lp_zpk(&ref_zpk, 2.0 * PI * 1_000.0).unwrap();
+
+            for topo in [LcTopology::TSeriesFirst, LcTopology::PiShuntFirst] {
+                let lc = LcFilter::design(fam, order, band_lp, eq_50, topo).unwrap();
+                assert_abs_diff_eq!(lc.s21_transducer_db_hz(1.0), 0.0, epsilon = 1e-8);
+                assert!(lc.s21_transducer_db_hz(50_000.0) < -60.0);
+
+                for i in 0..50 {
+                    let f = 50.0 * 200.0_f64.powf(i as f64 / 49.0);
+                    let ref_db = ref_scaled.magnitude_db_hz(f);
+                    if ref_db.is_finite() && ref_db > -80.0 {
+                        let got_db = lc.s21_transducer_db_hz(f);
+                        assert!(
+                            (got_db - ref_db).abs() < 1e-7,
+                            "Ellip Typ-C Abweichung (N={order}, {topo:?}, f={f:.1}): got={got_db}, ref={ref_db}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Geradzahliges Elliptic (N = 4), Typ B, Chebyshev-angepasste Lasten (R_L != R_S).
+        let fam_e4 = FilterFamily::Elliptic {
+            ripple_db: 1.0,
+            stopband_atten_db: 45.0,
+        };
+        let ref_b =
+            transformed_prototype_zpk(fam_e4, 4, EvenOrderPrototypeMode::TypeB).unwrap();
+        let ref_b_scaled = filter_design::transform::lp2lp_zpk(&ref_b, 2.0 * PI * 1_000.0).unwrap();
+        for topo in [LcTopology::TSeriesFirst, LcTopology::PiShuntFirst] {
+            let term = TerminationSpec::chebyshev1_even_matched(50.0, 1.0, topo).unwrap();
+            let lc = LcFilter::design_with_even_mode(
+                fam_e4,
+                4,
+                band_lp,
+                term,
+                topo,
+                EvenOrderPrototypeMode::TypeB,
+            )
+            .unwrap();
+            assert_abs_diff_eq!(lc.s21_transducer_db_hz(1e-3), -1.0, epsilon = 1e-6);
+            assert!(lc.s21_transducer_db_hz(50_000.0) < -60.0);
+
+            for i in 0..40 {
+                let f = 50.0 * 200.0_f64.powf(i as f64 / 39.0);
+                let ref_db = ref_b_scaled.magnitude_db_hz(f);
+                if ref_db.is_finite() && ref_db > -80.0 {
+                    let got_db = lc.s21_transducer_db_hz(f);
+                    assert!(
+                        (got_db - ref_db).abs() < 1e-7,
+                        "Ellip Typ-B Abweichung ({topo:?}, f={f:.1}): got={got_db}, ref={ref_db}"
+                    );
+                }
+            }
+        }
+
+        // 4. Explizites ExactTypeA wird für geradzahlige DT-Cauer weiterhin abgelehnt.
+        assert!(
+            LcFilter::design_with_even_mode(
+                fam_e4,
+                4,
+                band_lp,
+                eq_50,
+                LcTopology::TSeriesFirst,
+                EvenOrderPrototypeMode::ExactTypeA,
+            )
+            .is_err()
+        );
     }
 }

@@ -5,12 +5,18 @@ use core::f64::consts::{LN_10, PI, TAU};
 
 use crate::error::{FilterError, FilterResult};
 use crate::math::elliptic_fn::{ellipk, ellipk_comp};
-use crate::prototypes::{FilterFamily, MAX_ELLIPTIC_ORDER, MAX_PROTOTYPE_ORDER};
+#[allow(unused_imports)]
+use crate::prelude::*;
+use crate::prototypes::{
+    BesselNorm, FilterFamily, MAX_BESSEL_ORDER, MAX_ELLIPTIC_ORDER, MAX_PROTOTYPE_ORDER, besselap,
+};
 use crate::transform::{FilterBand, design_analog_zpk};
 use crate::zpk::AnalogZpk;
 
 /// Eckfrequenzen einer Durchlass-/Sperrbereichs-Toleranzmaske in $\text{Hz}$.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BandEdgesSpec {
     /// Tiefpass: `0 < pass_hz < stop_hz`.
     Lowpass {
@@ -52,6 +58,7 @@ pub enum BandEdgesSpec {
 
 /// Vollständige Spezifikation einer Filter-Toleranzmaske.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FilterMaskSpec {
     /// Eckfrequenzen von Durchlass- und Sperrbereich in $\text{Hz}$.
     pub edges: BandEdgesSpec,
@@ -65,7 +72,9 @@ pub struct FilterMaskSpec {
 }
 
 /// Filterfamilien mit geschlossener analytischer Ordnungsabschätzung.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum OrderFamily {
     /// Butterworth (`buttord`).
     Butterworth,
@@ -75,10 +84,13 @@ pub enum OrderFamily {
     Chebyshev2,
     /// Elliptisch / Cauer (`ellipord`).
     Elliptic,
+    /// Bessel-Thomson (`besselord`, Suche über `1..=MAX_BESSEL_ORDER`).
+    Bessel,
 }
 
 /// Ergebnis der automatischen Ordnungsbestimmung.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OrderEstimate {
     /// Minimale Prototyp-Ordnung $N \ge 1$, um die Toleranzmaske zu erfüllen.
     ///
@@ -233,6 +245,7 @@ pub fn estimate_filter_order(
 
     let max_order = match order_family {
         OrderFamily::Elliptic => MAX_ELLIPTIC_ORDER,
+        OrderFamily::Bessel => MAX_BESSEL_ORDER,
         OrderFamily::Butterworth | OrderFamily::Chebyshev1 | OrderFamily::Chebyshev2 => {
             MAX_PROTOTYPE_ORDER
         }
@@ -245,63 +258,79 @@ pub fn estimate_filter_order(
         });
     }
 
-    let order_f = match order_family {
-        OrderFamily::Butterworth => (eps_s / eps_p).ln() / nat.ln(),
-        OrderFamily::Chebyshev1 | OrderFamily::Chebyshev2 => (eps_s / eps_p).acosh() / nat.acosh(),
-        OrderFamily::Elliptic => {
-            let k = 1.0 / nat;
-            let k1 = eps_p / eps_s;
-            if k >= 1.0 || k <= 0.0 || k1 <= 0.0 || k1 >= 1.0 {
-                return Err(FilterError::OrderTooHigh {
-                    order: usize::MAX,
-                    max: max_order,
-                });
+    let (order, family, gamma) = if order_family == OrderFamily::Bessel {
+        let (ord, gam) = estimate_bessel_order_and_gamma(nat, spec.gpass_db, spec.gstop_db)?;
+        (
+            ord,
+            FilterFamily::Bessel {
+                norm: BesselNorm::Cutoff3dB,
+            },
+            gam,
+        )
+    } else {
+        let order_f = match order_family {
+            OrderFamily::Butterworth => (eps_s / eps_p).ln() / nat.ln(),
+            OrderFamily::Chebyshev1 | OrderFamily::Chebyshev2 => {
+                (eps_s / eps_p).acosh() / nat.acosh()
             }
-            (ellipk(k)? * ellipk_comp(k1)?) / (ellipk_comp(k)? * ellipk(k1)?)
-        }
-    };
-
-    if !order_f.is_finite() || order_f <= 0.0 {
-        return Err(FilterError::OrderTooHigh {
-            order: usize::MAX,
-            max: max_order,
-        });
-    }
-    let adjusted = (order_f - 1e-12).ceil().max(1.0);
-    if adjusted > max_order as f64 {
-        let reported = if adjusted >= usize::MAX as f64 {
-            usize::MAX
-        } else {
-            adjusted as usize
+            OrderFamily::Elliptic => {
+                let k = 1.0 / nat;
+                let k1 = eps_p / eps_s;
+                if k >= 1.0 || k <= 0.0 || k1 <= 0.0 || k1 >= 1.0 {
+                    return Err(FilterError::OrderTooHigh {
+                        order: usize::MAX,
+                        max: max_order,
+                    });
+                }
+                (ellipk(k)? * ellipk_comp(k1)?) / (ellipk_comp(k)? * ellipk(k1)?)
+            }
+            OrderFamily::Bessel => unreachable!(),
         };
-        return Err(FilterError::OrderTooHigh {
-            order: reported,
-            max: max_order,
-        });
-    }
-    let order = adjusted as usize;
 
-    let (family, gamma) = match order_family {
-        OrderFamily::Butterworth => (FilterFamily::Butterworth, eps_p.powf(-1.0 / order as f64)),
-        OrderFamily::Chebyshev1 => (
-            FilterFamily::Chebyshev1 {
-                ripple_db: spec.gpass_db,
-            },
-            1.0,
-        ),
-        OrderFamily::Chebyshev2 => (
-            FilterFamily::Chebyshev2 {
-                stopband_atten_db: spec.gstop_db,
-            },
-            ((eps_s / eps_p).acosh() / order as f64).cosh(),
-        ),
-        OrderFamily::Elliptic => (
-            FilterFamily::Elliptic {
-                ripple_db: spec.gpass_db,
-                stopband_atten_db: spec.gstop_db,
-            },
-            1.0,
-        ),
+        if !order_f.is_finite() || order_f <= 0.0 {
+            return Err(FilterError::OrderTooHigh {
+                order: usize::MAX,
+                max: max_order,
+            });
+        }
+        let adjusted = (order_f - 1e-12).ceil().max(1.0);
+        if adjusted > max_order as f64 {
+            let reported = if adjusted >= usize::MAX as f64 {
+                usize::MAX
+            } else {
+                adjusted as usize
+            };
+            return Err(FilterError::OrderTooHigh {
+                order: reported,
+                max: max_order,
+            });
+        }
+        let order = adjusted as usize;
+
+        let (family, gamma) = match order_family {
+            OrderFamily::Butterworth => (FilterFamily::Butterworth, eps_p.powf(-1.0 / order as f64)),
+            OrderFamily::Chebyshev1 => (
+                FilterFamily::Chebyshev1 {
+                    ripple_db: spec.gpass_db,
+                },
+                1.0,
+            ),
+            OrderFamily::Chebyshev2 => (
+                FilterFamily::Chebyshev2 {
+                    stopband_atten_db: spec.gstop_db,
+                },
+                ((eps_s / eps_p).acosh() / order as f64).cosh(),
+            ),
+            OrderFamily::Elliptic => (
+                FilterFamily::Elliptic {
+                    ripple_db: spec.gpass_db,
+                    stopband_atten_db: spec.gstop_db,
+                },
+                1.0,
+            ),
+            OrderFamily::Bessel => unreachable!(),
+        };
+        (order, family, gamma)
     };
 
     let band = match warped_edges {
@@ -352,9 +381,55 @@ pub fn cheb2ord(spec: &FilterMaskSpec) -> FilterResult<OrderEstimate> {
     estimate_filter_order(OrderFamily::Chebyshev2, spec)
 }
 
+/// Sucht die kleinste Bessel-Thomson-Ordnung `1..=MAX_BESSEL_ORDER`, deren `-3 dB`-normierter
+/// Prototyp die Toleranzmaske `(nat, gpass_db, gstop_db)` erfüllt, und gibt `(order, 1 / omega_p)` zurück.
+fn estimate_bessel_order_and_gamma(
+    nat: f64,
+    gpass_db: f64,
+    gstop_db: f64,
+) -> FilterResult<(usize, f64)> {
+    let target_pass = 10.0_f64.powf(-gpass_db / 20.0);
+    for order in 1..=MAX_BESSEL_ORDER {
+        let proto = besselap(order, BesselNorm::Cutoff3dB)?;
+        let mut lo = 0.0_f64;
+        let mut hi = 1.0_f64;
+        while proto.magnitude_omega(hi) > target_pass {
+            hi *= 2.0;
+            if hi > 1e6 {
+                return Err(FilterError::ConvergenceFailure {
+                    context: "besselord Klammersuche",
+                    iterations: 64,
+                });
+            }
+        }
+        for _ in 0..64 {
+            let mid = 0.5 * (lo + hi);
+            if proto.magnitude_omega(mid) > target_pass {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let omega_p = 0.5 * (lo + hi);
+        let omega_s = nat * omega_p;
+        if proto.magnitude_db_omega(omega_s) <= -gstop_db {
+            return Ok((order, 1.0 / omega_p));
+        }
+    }
+    Err(FilterError::OrderTooHigh {
+        order: MAX_BESSEL_ORDER + 1,
+        max: MAX_BESSEL_ORDER,
+    })
+}
+
 /// Berechnet die minimale elliptische (Cauer-)Ordnung und Durchlass-Eckfrequenz(en).
 pub fn ellipord(spec: &FilterMaskSpec) -> FilterResult<OrderEstimate> {
     estimate_filter_order(OrderFamily::Elliptic, spec)
+}
+
+/// Berechnet die minimale Bessel-Thomson-Ordnung (`1..=24`) und -3-dB-Eckfrequenz(en).
+pub fn besselord(spec: &FilterMaskSpec) -> FilterResult<OrderEstimate> {
+    estimate_filter_order(OrderFamily::Bessel, spec)
 }
 
 /// Entwirft ein rein analoges Filter direkt aus einer Toleranzmaske (`sample_rate_hz == None`).
@@ -461,6 +536,7 @@ mod tests {
             OrderFamily::Butterworth => eps_p.powf(-1.0 / order as f64),
             OrderFamily::Chebyshev1 | OrderFamily::Elliptic => 1.0,
             OrderFamily::Chebyshev2 => ((eps_s / eps_p).acosh() / order as f64).cosh(),
+            OrderFamily::Bessel => unreachable!(),
         };
 
         match spec.edges {
@@ -584,7 +660,6 @@ mod tests {
                     | FilterBand::Bandstop { low_hz, high_hz } => {
                         assert!(low_hz > 0.0 && low_hz < high_hz && high_hz < fs * 0.5);
                     }
-                    FilterBand::Allpass { .. } => unreachable!(),
                 }
             }
             assert!(est_e.order <= est_c1.order);
@@ -623,14 +698,110 @@ mod tests {
             OrderFamily::Chebyshev1,
             OrderFamily::Chebyshev2,
             OrderFamily::Elliptic,
+            OrderFamily::Bessel,
         ] {
+            let res = estimate_filter_order(family, &razor_thin);
             assert!(
-                matches!(
-                    estimate_filter_order(family, &razor_thin),
-                    Err(FilterError::OrderTooHigh { .. })
-                ),
-                "Erwartete OrderTooHigh für {family:?}"
+                matches!(res, Err(FilterError::OrderTooHigh { .. })),
+                "Erwartete OrderTooHigh für {family:?}, erhalten: {res:?}"
             );
         }
+    }
+
+    #[test]
+    fn besselord_meets_all_four_bands_analog_and_digital_and_is_minimal() {
+        let specs = [
+            FilterMaskSpec {
+                edges: BandEdgesSpec::Lowpass {
+                    pass_hz: 1_000.0,
+                    stop_hz: 4_000.0,
+                },
+                gpass_db: 3.0,
+                gstop_db: 35.0,
+                sample_rate_hz: None,
+            },
+            FilterMaskSpec {
+                edges: BandEdgesSpec::Highpass {
+                    stop_hz: 500.0,
+                    pass_hz: 2_000.0,
+                },
+                gpass_db: 3.0,
+                gstop_db: 35.0,
+                sample_rate_hz: None,
+            },
+            FilterMaskSpec {
+                edges: BandEdgesSpec::Bandpass {
+                    stop_low_hz: 200.0,
+                    pass_low_hz: 800.0,
+                    pass_high_hz: 2_000.0,
+                    stop_high_hz: 8_000.0,
+                },
+                gpass_db: 3.0,
+                gstop_db: 30.0,
+                sample_rate_hz: None,
+            },
+            FilterMaskSpec {
+                edges: BandEdgesSpec::Bandstop {
+                    pass_low_hz: 250.0,
+                    stop_low_hz: 1_000.0,
+                    stop_high_hz: 1_500.0,
+                    pass_high_hz: 6_000.0,
+                },
+                gpass_db: 3.0,
+                gstop_db: 25.0,
+                sample_rate_hz: None,
+            },
+        ];
+
+        for spec in &specs {
+            let (est, zpk) = design_analog_from_mask(OrderFamily::Bessel, spec).unwrap();
+            assert!(zpk.is_stable());
+            let (pass_edges, stop_edges) = match spec.edges {
+                BandEdgesSpec::Lowpass { pass_hz, stop_hz }
+                | BandEdgesSpec::Highpass { stop_hz, pass_hz } => (vec![pass_hz], vec![stop_hz]),
+                BandEdgesSpec::Bandpass {
+                    pass_low_hz,
+                    pass_high_hz,
+                    stop_low_hz,
+                    stop_high_hz,
+                }
+                | BandEdgesSpec::Bandstop {
+                    pass_low_hz,
+                    pass_high_hz,
+                    stop_low_hz,
+                    stop_high_hz,
+                } => (
+                    vec![pass_low_hz, pass_high_hz],
+                    vec![stop_low_hz, stop_high_hz],
+                ),
+            };
+            for fp in pass_edges {
+                assert!(-zpk.magnitude_db_hz(fp) <= spec.gpass_db + 1e-8);
+            }
+            for fs in stop_edges {
+                assert!(-zpk.magnitude_db_hz(fs) >= spec.gstop_db - 1e-8);
+            }
+            assert!(est.order >= 2);
+        }
+
+        // Digital vorgewarpte Bessel-Ordnung + Minimalitätsnachweis.
+        let fs = 48_000.0;
+        let dig = FilterMaskSpec {
+            edges: BandEdgesSpec::Lowpass {
+                pass_hz: 1_500.0,
+                stop_hz: 5_000.0,
+            },
+            gpass_db: 3.0,
+            gstop_db: 40.0,
+            sample_rate_hz: Some(fs),
+        };
+        let (est, sos) = crate::SosFilter::design_from_mask(OrderFamily::Bessel, &dig).unwrap();
+        assert_eq!(est, besselord(&dig).unwrap());
+        assert!(sos.is_stable());
+        assert!(-sos.magnitude_db_hz(1_500.0, fs).unwrap() <= 3.0 + 1e-8);
+        assert!(-sos.magnitude_db_hz(5_000.0, fs).unwrap() >= 40.0 - 1e-8);
+
+        let sub = crate::SosFilter::design(est.family, est.order - 1, est.band, fs).unwrap();
+        assert!(-sub.magnitude_db_hz(5_000.0, fs).unwrap() < 40.0);
     }
 }

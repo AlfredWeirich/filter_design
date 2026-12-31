@@ -2,7 +2,9 @@
 
 use core::f64::consts::LN_10;
 
-use crate::error::{FilterError, FilterResult};
+use filter_design::FilterError;
+
+use crate::error::{LspError, LspResult};
 
 /// Start-Topologie einer passiven LC-Abzweigschaltung (Ladder Network) an der Quellenseite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +23,9 @@ pub enum StagePlacement {
     Series,
     /// Im Querzweig (Parallel / Shunt) vom Knoten gegen Masse.
     Shunt,
+    /// Überbrücktes T-Glied (Bridged-T) mit vier Teil-Zweipolen
+    /// (`[left_series, right_series, center_shunt, bridge]`).
+    BridgedT,
 }
 
 /// Abschlussbedingungen an Quelle und Last eines passiven LC-Filters.
@@ -44,7 +49,7 @@ pub enum TerminationSpec {
 
 impl TerminationSpec {
     /// Prüft, ob alle Abschlusswiderstände endlich und strikt positiv sind.
-    pub fn validate(&self) -> FilterResult<()> {
+    pub fn validate(&self) -> LspResult<()> {
         match *self {
             Self::VoltageSource { load_ohm } => validate_pos("load_ohm", load_ohm),
             Self::DoublyTerminated {
@@ -90,10 +95,10 @@ impl TerminationSpec {
         source_ohm: f64,
         ripple_db: f64,
         topology: LcTopology,
-    ) -> FilterResult<Self> {
+    ) -> LspResult<Self> {
         validate_pos("source_ohm", source_ohm)?;
         if !ripple_db.is_finite() || ripple_db <= 0.0 {
-            return Err(FilterError::InvalidPassbandRipple(ripple_db));
+            return Err(FilterError::InvalidPassbandRipple(ripple_db).into());
         }
 
         let eps_sq = (0.1 * ripple_db * LN_10).exp_m1();
@@ -113,9 +118,9 @@ impl TerminationSpec {
     }
 }
 
-fn validate_pos(name: &'static str, value: f64) -> FilterResult<()> {
+fn validate_pos(name: &'static str, value: f64) -> LspResult<()> {
     if !value.is_finite() || value <= 0.0 {
-        return Err(FilterError::InvalidComponentValue { name, value });
+        return Err(LspError::InvalidComponentValue { name, value });
     }
     Ok(())
 }

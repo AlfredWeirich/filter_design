@@ -1,4 +1,4 @@
-//! Zeitbereichs-Stromsimulation via hermitescher Radix-2-FFT-Faltung.
+//! Zeitbereichs-Stromsimulation via hermitescher FFT-Faltung (Radix-2 & Bluestein Chirp-Z).
 //!
 //! Transformiert beliebige abgetastete Eingangsspannungen $v_{\text{amp}}(t)$ in den
 //! Frequenzbereich, multipliziert sie exakt mit den komplexen Übertragungsfunktionen und
@@ -7,9 +7,10 @@
 //! transformiert alle gewünschten Kanal- und Bauteilströme in den Zeitbereich zurück.
 
 use core::f64::consts::{PI, TAU};
+use filter_design::FilterError;
 use num_complex::Complex64;
 
-use crate::error::{FilterError, FilterResult};
+use crate::error::{LspError, LspResult};
 use crate::lc::LcFilter;
 use crate::sim::ac_branch::{
     FastBranchPort, FastBranchScratch, finish_branch_at_bus_fast, prepare_branch_at_bus_fast,
@@ -28,7 +29,7 @@ pub struct TransientConfig {
 
 impl TransientConfig {
     /// Standard-Konfiguration mit `100 ms` Ausschwing-Padding.
-    pub fn new(sample_rate_hz: f64) -> FilterResult<Self> {
+    pub fn new(sample_rate_hz: f64) -> LspResult<Self> {
         validate_sample_rate(sample_rate_hz)?;
         Ok(Self {
             sample_rate_hz,
@@ -37,7 +38,7 @@ impl TransientConfig {
     }
 
     /// Periodische Konfiguration ohne Null-Padding (exakt für stationäre ganzperiodische Signale).
-    pub fn periodic(sample_rate_hz: f64) -> FilterResult<Self> {
+    pub fn periodic(sample_rate_hz: f64) -> LspResult<Self> {
         validate_sample_rate(sample_rate_hz)?;
         Ok(Self {
             sample_rate_hz,
@@ -101,14 +102,20 @@ pub fn simulate_branch_transient(
     filter: &LcFilter,
     v_source: &[f64],
     config: TransientConfig,
-) -> FilterResult<BranchTransientResult> {
+) -> LspResult<BranchTransientResult> {
     validate_signal(v_source, config.sample_rate_hz)?;
 
     let len = v_source.len();
-    let n_fft = (len + config.ringdown_pad_samples)
-        .max(2)
-        .next_power_of_two();
+    let n_fft = if config.ringdown_pad_samples == 0 {
+        len
+    } else {
+        (len + config.ringdown_pad_samples)
+            .max(2)
+            .next_power_of_two()
+    };
     let half = n_fft / 2;
+    let has_nyquist = n_fft >= 2 && n_fft.is_multiple_of(2);
+    let pos_end = if has_nyquist { half } else { half + 1 };
     let fs = config.sample_rate_hz;
 
     let mut x_spec = vec![Complex64::new(0.0, 0.0); n_fft];
@@ -149,7 +156,7 @@ pub fn simulate_branch_transient(
     }
 
     // Positive Frequenzen ohne String-/Vec-Allokationen pro Bin.
-    for (m, &xm) in x_spec.iter().enumerate().take(half).skip(1) {
+    for (m, &xm) in x_spec.iter().enumerate().take(pos_end).skip(1) {
         let f = (m as f64) * fs / (n_fft as f64);
         let port = solve_branch_from_source_fast(filter, f, Complex64::new(1.0, 0.0), &mut scratch)?;
         let mir = n_fft - m;
@@ -163,20 +170,22 @@ pub fn simulate_branch_transient(
         }
     }
 
-    // Nyquist-Bin (rein reell).
-    let nyq_port = solve_branch_from_source_fast(
-        filter,
-        0.5 * fs,
-        Complex64::new(1.0, 0.0),
-        &mut scratch,
-    )?;
-    let xh = x_spec[half].re;
-    s_v_in[half] = Complex64::new(nyq_port.v_in.re * xh, 0.0);
-    s_i_in[half] = Complex64::new(nyq_port.i_in.re * xh, 0.0);
-    s_v_load[half] = Complex64::new(nyq_port.v_load.re * xh, 0.0);
-    s_i_load[half] = Complex64::new(nyq_port.i_load.re * xh, 0.0);
-    for (k, &ic) in scratch.comp_currents().iter().enumerate() {
-        s_comp_half[k][half] = Complex64::new(ic.re * xh, 0.0);
+    // Nyquist-Bin (rein reell, nur bei gerader FFT-Länge).
+    if has_nyquist {
+        let nyq_port = solve_branch_from_source_fast(
+            filter,
+            0.5 * fs,
+            Complex64::new(1.0, 0.0),
+            &mut scratch,
+        )?;
+        let xh = x_spec[half].re;
+        s_v_in[half] = Complex64::new(nyq_port.v_in.re * xh, 0.0);
+        s_i_in[half] = Complex64::new(nyq_port.i_in.re * xh, 0.0);
+        s_v_load[half] = Complex64::new(nyq_port.v_load.re * xh, 0.0);
+        s_i_load[half] = Complex64::new(nyq_port.i_load.re * xh, 0.0);
+        for (k, &ic) in scratch.comp_currents().iter().enumerate() {
+            s_comp_half[k][half] = Complex64::new(ic.re * xh, 0.0);
+        }
     }
 
     let time_s: Vec<f64> = (0..len).map(|n| (n as f64) / fs).collect();
@@ -212,14 +221,20 @@ impl MultiWayCrossover {
         &self,
         v_amp: &[f64],
         config: TransientConfig,
-    ) -> FilterResult<CrossoverTransientResult> {
+    ) -> LspResult<CrossoverTransientResult> {
         validate_signal(v_amp, config.sample_rate_hz)?;
 
         let len = v_amp.len();
-        let n_fft = (len + config.ringdown_pad_samples)
-            .max(2)
-            .next_power_of_two();
+        let n_fft = if config.ringdown_pad_samples == 0 {
+            len
+        } else {
+            (len + config.ringdown_pad_samples)
+                .max(2)
+                .next_power_of_two()
+        };
         let half = n_fft / 2;
+        let has_nyquist = n_fft >= 2 && n_fft.is_multiple_of(2);
+        let pos_end = if has_nyquist { half } else { half + 1 };
         let n_bins = half + 1;
         let fs = config.sample_rate_hz;
 
@@ -275,7 +290,7 @@ impl MultiWayCrossover {
                                         scratches: &mut [FastBranchScratch],
                                         z_pairs: &mut [(Complex64, Complex64)],
                                         ports: &mut [FastBranchPort]|
-         -> FilterResult<(Complex64, Complex64)> {
+         -> LspResult<(Complex64, Complex64)> {
             let mut y_total = Complex64::new(0.0, 0.0);
             let mut short_count = 0usize;
             for (w, way) in self.ways.iter().enumerate() {
@@ -290,7 +305,7 @@ impl MultiWayCrossover {
 
             if short_count > 0 {
                 if self.amp_output_ohm <= 0.0 {
-                    return Err(FilterError::SynthesisFailed(
+                    return Err(LspError::SynthesisFailed(
                         "Kurzschluss (Z_in = 0 Ω) in einem Zweig an idealer Verstärkerquelle (R_amp = 0)"
                             .into(),
                     ));
@@ -359,7 +374,7 @@ impl MultiWayCrossover {
         }
 
         // Positive Frequenzen (allokationsfrei pro Bin).
-        for (m, &xm) in x_spec.iter().enumerate().take(half).skip(1) {
+        for (m, &xm) in x_spec.iter().enumerate().take(pos_end).skip(1) {
             let f = (m as f64) * fs / (n_fft as f64);
             let (v_bus_u, i_amp_u) = solve_unit_crossover_bin(
                 f,
@@ -382,23 +397,25 @@ impl MultiWayCrossover {
             }
         }
 
-        // Nyquist-Bin (rein reell).
-        let (nyq_v_bus, nyq_i_amp) = solve_unit_crossover_bin(
-            0.5 * fs,
-            &mut way_scratches,
-            &mut way_z_pair,
-            &mut way_ports,
-        )?;
-        let xh = x_spec[half].re;
-        s_v_bus[half] = Complex64::new(nyq_v_bus.re * xh, 0.0);
-        s_i_amp[half] = Complex64::new(nyq_i_amp.re * xh, 0.0);
-        for w in 0..n_ways {
-            s_way_v_in[w][half] = Complex64::new(way_ports[w].v_in.re * xh, 0.0);
-            s_way_i_in[w][half] = Complex64::new(way_ports[w].i_in.re * xh, 0.0);
-            s_way_v_load[w][half] = Complex64::new(way_ports[w].v_load.re * xh, 0.0);
-            s_way_i_load[w][half] = Complex64::new(way_ports[w].i_load.re * xh, 0.0);
-            for (k, &ic) in way_scratches[w].comp_currents().iter().enumerate() {
-                s_way_comp[w][k][half] = Complex64::new(ic.re * xh, 0.0);
+        // Nyquist-Bin (rein reell, nur bei gerader FFT-Länge).
+        if has_nyquist {
+            let (nyq_v_bus, nyq_i_amp) = solve_unit_crossover_bin(
+                0.5 * fs,
+                &mut way_scratches,
+                &mut way_z_pair,
+                &mut way_ports,
+            )?;
+            let xh = x_spec[half].re;
+            s_v_bus[half] = Complex64::new(nyq_v_bus.re * xh, 0.0);
+            s_i_amp[half] = Complex64::new(nyq_i_amp.re * xh, 0.0);
+            for w in 0..n_ways {
+                s_way_v_in[w][half] = Complex64::new(way_ports[w].v_in.re * xh, 0.0);
+                s_way_i_in[w][half] = Complex64::new(way_ports[w].i_in.re * xh, 0.0);
+                s_way_v_load[w][half] = Complex64::new(way_ports[w].v_load.re * xh, 0.0);
+                s_way_i_load[w][half] = Complex64::new(way_ports[w].i_load.re * xh, 0.0);
+                for (k, &ic) in way_scratches[w].comp_currents().iter().enumerate() {
+                    s_way_comp[w][k][half] = Complex64::new(ic.re * xh, 0.0);
+                }
             }
         }
 
@@ -447,22 +464,23 @@ pub fn sine_wave(
     peak_volt: f64,
     num_samples: usize,
     sample_rate_hz: f64,
-) -> FilterResult<Vec<f64>> {
+) -> LspResult<Vec<f64>> {
     validate_sample_rate(sample_rate_hz)?;
     if !freq_hz.is_finite() || freq_hz <= 0.0 || freq_hz >= 0.5 * sample_rate_hz {
         return Err(FilterError::InvalidCutoff {
             cutoff_hz: freq_hz,
             nyquist_hz: 0.5 * sample_rate_hz,
-        });
+        }
+        .into());
     }
     if !peak_volt.is_finite() || peak_volt < 0.0 {
-        return Err(FilterError::InvalidComponentValue {
+        return Err(LspError::InvalidComponentValue {
             name: "peak_volt",
             value: peak_volt,
         });
     }
     if num_samples == 0 {
-        return Err(FilterError::SignalTooShort { len: 0, min_len: 1 });
+        return Err(FilterError::SignalTooShort { len: 0, min_len: 1 }.into());
     }
 
     let omega = TAU * freq_hz / sample_rate_hz;
@@ -478,22 +496,23 @@ pub fn sine_burst(
     burst_cycles: usize,
     total_samples: usize,
     sample_rate_hz: f64,
-) -> FilterResult<Vec<f64>> {
+) -> LspResult<Vec<f64>> {
     validate_sample_rate(sample_rate_hz)?;
     if !freq_hz.is_finite() || freq_hz <= 0.0 || freq_hz >= 0.5 * sample_rate_hz {
         return Err(FilterError::InvalidCutoff {
             cutoff_hz: freq_hz,
             nyquist_hz: 0.5 * sample_rate_hz,
-        });
+        }
+        .into());
     }
     if !peak_volt.is_finite() || peak_volt < 0.0 {
-        return Err(FilterError::InvalidComponentValue {
+        return Err(LspError::InvalidComponentValue {
             name: "peak_volt",
             value: peak_volt,
         });
     }
     if total_samples == 0 {
-        return Err(FilterError::SignalTooShort { len: 0, min_len: 1 });
+        return Err(FilterError::SignalTooShort { len: 0, min_len: 1 }.into());
     }
 
     let burst_len = (((burst_cycles as f64) * sample_rate_hz / freq_hz).round() as usize)
@@ -525,7 +544,7 @@ pub fn log_chirp(
     peak_volt: f64,
     num_samples: usize,
     sample_rate_hz: f64,
-) -> FilterResult<Vec<f64>> {
+) -> LspResult<Vec<f64>> {
     validate_sample_rate(sample_rate_hz)?;
     if !f_start_hz.is_finite()
         || !f_end_hz.is_finite()
@@ -536,10 +555,11 @@ pub fn log_chirp(
         return Err(FilterError::InvalidBandEdges {
             low_hz: f_start_hz,
             high_hz: f_end_hz,
-        });
+        }
+        .into());
     }
     if !peak_volt.is_finite() || peak_volt < 0.0 {
-        return Err(FilterError::InvalidComponentValue {
+        return Err(LspError::InvalidComponentValue {
             name: "peak_volt",
             value: peak_volt,
         });
@@ -548,7 +568,8 @@ pub fn log_chirp(
         return Err(FilterError::SignalTooShort {
             len: num_samples,
             min_len: 2,
-        });
+        }
+        .into());
     }
 
     let duration = ((num_samples - 1) as f64) / sample_rate_hz;
@@ -585,22 +606,74 @@ fn ifft_from_half_spectrum(
 ) -> Vec<f64> {
     let n_fft = work.len();
     let half = n_fft / 2;
+    let has_nyquist = n_fft >= 2 && n_fft.is_multiple_of(2);
+    let pos_end = if has_nyquist { half } else { half + 1 };
     work[0] = Complex64::new(half_bins[0].re, 0.0);
-    for m in 1..half {
-        let v = half_bins[m];
+    for (m, &v) in half_bins.iter().enumerate().take(pos_end).skip(1) {
         work[m] = v;
         work[n_fft - m] = v.conj();
     }
-    work[half] = Complex64::new(half_bins[half].re, 0.0);
+    if has_nyquist {
+        work[half] = Complex64::new(half_bins[half].re, 0.0);
+    }
     ifft_real_truncated(work, len)
 }
 
-/// Iterativer Radix-2 Cooley-Tukey FFT-/IFFT-Kern für Zweierpotenz-Längen `n >= 2`.
+/// Exakte FFT/IFFT beliebiger Länge `n`: Radix-2 für Zweierpotenzen, Bluestein Chirp-Z sonst.
 fn fft_in_place(buf: &mut [Complex64], inverse: bool) {
     let n = buf.len();
-    if n < 2 || !n.is_power_of_two() {
+    if n <= 1 {
         return;
     }
+    if n.is_power_of_two() {
+        fft_radix2_in_place(buf, inverse);
+    } else {
+        fft_bluestein_in_place(buf, inverse);
+    }
+}
+
+/// Exakte Bluestein-Chirp-Z-Transformation für beliebige Nicht-Zweierpotenz-Längen `n`.
+fn fft_bluestein_in_place(buf: &mut [Complex64], inverse: bool) {
+    let n = buf.len();
+    let m = (2 * n - 1).next_power_of_two();
+    let sign = if inverse { 1.0 } else { -1.0 };
+    let two_n = 2 * (n as u128);
+
+    let mut chirp = Vec::with_capacity(n);
+    for k in 0..n {
+        let phase_idx = ((k as u128) * (k as u128)) % two_n;
+        let angle = sign * PI * (phase_idx as f64) / (n as f64);
+        chirp.push(Complex64::new(angle.cos(), angle.sin()));
+    }
+
+    let mut a = vec![Complex64::new(0.0, 0.0); m];
+    let mut b = vec![Complex64::new(0.0, 0.0); m];
+    for k in 0..n {
+        a[k] = buf[k] * chirp[k];
+        let wc = chirp[k].conj();
+        b[k] = wc;
+        if k > 0 {
+            b[m - k] = wc;
+        }
+    }
+
+    fft_radix2_in_place(&mut a, false);
+    fft_radix2_in_place(&mut b, false);
+    for (ai, &bi) in a.iter_mut().zip(b.iter()) {
+        *ai *= bi;
+    }
+    fft_radix2_in_place(&mut a, true);
+
+    let scale = if inverse { 1.0 / (n as f64) } else { 1.0 };
+    for k in 0..n {
+        buf[k] = a[k] * chirp[k] * scale;
+    }
+}
+
+/// Iterativer Radix-2 Cooley-Tukey FFT-/IFFT-Kern für Zweierpotenz-Längen `n >= 2`.
+fn fft_radix2_in_place(buf: &mut [Complex64], inverse: bool) {
+    let n = buf.len();
+    debug_assert!(n >= 2 && n.is_power_of_two());
 
     // Bit-Reversal-Permutation.
     let mut j = 0usize;
@@ -645,21 +718,21 @@ fn fft_in_place(buf: &mut [Complex64], inverse: bool) {
     }
 }
 
-fn validate_sample_rate(sample_rate_hz: f64) -> FilterResult<()> {
+fn validate_sample_rate(sample_rate_hz: f64) -> LspResult<()> {
     if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
-        return Err(FilterError::InvalidSampleRate(sample_rate_hz));
+        return Err(FilterError::InvalidSampleRate(sample_rate_hz).into());
     }
     Ok(())
 }
 
-fn validate_signal(signal: &[f64], sample_rate_hz: f64) -> FilterResult<()> {
+fn validate_signal(signal: &[f64], sample_rate_hz: f64) -> LspResult<()> {
     validate_sample_rate(sample_rate_hz)?;
     if signal.is_empty() {
-        return Err(FilterError::SignalTooShort { len: 0, min_len: 1 });
+        return Err(FilterError::SignalTooShort { len: 0, min_len: 1 }.into());
     }
     for &x in signal {
         if !x.is_finite() {
-            return Err(FilterError::InvalidComponentValue {
+            return Err(LspError::InvalidComponentValue {
                 name: "v_sample",
                 value: x,
             });
@@ -679,14 +752,68 @@ mod tests {
 
     #[test]
     fn fft_roundtrip_is_exact_to_machine_precision() {
-        let orig: Vec<Complex64> = (0..128)
-            .map(|i| Complex64::new((0.17 * i as f64).sin(), (0.29 * i as f64).cos()))
-            .collect();
-        let mut buf = orig.clone();
-        fft_in_place(&mut buf, false);
-        fft_in_place(&mut buf, true);
-        for (a, b) in orig.iter().zip(buf.iter()) {
-            assert!((a - b).norm() < 1e-13);
+        for n in [128usize, 97, 480, 500] {
+            let orig: Vec<Complex64> = (0..n)
+                .map(|i| Complex64::new((0.17 * i as f64).sin(), (0.29 * i as f64).cos()))
+                .collect();
+            let mut buf = orig.clone();
+            fft_in_place(&mut buf, false);
+            fft_in_place(&mut buf, true);
+            for (a, b) in orig.iter().zip(buf.iter()) {
+                assert!(
+                    (a - b).norm() < 1e-13,
+                    "FFT-Roundtrip-Fehler bei N={n}: {:e}",
+                    (a - b).norm()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn periodic_non_power_of_two_matches_ac_solver_over_full_buffer() {
+        let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
+        let woofer = LcFilter::design(
+            FilterFamily::LinkwitzRiley,
+            2,
+            FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+            term,
+            LcTopology::TSeriesFirst,
+        )
+        .unwrap();
+        let tweeter = LcFilter::design(
+            FilterFamily::LinkwitzRiley,
+            2,
+            FilterBand::Highpass { cutoff_hz: 1_000.0 },
+            term,
+            LcTopology::TSeriesFirst,
+        )
+        .unwrap();
+        let xo = MultiWayCrossover::new(
+            10.0,
+            0.05,
+            vec![
+                CrossoverWay::normal("Woofer", woofer),
+                CrossoverWay::inverted("Tweeter", tweeter),
+            ],
+        )
+        .unwrap();
+
+        let v_peak = SQRT_2 * 10.0;
+        let ac = xo.solve_ac_hz(1_000.0).unwrap();
+        for (len, fs) in [(480usize, 48_000.0), (483usize, 48_300.0)] {
+            let v_in = sine_wave(1_000.0, v_peak, len, fs).unwrap();
+            let tr = xo
+                .simulate_transient(&v_in, TransientConfig::periodic(fs).unwrap())
+                .unwrap();
+            let i_amp_ref = Complex64::new(0.0, -v_peak) * (ac.i_amp_rms / ac.v_amp_rms);
+            for (n, &got) in tr.i_amp.iter().enumerate().take(len) {
+                let phase = TAU * 1_000.0 * (n as f64) / fs;
+                let expected = (i_amp_ref * Complex64::from_polar(1.0, phase)).re;
+                assert!(
+                    (got - expected).abs() < 1e-11,
+                    "Abweichung bei N={len}, fs={fs}, n={n}: got={got}, exp={expected}"
+                );
+            }
         }
     }
 

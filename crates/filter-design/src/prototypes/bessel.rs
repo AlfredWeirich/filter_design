@@ -1,15 +1,17 @@
 //! Normierter analoger Bessel-Thomson-Tiefpass-Prototyp (maximal flache Gruppenlaufzeit).
 
-use core::f64::consts::FRAC_1_SQRT_2;
+use core::f64::consts::{FRAC_1_SQRT_2, TAU};
 use num_complex::Complex64;
 
 use crate::error::{FilterError, FilterResult};
-use crate::math::poly::Poly;
+use crate::math::poly::enforce_conjugate_symmetry;
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::prototypes::BesselNorm;
 use crate::zpk::AnalogZpk;
 
 /// Maximal unterstützte Ordnung für Bessel-Thomson-Prototypen.
-const MAX_BESSEL_ORDER: usize = 24;
+pub const MAX_BESSEL_ORDER: usize = 24;
 
 /// Erzeugt einen normierten analogen Bessel-Thomson-Tiefpass-Prototyp der Ordnung `order`
 /// mit der gewählten Normierungskonvention [`BesselNorm`].
@@ -30,8 +32,7 @@ pub fn besselap(order: usize, norm: BesselNorm) -> FilterResult<AnalogZpk> {
         });
     }
 
-    let theta = reverse_bessel_poly(order);
-    let mut poles = theta.roots()?;
+    let mut poles = reverse_bessel_roots_dd(order)?;
 
     if poles.iter().any(|p| p.re >= 0.0) {
         return Err(FilterError::ConvergenceFailure {
@@ -60,23 +61,218 @@ pub fn besselap(order: usize, norm: BesselNorm) -> FilterResult<AnalogZpk> {
     AnalogZpk::new(Vec::new(), poles, gain)
 }
 
-/// Rekursiver Aufbau des reversen Bessel-Polynoms $\theta_N(s)$.
-fn reverse_bessel_poly(order: usize) -> Poly {
-    if order == 1 {
-        return Poly::new(vec![1.0, 1.0]);
-    }
-    let mut p_prev2 = Poly::one();
-    let mut p_prev1 = Poly::new(vec![1.0, 1.0]);
-    let s_sq = Poly::monomial(1.0, 2);
+/// 106-Bit-Double-Double-Zahl (`hi + lo`) für hochpräzise Bessel-Wurzelsuche.
+#[derive(Clone, Copy, Debug)]
+struct Dd(f64, f64);
 
+impl Dd {
+    const ZERO: Self = Self(0.0, 0.0);
+    const ONE: Self = Self(1.0, 0.0);
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ComplexDd {
+    re: Dd,
+    im: Dd,
+}
+
+impl ComplexDd {
+    const ZERO: Self = Self {
+        re: Dd::ZERO,
+        im: Dd::ZERO,
+    };
+    const ONE: Self = Self {
+        re: Dd::ONE,
+        im: Dd::ZERO,
+    };
+}
+
+#[inline]
+fn two_sum(a: f64, b: f64) -> Dd {
+    let s = a + b;
+    let v = s - a;
+    let e = (a - (s - v)) + (b - v);
+    Dd(s, e)
+}
+
+#[inline]
+fn two_prod(a: f64, b: f64) -> Dd {
+    let p = a * b;
+    Dd(p, a.mul_add(b, -p))
+}
+
+#[inline]
+fn dd_add(a: Dd, b: Dd) -> Dd {
+    let s = two_sum(a.0, b.0);
+    two_sum(s.0, s.1 + a.1 + b.1)
+}
+
+#[inline]
+fn dd_sub(a: Dd, b: Dd) -> Dd {
+    dd_add(a, Dd(-b.0, -b.1))
+}
+
+#[inline]
+fn dd_mul(a: Dd, b: Dd) -> Dd {
+    let p = two_prod(a.0, b.0);
+    two_sum(p.0, p.1 + a.0 * b.1 + a.1 * b.0)
+}
+
+#[inline]
+fn dd_mul_f64(a: Dd, b: f64) -> Dd {
+    let p = two_prod(a.0, b);
+    two_sum(p.0, p.1 + a.1 * b)
+}
+
+#[inline]
+fn dd_div(a: Dd, b: Dd) -> Dd {
+    let q1 = a.0 / b.0;
+    let r1 = dd_sub(a, dd_mul_f64(b, q1));
+    let q2 = r1.0 / b.0;
+    let r2 = dd_sub(r1, dd_mul_f64(b, q2));
+    let q3 = r2.0 / b.0;
+    let s = two_sum(q1, q2);
+    two_sum(s.0, s.1 + q3)
+}
+
+#[inline]
+fn cdd_add(a: ComplexDd, b: ComplexDd) -> ComplexDd {
+    ComplexDd {
+        re: dd_add(a.re, b.re),
+        im: dd_add(a.im, b.im),
+    }
+}
+
+#[inline]
+fn cdd_sub(a: ComplexDd, b: ComplexDd) -> ComplexDd {
+    ComplexDd {
+        re: dd_sub(a.re, b.re),
+        im: dd_sub(a.im, b.im),
+    }
+}
+
+#[inline]
+fn cdd_mul(a: ComplexDd, b: ComplexDd) -> ComplexDd {
+    ComplexDd {
+        re: dd_sub(dd_mul(a.re, b.re), dd_mul(a.im, b.im)),
+        im: dd_add(dd_mul(a.re, b.im), dd_mul(a.im, b.re)),
+    }
+}
+
+#[inline]
+fn cdd_div(a: ComplexDd, b: ComplexDd) -> ComplexDd {
+    let den = dd_add(dd_mul(b.re, b.re), dd_mul(b.im, b.im));
+    ComplexDd {
+        re: dd_div(dd_add(dd_mul(a.re, b.re), dd_mul(a.im, b.im)), den),
+        im: dd_div(dd_sub(dd_mul(a.im, b.re), dd_mul(a.re, b.im)), den),
+    }
+}
+
+/// Berechnet die Wurzeln des reversen Bessel-Polynoms $\theta_N(s)$ per Aberth-Ehrlich-Verfahren
+/// in 106-Bit-Double-Double-Arithmetik (Kompensation der Monom-Konditionszahl bis $N = 24$).
+fn reverse_bessel_roots_dd(order: usize) -> FilterResult<Vec<Complex64>> {
+    const MAX_DD_ITER: usize = 128;
+
+    if order == 1 {
+        return Ok(vec![Complex64::new(-1.0, 0.0)]);
+    }
+
+    // Rekursiver Aufbau von theta_N(s) in Double-Double.
+    let mut p_prev2 = vec![Dd::ONE];
+    let mut p_prev1 = vec![Dd::ONE, Dd::ONE];
     for k in 2..=order {
-        let term1 = p_prev1.scale((2 * k - 1) as f64);
-        let term2 = &s_sq * &p_prev2;
-        let next = &term1 + &term2;
+        let c = (2 * k - 1) as f64;
+        let mut next = vec![Dd::ZERO; k + 1];
+        for (dst, &v) in next.iter_mut().zip(p_prev1.iter()) {
+            *dst = dd_add(*dst, dd_mul_f64(v, c));
+        }
+        for (dst, &v) in next[2..].iter_mut().zip(p_prev2.iter()) {
+            *dst = dd_add(*dst, v);
+        }
         p_prev2 = p_prev1;
         p_prev1 = next;
     }
-    p_prev1
+    let coeffs = p_prev1;
+
+    // Geometrische Skalierung s = R * w.
+    let r_dd = Dd(coeffs[0].0.powf(1.0 / order as f64), 0.0);
+    let mut scaled = vec![Dd::ZERO; order + 1];
+    let mut pow_r = Dd::ONE;
+    for k in (0..=order).rev() {
+        scaled[k] = dd_div(coeffs[k], pow_r);
+        pow_r = dd_mul(pow_r, r_dd);
+    }
+    scaled[order] = Dd::ONE;
+
+    // Asymmetrische Initialisierung auf einem Kreis außerhalb des Einheitskreises.
+    let init_r = 1.0 + 1.0 / order as f64;
+    let mut w: Vec<ComplexDd> = (0..order)
+        .map(|k| {
+            let angle = TAU * k as f64 / order as f64 + 0.137_654;
+            ComplexDd {
+                re: Dd(init_r * angle.cos(), 0.0),
+                im: Dd(init_r * angle.sin(), 0.0),
+            }
+        })
+        .collect();
+
+    let mut converged = false;
+    for _ in 0..MAX_DD_ITER {
+        let mut max_step = 0.0_f64;
+        for i in 0..order {
+            let wi = w[i];
+            let mut p = ComplexDd {
+                re: scaled[order],
+                im: Dd::ZERO,
+            };
+            let mut dp = ComplexDd::ZERO;
+            for &ck in scaled[..order].iter().rev() {
+                dp = cdd_add(cdd_mul(dp, wi), p);
+                let pw = cdd_mul(p, wi);
+                p = ComplexDd {
+                    re: dd_add(pw.re, ck),
+                    im: pw.im,
+                };
+            }
+            if p.re.0 == 0.0 && p.im.0 == 0.0 {
+                continue;
+            }
+            let ratio = cdd_div(p, dp);
+            let mut sum = ComplexDd::ZERO;
+            for (j, &wj) in w.iter().enumerate() {
+                if j != i {
+                    let diff = cdd_sub(wi, wj);
+                    if diff.re.0 != 0.0 || diff.im.0 != 0.0 {
+                        sum = cdd_add(sum, cdd_div(ComplexDd::ONE, diff));
+                    }
+                }
+            }
+            let step = cdd_div(ratio, cdd_sub(ComplexDd::ONE, cdd_mul(ratio, sum)));
+            w[i] = cdd_sub(wi, step);
+            let step_norm = step.re.0.hypot(step.im.0);
+            if step_norm > max_step {
+                max_step = step_norm;
+            }
+        }
+        if max_step < 1e-18 {
+            converged = true;
+            break;
+        }
+    }
+
+    if !converged {
+        return Err(FilterError::ConvergenceFailure {
+            context: "Bessel Double-Double Aberth-Ehrlich",
+            iterations: MAX_DD_ITER,
+        });
+    }
+
+    let mut roots: Vec<Complex64> = w
+        .into_iter()
+        .map(|wi| Complex64::new(dd_mul(wi.re, r_dd).0, dd_mul(wi.im, r_dd).0))
+        .collect();
+    enforce_conjugate_symmetry(&mut roots);
+    Ok(roots)
 }
 
 /// Berechnet $\prod_k (-p_k)$ als reellen DC-Verstärkungsfaktor.
@@ -90,7 +286,7 @@ fn real_product_neg_poles(poles: &[Complex64]) -> f64 {
 /// Bestimmt per Bisektion die -3,01-dB-Eckfrequenz $\Omega_{3\text{dB}}$ von `raw_zpk`.
 fn find_3db_frequency(raw_zpk: &AnalogZpk) -> FilterResult<f64> {
     let mut lo = 0.0_f64;
-    let mut hi = ((2 * raw_zpk.poles.len()) as f64).sqrt().max(2.0);
+    let mut hi = ((2 * raw_zpk.poles().len()) as f64).sqrt().max(2.0);
     while raw_zpk.magnitude_omega(hi) > FRAC_1_SQRT_2 {
         hi *= 2.0;
         if hi > 1e6 {
@@ -153,7 +349,25 @@ mod tests {
             // 3. Phase-Normierung: Produkt der Polbeträge = 1 (gain = 1)
             let ph = besselap(order, BesselNorm::Phase).unwrap();
             assert!(ph.is_stable());
-            assert_abs_diff_eq!(ph.gain, 1.0, epsilon = 1e-11);
+            assert_abs_diff_eq!(ph.gain(), 1.0, epsilon = 1e-11);
+            assert_abs_diff_eq!(ph.magnitude_omega(0.0), 1.0, epsilon = 1e-11);
+        }
+
+        // Alle drei Normierungen über den gesamten unterstützten Ordnungsbereich 1..=MAX_BESSEL_ORDER.
+        for order in 1..=MAX_BESSEL_ORDER {
+            let gd = besselap(order, BesselNorm::GroupDelay).unwrap();
+            assert!(gd.is_stable());
+            assert_abs_diff_eq!(gd.magnitude_omega(0.0), 1.0, epsilon = 1e-11);
+            assert_abs_diff_eq!(gd.group_delay_omega(0.0), 1.0, epsilon = 1e-11);
+
+            let c3 = besselap(order, BesselNorm::Cutoff3dB).unwrap();
+            assert!(c3.is_stable());
+            assert_abs_diff_eq!(c3.magnitude_omega(0.0), 1.0, epsilon = 1e-11);
+            assert_abs_diff_eq!(c3.magnitude_omega(1.0), FRAC_1_SQRT_2, epsilon = 1e-11);
+
+            let ph = besselap(order, BesselNorm::Phase).unwrap();
+            assert!(ph.is_stable());
+            assert_abs_diff_eq!(ph.gain(), 1.0, epsilon = 1e-11);
             assert_abs_diff_eq!(ph.magnitude_omega(0.0), 1.0, epsilon = 1e-11);
         }
     }

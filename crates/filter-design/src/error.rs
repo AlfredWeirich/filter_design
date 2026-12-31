@@ -1,11 +1,15 @@
-//! Domänenspezifische Fehlertypen für das digitale und passive Filterdesign.
+//! Domänenspezifische Fehlertypen für das analoge und digitale Filterdesign.
 
 use thiserror::Error;
+
+#[allow(unused_imports)]
+use crate::prelude::*;
 
 /// Einheitlicher Ergebnistyp für sämtliche Operationen in `filter_design`.
 pub type FilterResult<T> = Result<T, FilterError>;
 
-/// Fehler beim Entwurf, der Transformation, Synthese, Simulation oder Optimierung von Filtern.
+/// Fehler beim Entwurf, der Transformation, Filterung oder Optimierung von Filtern.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum FilterError {
     /// Die Filterordnung muss mindestens `1` sein.
@@ -29,6 +33,10 @@ pub enum FilterError {
         /// Maximal unterstützte Ordnung.
         max: usize,
     },
+
+    /// Für einen digitalen Maskenentwurf fehlt die Abtastrate `sample_rate_hz`.
+    #[error("Fehlende Abtastrate: digitaler Entwurf erfordert sample_rate_hz = Some(fs)")]
+    MissingSampleRate,
 
     /// Die Abtastrate muss endlich und strikt positiv sein.
     #[error("Ungültige Abtastrate: {0} Hz (muss endlich und > 0 sein)")]
@@ -83,13 +91,47 @@ pub enum FilterError {
     #[error("Ungültiger Gütefaktor Q: {0} (muss endlich und > 0 sein)")]
     InvalidQualityFactor(f64),
 
-    /// Ein Bauteil- oder Impedanzwert (z. B. $R, L, C$) ist nicht endlich oder nicht positiv.
-    #[error("Ungültiger Bauteil- oder Impedanzwert ({name}): {value} (muss endlich und > 0 sein)")]
-    InvalidComponentValue {
-        /// Bezeichnung des Parameters.
+    /// Ungültige Filterkoeffizienten (nicht endlich, `a[0] == 0` oder nicht-konjugierte Wurzeln).
+    #[error("Ungültige Filterkoeffizienten ({context}): Werte müssen endlich sein und a[0] != 0")]
+    InvalidCoefficients {
+        /// Kontext, in dem die Koeffizientenprüfung fehlgeschlagen ist.
+        context: &'static str,
+    },
+
+    /// Ein allgemeiner numerischer Parameter liegt außerhalb seines zulässigen Bereichs.
+    #[error("Ungültiger Parameter {name} = {value} ({reason})")]
+    InvalidParameter {
+        /// Name des Parameters.
         name: &'static str,
-        /// Übergebener Wert in SI-Einheiten.
+        /// Übergebener Parameterwert.
         value: f64,
+        /// Kurze Beschreibung der verletzten Bedingung.
+        reason: &'static str,
+    },
+
+    /// Hochpass- und Bandsperren-FIR-Filter benötigen eine ungerade Tap-Zahl (Typ I).
+    #[error("{band} erfordert eine ungerade Tap-Zahl (Typ-I-Linearphase), erhalten: {num_taps}")]
+    EvenTapsNotSupported {
+        /// Name des betroffenen Filterbands.
+        band: &'static str,
+        /// Übergebene gerade Tap-Zahl.
+        num_taps: usize,
+    },
+
+    /// Die angeforderte Anzahl von Stützstellen in einem Gitter oder Suchverfahren ist zu klein.
+    #[error("Ungültige Stützstellenanzahl: {count} (benötigt mindestens {min})")]
+    InvalidGridSize {
+        /// Tatsächlich übergebene Anzahl.
+        count: usize,
+        /// Minimal benötigte Anzahl.
+        min: usize,
+    },
+
+    /// Eine Operation setzt ein asymptotisch stabiles oder symmetrisches Filter voraus.
+    #[error("Operation ({context}) erfordert ein asymptotisch stabiles bzw. symmetrisches Filter")]
+    UnstableFilter {
+        /// Name bzw. Kontext der Operation.
+        context: &'static str,
     },
 
     /// Der Übertragungsfaktor `gain` muss endlich sein.
@@ -147,24 +189,7 @@ pub enum FilterError {
     #[error("Ungültiger elliptischer Modul k = {0} (erfordert 0 <= k < 1)")]
     InvalidEllipticModulus(f64),
 
-    /// Fehler während der passiven LC-Netzwerksynthese.
-    #[error("Netzwerksynthese fehlgeschlagen: {0}")]
-    SynthesisFailed(String),
-
     /// Fehler während einer nichtlinearen Parameter-Optimierung.
     #[error("Optimierung fehlgeschlagen: {0}")]
     OptimizationFailed(String),
-
-    /// Ein angeforderter Weichenzweig-Index liegt außerhalb des gültigen Bereichs.
-    #[error("Ungültiger Weichenzweig-Index {index} (Anzahl Zweige: {num_ways})")]
-    WayIndexOutOfBounds {
-        /// Übergebener Zweig-Index.
-        index: usize,
-        /// Vorhandene Anzahl paralleler Zweige.
-        num_ways: usize,
-    },
-
-    /// Ein benanntes Bauteil wurde im untersuchten Filterzweig nicht gefunden.
-    #[error("Bauteil '{0}' wurde im Filterzweig nicht gefunden")]
-    ComponentNotFound(String),
 }

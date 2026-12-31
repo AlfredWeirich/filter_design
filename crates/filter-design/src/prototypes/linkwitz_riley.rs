@@ -1,6 +1,8 @@
 //! Normierter analoger Linkwitz-Riley-Tiefpass-Prototyp ($\Omega_c = 1\,\text{rad/s}$).
 
 use crate::error::{FilterError, FilterResult};
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::prototypes::butterworth::{MAX_PROTOTYPE_ORDER, buttap};
 use crate::zpk::AnalogZpk;
 
@@ -37,8 +39,8 @@ pub fn linkwitz_riley_ap(order: usize) -> FilterResult<AnalogZpk> {
 
     let half = buttap(order / 2)?;
     let mut poles = Vec::with_capacity(order);
-    poles.extend_from_slice(&half.poles);
-    poles.extend_from_slice(&half.poles);
+    poles.extend_from_slice(half.poles());
+    poles.extend_from_slice(half.poles());
 
     AnalogZpk::new(Vec::new(), poles, 1.0)
 }
@@ -73,7 +75,7 @@ mod tests {
         for &order in &[2, 4, 6, 8] {
             let lp = linkwitz_riley_ap(order).unwrap();
             assert!(lp.is_stable());
-            assert_eq!(lp.poles.len(), order);
+            assert_eq!(lp.poles().len(), order);
             assert_abs_diff_eq!(lp.magnitude_omega(0.0), 1.0, epsilon = 1e-14);
             assert_abs_diff_eq!(lp.magnitude_omega(1.0), 0.5, epsilon = 1e-14);
 

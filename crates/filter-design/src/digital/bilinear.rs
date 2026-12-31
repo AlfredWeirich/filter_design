@@ -4,6 +4,8 @@ use core::f64::consts::{PI, TAU};
 use num_complex::Complex64;
 
 use crate::error::{FilterError, FilterResult};
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::prototypes::{FilterFamily, prototype_zpk};
 use crate::transform::{
     FilterBand, allpass_1st_order_zpk, allpass_2nd_order_zpk, lp2bp_zpk, lp2bs_zpk, lp2hp_zpk,
@@ -22,10 +24,10 @@ pub fn bilinear_zpk(analog: &AnalogZpk, sample_rate_hz: f64) -> FilterResult<Dig
     if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
         return Err(FilterError::InvalidSampleRate(sample_rate_hz));
     }
-    if analog.zeros.len() > analog.poles.len() {
+    if analog.zeros().len() > analog.poles().len() {
         return Err(FilterError::ImproperTransferFunction {
-            num_zeros: analog.zeros.len(),
-            num_poles: analog.poles.len(),
+            num_zeros: analog.zeros().len(),
+            num_poles: analog.poles().len(),
         });
     }
 
@@ -36,10 +38,10 @@ pub fn bilinear_zpk(analog: &AnalogZpk, sample_rate_hz: f64) -> FilterResult<Dig
 fn bilinear_zpk_with_c(analog: &AnalogZpk, c: f64) -> FilterResult<DigitalZpk> {
     let c_c = Complex64::new(c, 0.0);
     let pole_tol = 1e-14 * c;
-    let rel_deg = analog.poles.len() - analog.zeros.len();
+    let rel_deg = analog.poles().len() - analog.zeros().len();
 
-    let mut d_poles = Vec::with_capacity(analog.poles.len());
-    for &p in &analog.poles {
+    let mut d_poles = Vec::with_capacity(analog.poles().len());
+    for &p in analog.poles() {
         if (c_c - p).norm() <= pole_tol {
             return Err(FilterError::DegeneratePolynomial {
                 context: "bilinear_zpk: Pol liegt exakt bei s = +2*fs",
@@ -48,9 +50,9 @@ fn bilinear_zpk_with_c(analog: &AnalogZpk, c: f64) -> FilterResult<DigitalZpk> {
         d_poles.push(map_bilinear_sym(p, c_c));
     }
 
-    let mut d_zeros = Vec::with_capacity(analog.poles.len());
-    let mut num_factors = Vec::with_capacity(analog.zeros.len());
-    for &z in &analog.zeros {
+    let mut d_zeros = Vec::with_capacity(analog.poles().len());
+    let mut num_factors = Vec::with_capacity(analog.zeros().len());
+    for &z in analog.zeros() {
         let diff = c_c - z;
         if diff.norm() <= pole_tol {
             // Exakte Nullstelle bei s = +2*fs (z. B. Allpass 1. Ordnung bei fs/4):
@@ -67,15 +69,15 @@ fn bilinear_zpk_with_c(analog: &AnalogZpk, c: f64) -> FilterResult<DigitalZpk> {
     }
 
     // Verschachtelte Multiplikation/Division verhindert Überlauf von (2*fs)^(2N).
-    let mut gain_acc = Complex64::new(analog.gain, 0.0);
-    let pairs = num_factors.len().min(analog.poles.len());
-    for i in 0..pairs {
-        gain_acc *= num_factors[i] / (c_c - analog.poles[i]);
+    let mut gain_acc = Complex64::new(analog.gain(), 0.0);
+    let pairs = num_factors.len().min(analog.poles().len());
+    for (&nf, &p) in num_factors.iter().zip(analog.poles()).take(pairs) {
+        gain_acc *= nf / (c_c - p);
     }
     for &nf in &num_factors[pairs..] {
         gain_acc *= nf;
     }
-    for &p in &analog.poles[pairs..] {
+    for &p in &analog.poles()[pairs..] {
         gain_acc /= c_c - p;
     }
 
@@ -117,10 +119,6 @@ pub fn design_digital_zpk(
             let proto = prototype_zpk(family, order)?;
             lp2bs_zpk(&proto, w0, bw)?
         }
-        FilterBand::Allpass { center_hz, q } => {
-            let w0 = prewarp_norm(center_hz, sample_rate_hz, nyquist_hz)?;
-            allpass_2nd_order_zpk(w0 / TAU, q)?
-        }
     };
 
     bilinear_zpk_with_c(&analog, 1.0)
@@ -139,6 +137,23 @@ pub fn design_digital_allpass_1st_zpk(
     let nyquist_hz = 0.5 * sample_rate_hz;
     let w0 = prewarp_norm(break_hz, sample_rate_hz, nyquist_hz)?;
     let analog = allpass_1st_order_zpk(w0 / TAU)?;
+    bilinear_zpk_with_c(&analog, 1.0)
+}
+
+/// Entwirft ein digitales Allpass-Phasenkorrekturglied 2. Ordnung in ZPK-Form.
+///
+/// Bei `center_hz` beträgt die Phasendrehung exakt $-180^\circ$ bei $|H(e^{j\omega})| \equiv 1$.
+pub fn design_digital_allpass_2nd_zpk(
+    center_hz: f64,
+    q: f64,
+    sample_rate_hz: f64,
+) -> FilterResult<DigitalZpk> {
+    if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
+        return Err(FilterError::InvalidSampleRate(sample_rate_hz));
+    }
+    let nyquist_hz = 0.5 * sample_rate_hz;
+    let w0 = prewarp_norm(center_hz, sample_rate_hz, nyquist_hz)?;
+    let analog = allpass_2nd_order_zpk(w0 / TAU, q)?;
     bilinear_zpk_with_c(&analog, 1.0)
 }
 

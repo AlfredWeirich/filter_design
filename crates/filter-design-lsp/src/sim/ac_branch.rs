@@ -8,8 +8,12 @@
 use core::f64::consts::{SQRT_2, TAU};
 use num_complex::Complex64;
 
-use crate::error::{FilterError, FilterResult};
-use crate::lc::{LcFilter, PassiveComponent, StagePlacement, TwoTerminal};
+use filter_design::FilterError;
+
+use crate::error::{LspError, LspResult};
+use crate::lc::{
+    LcFilter, PassiveComponent, StagePlacement, TwoTerminal, analyze_bridged_t_loaded, parallel_z,
+};
 
 /// Physikalische Bauteilkategorie eines simulierten Zweipol-Elements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,7 +184,7 @@ pub fn solve_branch_at_bus_hz(
     filter: &LcFilter,
     freq_hz: f64,
     v_in_rms: Complex64,
-) -> FilterResult<BranchAcSnapshot> {
+) -> LspResult<BranchAcSnapshot> {
     validate_inputs(freq_hz, v_in_rms)?;
     let omega = TAU * freq_hz;
     let (z_load, z_stage, z_after, z_in) = backward_impedances(filter, omega);
@@ -189,7 +193,7 @@ pub fn solve_branch_at_bus_hz(
         if v_in_rms.norm_sqr() <= 1e-60 {
             Complex64::new(0.0, 0.0)
         } else {
-            return Err(FilterError::SynthesisFailed(
+            return Err(LspError::SynthesisFailed(
                 "Kurzschluss (Z_in = 0 Ω) direkt an idealer Bus-Spannungsquelle".into(),
             ));
         }
@@ -218,7 +222,7 @@ pub fn solve_branch_from_source_hz(
     filter: &LcFilter,
     freq_hz: f64,
     v_source_rms: Complex64,
-) -> FilterResult<BranchAcSnapshot> {
+) -> LspResult<BranchAcSnapshot> {
     validate_inputs(freq_hz, v_source_rms)?;
     let r_s = filter.termination.source_ohm();
     if r_s == 0.0 {
@@ -258,7 +262,7 @@ pub fn simulate_branch_sweep(
     filter: &LcFilter,
     freqs_hz: &[f64],
     v_source_rms: Complex64,
-) -> FilterResult<Vec<BranchAcSnapshot>> {
+) -> LspResult<Vec<BranchAcSnapshot>> {
     let mut out = Vec::with_capacity(freqs_hz.len());
     for &f in freqs_hz {
         out.push(solve_branch_from_source_hz(filter, f, v_source_rms)?);
@@ -266,12 +270,12 @@ pub fn simulate_branch_sweep(
     Ok(out)
 }
 
-fn validate_inputs(freq_hz: f64, v_rms: Complex64) -> FilterResult<()> {
+fn validate_inputs(freq_hz: f64, v_rms: Complex64) -> LspResult<()> {
     if !freq_hz.is_finite() || freq_hz <= 0.0 {
-        return Err(FilterError::InvalidAnalogFrequency(freq_hz));
+        return Err(FilterError::InvalidAnalogFrequency(freq_hz).into());
     }
     if !v_rms.re.is_finite() || !v_rms.im.is_finite() {
-        return Err(FilterError::InvalidComponentValue {
+        return Err(LspError::InvalidComponentValue {
             name: "v_rms",
             value: v_rms.norm(),
         });
@@ -291,13 +295,31 @@ fn backward_impedances(
     let mut z_acc = z_load;
 
     for m in (0..n).rev() {
-        let zb = filter.stages[m].branch.impedance(omega);
-        z_stage[m] = zb;
-        z_after[m] = z_acc;
-        z_acc = match filter.stages[m].placement {
-            StagePlacement::Series => zb + z_acc,
-            StagePlacement::Shunt => parallel_z(zb, z_acc),
-        };
+        let za = z_acc;
+        z_after[m] = za;
+        match filter.stages[m].placement {
+            StagePlacement::Series => {
+                let zb = filter.stages[m].branch.impedance(omega);
+                z_stage[m] = zb;
+                z_acc = zb + za;
+            }
+            StagePlacement::Shunt => {
+                let zb = filter.stages[m].branch.impedance(omega);
+                z_stage[m] = zb;
+                z_acc = parallel_z(zb, za);
+            }
+            StagePlacement::BridgedT => {
+                if let Some(bt) = filter.stages[m].as_bridged_t() {
+                    let sol = analyze_bridged_t_loaded(bt, omega, za);
+                    z_stage[m] = sol.z_in;
+                    z_acc = sol.z_in;
+                } else {
+                    let zb = filter.stages[m].branch.impedance(omega);
+                    z_stage[m] = zb;
+                    z_acc = Complex64::new(1e30, 0.0);
+                }
+            }
+        }
     }
 
     (z_load, z_stage, z_after, z_acc)
@@ -317,7 +339,7 @@ fn forward_solve(
     z_stage: &[Complex64],
     z_after: &[Complex64],
     z_in: Complex64,
-) -> FilterResult<BranchAcSnapshot> {
+) -> LspResult<BranchAcSnapshot> {
     let n = filter.stages.len();
     let mut stages = Vec::with_capacity(n);
     let mut components = Vec::new();
@@ -345,10 +367,11 @@ fn forward_solve(
                 } else {
                     (i_curr * zb, Complex64::new(0.0, 0.0))
                 };
+                decompose_two_terminal(&filter.stages[m].branch, omega, vb, i_curr, &mut components);
                 (vb, vr, i_curr, i_curr)
             }
             StagePlacement::Shunt => {
-                if zb.norm_sqr() <= 1e-60 {
+                let (vb, vr, ib, ir) = if zb.norm_sqr() <= 1e-60 {
                     // Exakter Shunt-Kurzschluss (z. B. verlustfreier Cauer-Seriensperrkreis auf Nullstelle).
                     (
                         Complex64::new(0.0, 0.0),
@@ -367,17 +390,26 @@ fn forward_solve(
                 } else {
                     // Erfasst auch innere Blind-Kreisströme bei Parallelresonanz (Y_stage + Y_after == 0).
                     (v_curr, v_curr, v_curr / zb, v_curr / za)
+                };
+                decompose_two_terminal(&filter.stages[m].branch, omega, vb, ib, &mut components);
+                (vb, vr, ib, ir)
+            }
+            StagePlacement::BridgedT => {
+                if let Some(bt) = filter.stages[m].as_bridged_t() {
+                    let sol = analyze_bridged_t_loaded(bt, omega, za);
+                    let (vr, ir, v_arms, i_arms) = sol.solve_with_v_left(v_curr, i_curr, za);
+                    decompose_two_terminal(bt.left_series, omega, v_arms[0], i_arms[0], &mut components);
+                    decompose_two_terminal(bt.right_series, omega, v_arms[1], i_arms[1], &mut components);
+                    decompose_two_terminal(bt.center_shunt, omega, v_arms[2], i_arms[2], &mut components);
+                    decompose_two_terminal(bt.bridge, omega, v_arms[3], i_arms[3], &mut components);
+                    (v_curr - vr, vr, i_curr, ir)
+                } else {
+                    return Err(LspError::SynthesisFailed(
+                        "Ungültige BridgedT-Stufe (erwartet 4 Teil-Zweipole)".into(),
+                    ));
                 }
             }
         };
-
-        decompose_two_terminal(
-            &filter.stages[m].branch,
-            omega,
-            v_branch,
-            i_branch,
-            &mut components,
-        );
 
         stages.push(StageAcState {
             stage_index: m,
@@ -505,18 +537,6 @@ fn decompose_two_terminal(
     }
 }
 
-pub(crate) fn parallel_z(z1: Complex64, z2: Complex64) -> Complex64 {
-    if z1.norm_sqr() <= 1e-60 || z2.norm_sqr() <= 1e-60 {
-        return Complex64::new(0.0, 0.0);
-    }
-    let y = Complex64::new(1.0, 0.0) / z1 + Complex64::new(1.0, 0.0) / z2;
-    if y.norm_sqr() <= 1e-60 {
-        Complex64::new(1e30, 0.0)
-    } else {
-        Complex64::new(1.0, 0.0) / y
-    }
-}
-
 /// Allokationsfreier Arbeitsspeicher für schnelle Bauteilstrom-Sweeps (z. B. FFT-Bins in `transient.rs`).
 #[derive(Debug, Default)]
 pub(crate) struct FastBranchScratch {
@@ -548,9 +568,9 @@ pub(crate) fn solve_branch_from_source_fast(
     freq_hz: f64,
     v_source_rms: Complex64,
     scratch: &mut FastBranchScratch,
-) -> FilterResult<FastBranchPort> {
+) -> LspResult<FastBranchPort> {
     if !freq_hz.is_finite() || freq_hz < 0.0 {
-        return Err(FilterError::InvalidAnalogFrequency(freq_hz));
+        return Err(FilterError::InvalidAnalogFrequency(freq_hz).into());
     }
     let omega = TAU * freq_hz;
     let (z_load, z_in) =
@@ -562,7 +582,7 @@ pub(crate) fn solve_branch_from_source_fast(
             if v_source_rms.norm_sqr() <= 1e-60 {
                 (Complex64::new(0.0, 0.0), Complex64::new(0.0, 0.0))
             } else {
-                return Err(FilterError::SynthesisFailed(
+                return Err(LspError::SynthesisFailed(
                     "Kurzschluss (Z_in = 0 Ω) direkt an idealer Bus-Spannungsquelle".into(),
                 ));
             }
@@ -618,13 +638,31 @@ fn fill_backward_impedances(
     let mut z_acc = z_load;
 
     for m in (0..n).rev() {
-        let zb = filter.stages[m].branch.impedance(omega);
-        z_stage[m] = zb;
-        z_after[m] = z_acc;
-        z_acc = match filter.stages[m].placement {
-            StagePlacement::Series => zb + z_acc,
-            StagePlacement::Shunt => parallel_z(zb, z_acc),
-        };
+        let za = z_acc;
+        z_after[m] = za;
+        match filter.stages[m].placement {
+            StagePlacement::Series => {
+                let zb = filter.stages[m].branch.impedance(omega);
+                z_stage[m] = zb;
+                z_acc = zb + za;
+            }
+            StagePlacement::Shunt => {
+                let zb = filter.stages[m].branch.impedance(omega);
+                z_stage[m] = zb;
+                z_acc = parallel_z(zb, za);
+            }
+            StagePlacement::BridgedT => {
+                if let Some(bt) = filter.stages[m].as_bridged_t() {
+                    let sol = analyze_bridged_t_loaded(bt, omega, za);
+                    z_stage[m] = sol.z_in;
+                    z_acc = sol.z_in;
+                } else {
+                    let zb = filter.stages[m].branch.impedance(omega);
+                    z_stage[m] = zb;
+                    z_acc = Complex64::new(1e30, 0.0);
+                }
+            }
+        }
     }
 
     (z_load, z_acc)
@@ -650,7 +688,7 @@ fn forward_currents_only(
     for m in 0..filter.stages.len() {
         let zb = z_stage[m];
         let za = z_after[m];
-        let (v_branch, v_right, i_branch, i_right) = match filter.stages[m].placement {
+        let (v_right, i_right) = match filter.stages[m].placement {
             StagePlacement::Series => {
                 let z_tot = zb + za;
                 let max_z = zb.norm().max(za.norm());
@@ -661,10 +699,11 @@ fn forward_currents_only(
                 } else {
                     (i_curr * zb, Complex64::new(0.0, 0.0))
                 };
-                (vb, vr, i_curr, i_curr)
+                decompose_currents_only(&filter.stages[m].branch, omega, vb, i_curr, comp_currents);
+                (vr, i_curr)
             }
             StagePlacement::Shunt => {
-                if zb.norm_sqr() <= 1e-60 {
+                let (vb, vr, ib, ir) = if zb.norm_sqr() <= 1e-60 {
                     (
                         Complex64::new(0.0, 0.0),
                         Complex64::new(0.0, 0.0),
@@ -680,11 +719,25 @@ fn forward_currents_only(
                     )
                 } else {
                     (v_curr, v_curr, v_curr / zb, v_curr / za)
+                };
+                decompose_currents_only(&filter.stages[m].branch, omega, vb, ib, comp_currents);
+                (vr, ir)
+            }
+            StagePlacement::BridgedT => {
+                if let Some(bt) = filter.stages[m].as_bridged_t() {
+                    let sol = analyze_bridged_t_loaded(bt, omega, za);
+                    let (vr, ir, v_arms, i_arms) = sol.solve_with_v_left(v_curr, i_curr, za);
+                    decompose_currents_only(bt.left_series, omega, v_arms[0], i_arms[0], comp_currents);
+                    decompose_currents_only(bt.right_series, omega, v_arms[1], i_arms[1], comp_currents);
+                    decompose_currents_only(bt.center_shunt, omega, v_arms[2], i_arms[2], comp_currents);
+                    decompose_currents_only(bt.bridge, omega, v_arms[3], i_arms[3], comp_currents);
+                    (vr, ir)
+                } else {
+                    (Complex64::new(0.0, 0.0), Complex64::new(0.0, 0.0))
                 }
             }
         };
 
-        decompose_currents_only(&filter.stages[m].branch, omega, v_branch, i_branch, comp_currents);
         v_curr = v_right;
         i_curr = i_right;
     }
@@ -865,6 +918,10 @@ mod tests {
                         assert!(
                             (st.i_left_rms - (st.i_branch_rms + st.i_right_rms)).norm() < 1e-12
                         );
+                    }
+                    StagePlacement::BridgedT => {
+                        assert!((st.v_left_rms - st.v_right_rms - st.v_branch_rms).norm() < 1e-12);
+                        assert!((st.i_left_rms - st.i_branch_rms).norm() < 1e-12);
                     }
                 }
             }

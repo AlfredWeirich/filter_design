@@ -11,6 +11,7 @@ use crate::error::{FilterError, FilterResult};
 
 /// Gefundenes Extremum einer Frequenzkurve.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Extremum {
     /// Frequenz des Extremums in $\text{Hz}$.
     pub freq_hz: f64,
@@ -20,6 +21,7 @@ pub struct Extremum {
 
 /// Ripple eines Frequenzgangs (Maximum, Minimum und Differenz in $\text{dB}$).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ResponseRipple {
     /// Maximaler Pegel in $\text{dB}$.
     pub max_db: f64,
@@ -56,9 +58,9 @@ fn search<F: Fn(f64) -> f64>(
         });
     }
     if steps < 3 {
-        return Err(FilterError::SignalTooShort {
-            len: steps,
-            min_len: 3,
+        return Err(FilterError::InvalidGridSize {
+            count: steps,
+            min: 3,
         });
     }
 

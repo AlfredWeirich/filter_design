@@ -11,6 +11,8 @@ use crate::math::elliptic_fn::{
     ellipk, ellipk_comp, jacobi_asn_imag, jacobi_elliptic_complex_with_comp,
     jacobi_elliptic_with_comp,
 };
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::prototypes::chebyshev1::cheb1ap;
 use crate::zpk::AnalogZpk;
 
@@ -216,8 +218,8 @@ mod tests {
             for order in 1..=10 {
                 let zpk = ellipap(order, rp, rs).unwrap();
                 assert!(zpk.is_stable());
-                assert_eq!(zpk.poles.len(), order);
-                assert_eq!(zpk.zeros.len(), 2 * (order / 2));
+                assert_eq!(zpk.poles().len(), order);
+                assert_eq!(zpk.zeros().len(), 2 * (order / 2));
 
                 let expected_dc_db = if order % 2 == 0 { -rp } else { 0.0 };
                 assert_abs_diff_eq!(zpk.magnitude_db_omega(0.0), expected_dc_db, epsilon = 1e-11);
@@ -241,7 +243,7 @@ mod tests {
 
                     if order.is_multiple_of(2) {
                         assert_abs_diff_eq!(
-                            zpk.gain,
+                            zpk.gain(),
                             10.0_f64.powf(-rs / 20.0),
                             epsilon = 1e-11
                         );
@@ -266,7 +268,7 @@ mod tests {
         // ws = 1 / k = 1.515484074322, Nullstellen bei ±j*1.609550401225 und ±j*3.525287432996.
         let zpk = ellipap(4, 1.0, 40.0).unwrap();
         let mut pos_zeros: Vec<f64> = zpk
-            .zeros
+            .zeros()
             .iter()
             .filter(|z| z.im > 0.0)
             .map(|z| z.im)
@@ -291,8 +293,8 @@ mod tests {
         for &(order, rp, rs) in &[(20, 0.5, 60.0), (24, 1.0, 40.0), (32, 0.5, 100.0)] {
             let zpk = ellipap(order, rp, rs).unwrap();
             assert!(zpk.is_stable(), "Instabil bei N={order}");
-            assert_eq!(zpk.poles.len(), order);
-            assert_eq!(zpk.zeros.len(), 2 * (order / 2));
+            assert_eq!(zpk.poles().len(), order);
+            assert_eq!(zpk.zeros().len(), 2 * (order / 2));
             let expected_dc = if order.is_multiple_of(2) { -rp } else { 0.0 };
             assert_abs_diff_eq!(zpk.magnitude_db_omega(0.0), expected_dc, epsilon = 1e-9);
             assert_abs_diff_eq!(zpk.magnitude_db_omega(1.0), -rp, epsilon = 1e-8);

@@ -23,7 +23,7 @@ Baut auf dem Basis-Crate [`filter_design`](https://crates.io/crates/filter_desig
   - [2. Schaltbilder & Stückliste (`to_ascii_schematic`, SVG & `cartesius`)](#2-schaltbilder--stückliste-to_ascii_schematic-svg--cartesius)
   - [3. Reale 3-Wege-Lautsprecher-Frequenzweiche (AC- & Zeitbereich)](#3-reale-3-wege-lautsprecher-frequenzweiche-ac---zeitbereich)
   - [4. Optimierung, Treiber-Fit & Extremwertsuche (`fit`, Feature `fitting`)](#4-optimierung-treiber-fit--extremwertsuche-fit-feature-fitting)
-  - [5. Fehlerbehandlung (`FilterError` & `FilterResult`)](#5-fehlerbehandlung-filtererror--filterresult)
+  - [5. Fehlerbehandlung (`LspError` & `LspResult`)](#5-fehlerbehandlung-lsperror--lspresult)
 - [Beispiele (`examples/`)](#beispiele-examples)
 - [Modulübersicht](#modulübersicht)
 - [Lizenz](#lizenz)
@@ -32,19 +32,21 @@ Baut auf dem Basis-Crate [`filter_design`](https://crates.io/crates/filter_desig
 
 ## Features
 
+- **Messdaten-I/O (`io::frd_zma`):** REW-/ARTA-/VituixCAD-kompatible Parser & Writer für `.frd` (SPL + Phase) und `.zma` (Impedanz + Phase) inkl. logarithmischer Interpolation über gewrappte `±180°`-Sprünge und minimalphasiger Phasenrekonstruktion (`reconstruct_minimum_phase_deg` via Bode-Hilbert-Integral).
 - **Passive LC-Abzweigsynthese (`lc`):**
   - Einseitig (`VoltageSource`, R<sub>S</sub> = 0 Ω) und beidseitig abgeschlossene (`DoublyTerminated`, R<sub>S</sub>, R<sub>L</sub> > 0 inkl. ungleicher Abschlüsse) Synthese in **T-** (`TSeriesFirst`) und **Pi-Topologie** (`PiShuntFirst`).
-  - Geschlossene g<sub>k</sub>-Formeln sowie allgemeine **Darlington-/Fujisawa-Synthese** inkl. Cauer-Sperrkreise.
-  - Reale Verlustmodelle für Spulen (R<sub>DC</sub>, Q<sub>L</sub>, C<sub>p</sub>) und Kondensatoren (ESR, tan δ, ESL), impedanzneutrale L-Pads, RC-Zobel-Glieder, **IEC-60063 E-Reihen** (`E6`..`E96`, `quantized` & `quantized_all`) sowie Lautsprecher-Schwingspulenmodelle (`SpeakerDriverLoad`, `DriverResonance::from_thiele_small`).
-- **Automatische Schaltbild-Generierung (`lc::schematic`):** ASCII-/Unicode-Schaltplan inkl. Stückliste (`to_ascii_schematic`), Vektor-SVG (`to_svg_schematic`) sowie anti-aliased RGB8-Rasterbild (`render_schematic_rgb`) für `cartesius::RawImage`.
-- **AC- & Transiente Netzwerksimulation (`sim`):**
+  - Geschlossene g<sub>k</sub>-Formeln sowie allgemeine **Darlington-/Fujisawa-Synthese** inkl. Cauer-Sperrkreise und **übertragerloser geradzahliger Chebyshev-II-/Cauer-Filter (Typ B/C)** (`EvenOrderPrototypeMode`, `design_with_even_mode`, `transformed_prototype_zpk`).
+  - Praxis-Bausteine: **Pi-Ketten** (`PiSection`, `from_pi_sections`, `pi_chain`, `cascade_coupled`), **RLC-Saugkreise** (`append_series_notch`, `append_driver_resonance_notch`), **Sperrkreise** (`append_parallel_notch*`), **Baffle-Step** (`append_baffle_step*`) sowie passiver konstant-resistiver **Bridged-T-Allpass** (`append_bridged_t_allpass`, `StagePlacement::BridgedT`).
+  - Reale Verlustmodelle für Spulen (R<sub>DC</sub>, `with_inductor_losses_scaled`, Q<sub>L</sub>, C<sub>p</sub>) und Kondensatoren (ESR, tan δ, ESL), impedanzneutrale L-Pads, RC-Zobel-Glieder, **IEC-60063 E-Reihen** (`E6`..`E96`, `quantized`, `quantized_all`, `neighbors`, `parallel_pair_candidates`, `best_parallel_pair`), realistische Lautsprecher-Treibermodelle (`SpeakerDriverLoad`, `DriverResonance::from_thiele_small`, `VoiceCoilHfModel::{Leach, EddyLr2}`, `BassReflexPort`) sowie **LTspice-/ngspice-`.cir`-Export** (`to_spice_netlist`).
+- **Automatische Schaltbild-Generierung (`lc::schematic`, Default-Feature `schematic`):** ASCII-/Unicode-Schaltplan inkl. Stückliste (`to_ascii_schematic`), Vektor-SVG (`to_svg_schematic`) sowie anti-aliased RGB8-Rasterbild (`render_schematic_rgb`, inkl. Scanline-Polygon-Fill, fraktionaler Textskalierung und linearem Alpha-Blending) für `cartesius::RawImage`.
+- **AC-, Akustik- & Transiente Netzwerksimulation (`sim`):**
   - Zweistufiger AC-Solver (`solve_branch_from_source_hz`, `solve_branch_at_bus_hz`) mit auslöschungsfreier Vorwärtspropagation und rekursiver Zerlegung bis auf jedes Einzelbauteil (V<sub>rms</sub>, I<sub>rms</sub>, Phase, P<sub>loss</sub>, Q).
-  - Paralleler Mehrwege-/3-Wege-Weichen-Simulator (`MultiWayCrossover`, `CrossoverWay`, `Polarity`, `design_midrange_bandpass_lc`) inkl. Gesamtimpedanz, Busspannung, Verstärkerstrom, polaritätsrichtiger komplexer Summe und Tellegen-Leistungsbilanz.
-  - Speicheroptimierte Zeitbereichs-Stromsimulation via hermitescher Radix-2-FFT (`simulate_branch_transient`, `MultiWayCrossover::simulate_transient`, `sine_wave`, `sine_burst`, `log_chirp`, exakter DC-Bin `0 Hz`).
+  - Paralleler Mehrwege-/3-Wege-Weichen-Simulator (`MultiWayCrossover`, `CrossoverWay`, `Polarity`, `design_midrange_bandpass_lc`) inkl. Gesamtimpedanz, Busspannung, Verstärkerstrom, polaritätsrichtiger komplexer Summe, Tellegen-Leistungsbilanz, optionaler **akustischer Summe** (`DriverAcoustics`, `DriverResponse::MeasuredFrd`, `spl_sum_db`, vertikaler Winkel, Tiefenversatz, `analyze_crossover_pair` / Reverse-Null) sowie **deterministischer Monte-Carlo-Toleranzanalyse** (`MonteCarloConfig`, `run_monte_carlo`, `MultiWayCrossover::monte_carlo`, Sensitivitätsranking).
+  - Speicheroptimierte Zeitbereichs-Stromsimulation via hermitescher FFT (`simulate_branch_transient`, `MultiWayCrossover::simulate_transient`, `sine_wave`, `sine_burst`, `log_chirp`, exakter DC-Bin `0 Hz`, Radix-2 & exakte Bluestein-Chirp-Z-FFT für beliebige Längen bei `TransientConfig::periodic`).
 - **Nichtlineare Optimierung & Extremwertsuche (`fit`, Default-Feature `fitting` via [`chifit`](https://crates.io/crates/chifit)):**
-  - Exakte 1D-Extremwertsuche in `ln(f)` mit Brent-Verfeinerung (`min_total_impedance`, `max_component_current`, `max_component_loss`, `sum_response_ripple`, `passband_ripple_db`).
-  - 5-Parameter-Multi-Channel-Impedanzfit (Re/Im) für Lautsprecher-Treiber inkl. 1σ-Fehlern & χ<sup>2</sup><sub>ν</sub> (`guess_driver_from_measurement`, `fit_driver_impedance`) sowie 2-Parameter-Zobel-Tuning (`tune_zobel`).
-  - Schnelle, gecachte Nachoptimierung realer 2-/3-Wege-Weichen (`optimize_crossover`, `ParamSelector::CAPACITORS_AND_RESISTORS`, weicher Impedanz-Boden).
+  - Exakte 1D-Extremwertsuche in `ln(f)` mit Brent-Verfeinerung (`min_total_impedance`, `max_component_current`, `max_component_loss`, `sum_response_ripple`, `acoustic_spl_ripple`, `passband_ripple_db`).
+  - 5-/6-/7-Parameter-Multi-Channel-Impedanzfit (Re/Im) für Lautsprecher-Treiber inkl. 1σ-Fehlern & χ<sup>2</sup><sub>ν</sub> (`guess_driver_from_measurement`, `fit_driver_impedance`, `DriverHfFitKind::{Simple, Leach, EddyLr2}`, `fit_driver_impedance_model`, `fit_driver_zma`) sowie 2-Parameter-Zobel-Tuning (`tune_zobel`).
+  - Unbegrenzte (`> 16` Parameter via `DynamicFitModel`), gecachte Nachoptimierung realer Mehrwege-Weichen (`optimize_crossover`, `ParamSelector::CAPACITORS_AND_RESISTORS`, weicher Impedanz-Boden), **akustische Weichenoptimierung** (`CrossoverAcousticOptConfig`, `optimize_crossover_acoustic` inkl. Off-Axis-Energiegang & Verlustgrenze) sowie **diskretes E-Reihen-Polishing** (`ESeriesPolishConfig`, `polish_on_eseries*`, `polish_acoustic_on_eseries`, optional mit $C_1 \parallel C_2$-Matching).
 
 ---
 
@@ -54,11 +56,11 @@ In `Cargo.toml` einbinden (benötigt **Rust 1.88+, Edition 2024**):
 
 ```toml
 [dependencies]
-# Vollumfang inkl. chifit-Optimierung, Treiber-Fit & Brent-Extremwertsuche:
-filter_design_lsp = "0.2"
+# Vollumfang inkl. chifit-Optimierung, Treiber-Fit, Schaltbildern & Brent-Extremwertsuche:
+filter_design_lsp = "0.3"
 
-# Minimaler Build ohne chifit (LC-Synthese, Schaltbilder & AC-/FFT-Simulation):
-# filter_design_lsp = { version = "0.2", default-features = false }
+# Minimaler Build ohne chifit und ohne Schaltbild-Renderer:
+# filter_design_lsp = { version = "0.3", default-features = false }
 
 # Falls du selbst komplexe Zahlen (z. B. für `simulate_ac_hz` oder `ImpedanceMeasurement`) nutzt:
 num-complex = "0.4"
@@ -67,6 +69,7 @@ num-complex = "0.4"
 | Feature | Standard | Bedeutung |
 | :--- | :---: | :--- |
 | `fitting` | ja | Aktiviert das Modul `fit` und die optionale Abhängigkeit [`chifit`](https://crates.io/crates/chifit) (inkl. `filter_design/fitting`). |
+| `schematic` | ja | Aktiviert das Modul `lc::schematic` (ASCII-/SVG-/RGB8-Schaltbilder). |
 
 ---
 
@@ -81,11 +84,11 @@ num-complex = "0.4"
 
 ```rust
 use filter_design_lsp::{
-    ESeries, FilterBand, FilterFamily, FilterResult, LcFilter, LcTopology, TerminationSpec,
+    ESeries, FilterBand, FilterFamily, LcFilter, LcTopology, LspResult, TerminationSpec,
 };
 use num_complex::Complex64;
 
-fn main() -> FilterResult<()> {
+fn main() -> LspResult<()> {
     let bp = LcFilter::design(
         FilterFamily::Chebyshev1 { ripple_db: 0.5 },
         3,
@@ -124,11 +127,10 @@ fn main() -> FilterResult<()> {
 
 ```rust
 use filter_design_lsp::{
-    ESeries, FilterBand, FilterFamily, FilterResult, LcFilter, LcTopology, TerminationSpec,
-    format_si,
+    ESeries, FilterBand, FilterFamily, LcFilter, LcTopology, LspResult, TerminationSpec, format_si,
 };
 
-fn main() -> FilterResult<()> {
+fn main() -> LspResult<()> {
     let hp = LcFilter::design(
         FilterFamily::Butterworth,
         3,
@@ -166,12 +168,12 @@ fn main() -> FilterResult<()> {
 
 ```rust
 use filter_design_lsp::{
-    CrossoverWay, DriverResonance, ESeries, FilterBand, FilterFamily, FilterResult, LcFilter,
-    LcTopology, LoadModel, MidrangeBandpassKind, MultiWayCrossover, SpeakerDriverLoad,
+    CrossoverWay, DriverResonance, ESeries, FilterBand, FilterFamily, LcFilter, LcTopology,
+    LoadModel, LspResult, MidrangeBandpassKind, MultiWayCrossover, SpeakerDriverLoad,
     TerminationSpec, TransientConfig, design_midrange_bandpass_lc, log_freq_grid, sine_burst,
 };
 
-fn main() -> FilterResult<()> {
+fn main() -> LspResult<()> {
     let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
 
     let wf_drv = SpeakerDriverLoad::new(
@@ -248,7 +250,7 @@ fn main() -> FilterResult<()> {
 
 ```rust
 #[cfg(feature = "fitting")]
-fn optimization_demo(xo: &filter_design_lsp::MultiWayCrossover) -> filter_design_lsp::FilterResult<()> {
+fn optimization_demo(xo: &filter_design_lsp::MultiWayCrossover) -> filter_design_lsp::LspResult<()> {
     use core::f64::consts::TAU;
     use filter_design_lsp::{
         CrossoverOptConfig, DriverFitConfig, DriverResonance, ImpedanceMeasurement, LoadModel,
@@ -293,11 +295,11 @@ fn optimization_demo(xo: &filter_design_lsp::MultiWayCrossover) -> filter_design
 
 ---
 
-### 5. Fehlerbehandlung (`FilterError` & `FilterResult`)
+### 5. Fehlerbehandlung (`LspError` & `LspResult`)
 
 ```rust
 use filter_design_lsp::{
-    FilterBand, FilterError, FilterFamily, LcFilter, LcTopology, TerminationSpec,
+    FilterBand, FilterError, FilterFamily, LcFilter, LcTopology, LspError, TerminationSpec,
 };
 
 fn main() {
@@ -309,7 +311,7 @@ fn main() {
         LcTopology::TSeriesFirst,
     );
 
-    if let Err(FilterError::OddOrderNotSupported { family, order }) = err {
+    if let Err(LspError::Dsp(FilterError::OddOrderNotSupported { family, order })) = err {
         println!("Erwarteter Fehler: {family} unterstützt keine Ordnung {order}");
     }
 }
@@ -341,9 +343,10 @@ cargo run -p filter_design_lsp --example 05_chifit_driver_and_crossover_opt -- -
 
 | Modul | Verantwortung |
 | :--- | :--- |
-| `lc` | `LcFilter`, Synthese (`VoltageSource` / `DoublyTerminated`), Skalierung, `RealInductor`/`RealCapacitor`, `ESeries`, `LPadAttenuator`, `SpeakerDriverLoad`, Schaltbilder (`schematic`). |
-| `sim` | AC-Zweig-Solver (`ac_branch`), parallele Mehrwege-Weiche (`crossover`), FFT-Zeitbereich (`transient`). |
-| `fit` *(Default-Feature `fitting`)* | LC-/Weichen-Extremwertsuche (`extrema`), Treiber-Fit & Zobel-Tuning (`driver_id`), Weichen-Optimierung (`crossover_opt`). |
+| `io` | `.frd`/`.zma`-Parser & Writer (`FrdCurve`, `ZmaCurve`, `ImpedanceMeasurement`), Log-Interpolation, `reconstruct_minimum_phase_deg`. |
+| `lc` | `LcFilter`, Synthese (`VoltageSource` / `DoublyTerminated`, Typ B/C), `PiSection`/`pi_chain`, Notches, Baffle-Step, Bridged-T-Allpass, Skalierung, `RealInductor`/`RealCapacitor`, `ESeries` (inkl. `neighbors`/Paare), `LPadAttenuator`, `SpeakerDriverLoad` (inkl. `VoiceCoilHfModel`, `BassReflexPort`), `with_inductor_losses_scaled`, SPICE-Export (`spice`), Schaltbilder (`schematic`). |
+| `sim` | AC-Zweig-Solver (`ac_branch`), parallele Mehrwege-Weiche elektrisch & akustisch (`crossover`, `DriverAcoustics`, `CrossoverPairAlignment`), Monte-Carlo-Toleranzanalyse (`monte_carlo`), FFT-Zeitbereich (`transient`). |
+| `fit` *(Default-Feature `fitting`)* | LC-/Weichen-/SPL-Extremwertsuche (`extrema`), 5-/6-/7-Parameter-Treiber-Fit & Zobel-Tuning (`driver_id`), unbegrenzte/akustische Weichen-Optimierung & diskretes E-Reihen-Polishing (`crossover_opt`). |
 | Re-Exports (`filter_design`) | `error`, `math`, `order`, `prototypes`, `transform`, `zpk` sowie `log_freq_grid` und `unwrap_phase_*`. |
 
 ---

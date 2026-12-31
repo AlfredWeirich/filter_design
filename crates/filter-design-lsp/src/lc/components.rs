@@ -2,7 +2,9 @@
 
 use num_complex::Complex64;
 
-use crate::error::{FilterError, FilterResult};
+use filter_design::FilterError;
+
+use crate::error::{LspError, LspResult};
 use crate::lc::eseries::ESeries;
 
 /// Reale Spule mit Induktivität $L$, Gleichstromwiderstand $R_{\text{DC}}$,
@@ -26,7 +28,7 @@ pub struct RealInductor {
 
 impl RealInductor {
     /// Erzeugt eine ideale, verlustfreie Spule.
-    pub fn ideal(label: impl Into<String>, henry: f64) -> FilterResult<Self> {
+    pub fn ideal(label: impl Into<String>, henry: f64) -> LspResult<Self> {
         validate_pos("henry", henry)?;
         Ok(Self {
             label: label.into(),
@@ -38,23 +40,23 @@ impl RealInductor {
     }
 
     /// Setzt den Gleichstromwiderstand $R_{\text{DC}}$ in $\Omega$.
-    pub fn with_r_dc(mut self, r_dc_ohm: f64) -> FilterResult<Self> {
+    pub fn with_r_dc(mut self, r_dc_ohm: f64) -> LspResult<Self> {
         validate_non_neg("r_dc_ohm", r_dc_ohm)?;
         self.r_dc_ohm = r_dc_ohm;
         Ok(self)
     }
 
     /// Setzt den Gütefaktor $Q_L > 0$ für frequenzproportionale AC-Verluste.
-    pub fn with_q(mut self, q: f64) -> FilterResult<Self> {
+    pub fn with_q(mut self, q: f64) -> LspResult<Self> {
         if !q.is_finite() || q <= 0.0 {
-            return Err(FilterError::InvalidQualityFactor(q));
+            return Err(FilterError::InvalidQualityFactor(q).into());
         }
         self.q_loss = Some(q);
         Ok(self)
     }
 
     /// Setzt die parasitäre Parallelkapazität $C_p$ in Farad.
-    pub fn with_parasitic_cap(mut self, cp_farad: f64) -> FilterResult<Self> {
+    pub fn with_parasitic_cap(mut self, cp_farad: f64) -> LspResult<Self> {
         validate_non_neg("c_parallel_farad", cp_farad)?;
         self.c_parallel_farad = cp_farad;
         Ok(self)
@@ -99,7 +101,7 @@ pub struct RealCapacitor {
 
 impl RealCapacitor {
     /// Erzeugt einen idealen, verlustfreien Kondensator.
-    pub fn ideal(label: impl Into<String>, farad: f64) -> FilterResult<Self> {
+    pub fn ideal(label: impl Into<String>, farad: f64) -> LspResult<Self> {
         validate_pos("farad", farad)?;
         Ok(Self {
             label: label.into(),
@@ -111,21 +113,21 @@ impl RealCapacitor {
     }
 
     /// Setzt den Serienersatzwiderstand $\text{ESR}$ in $\Omega$.
-    pub fn with_esr(mut self, esr_ohm: f64) -> FilterResult<Self> {
+    pub fn with_esr(mut self, esr_ohm: f64) -> LspResult<Self> {
         validate_non_neg("esr_ohm", esr_ohm)?;
         self.esr_ohm = esr_ohm;
         Ok(self)
     }
 
     /// Setzt den dielektrischen Verlustfaktor $\tan\delta \ge 0$.
-    pub fn with_tan_delta(mut self, tan_delta: f64) -> FilterResult<Self> {
+    pub fn with_tan_delta(mut self, tan_delta: f64) -> LspResult<Self> {
         validate_non_neg("tan_delta", tan_delta)?;
         self.tan_delta = tan_delta;
         Ok(self)
     }
 
     /// Setzt die parasitäre Serieninduktivität $\text{ESL}$ in Henry.
-    pub fn with_esl(mut self, esl_henry: f64) -> FilterResult<Self> {
+    pub fn with_esl(mut self, esl_henry: f64) -> LspResult<Self> {
         validate_non_neg("esl_henry", esl_henry)?;
         self.esl_henry = esl_henry;
         Ok(self)
@@ -160,7 +162,7 @@ pub enum PassiveComponent {
 
 impl PassiveComponent {
     /// Erzeugt einen validierten ohmschen Widerstand.
-    pub fn resistor(label: impl Into<String>, ohm: f64) -> FilterResult<Self> {
+    pub fn resistor(label: impl Into<String>, ohm: f64) -> LspResult<Self> {
         validate_pos("ohm", ohm)?;
         Ok(Self::Resistor {
             label: label.into(),
@@ -197,7 +199,7 @@ impl PassiveComponent {
 
     /// Quantisiert Induktivität bzw. Kapazität auf die angegebene [`ESeries`].
     /// Widerstände bleiben unverändert.
-    pub fn quantize_lc_in_place(&mut self, series: ESeries) -> FilterResult<()> {
+    pub fn quantize_lc_in_place(&mut self, series: ESeries) -> LspResult<()> {
         match self {
             Self::Inductor(l) => {
                 l.henry = series.quantize(l.henry)?;
@@ -211,7 +213,7 @@ impl PassiveComponent {
     }
 
     /// Quantisiert sämtliche Bauteile (`L`, `C` und `R`) auf die angegebene [`ESeries`].
-    pub fn quantize_all_in_place(&mut self, series: ESeries) -> FilterResult<()> {
+    pub fn quantize_all_in_place(&mut self, series: ESeries) -> LspResult<()> {
         match self {
             Self::Inductor(l) => {
                 l.henry = series.quantize(l.henry)?;
@@ -283,9 +285,9 @@ impl TwoTerminal {
     }
 
     /// Besucht rekursiv jedes enthaltene [`PassiveComponent`] veränderlich.
-    pub fn try_for_each_component_mut<F>(&mut self, f: &mut F) -> FilterResult<()>
+    pub fn try_for_each_component_mut<F>(&mut self, f: &mut F) -> LspResult<()>
     where
-        F: FnMut(&mut PassiveComponent) -> FilterResult<()>,
+        F: FnMut(&mut PassiveComponent) -> LspResult<()>,
     {
         match self {
             Self::Element(c) => f(c),
@@ -311,7 +313,7 @@ pub struct LPadAttenuator {
 impl LPadAttenuator {
     /// Berechnet ein L-Pad für eine Dämpfung `attenuation_db` ($> 0\,\text{dB}$)
     /// bei konstanter Eingangsimpedanz `nominal_ohm` ($> 0\,\Omega$).
-    pub fn design(attenuation_db: f64, nominal_ohm: f64) -> FilterResult<Self> {
+    pub fn design(attenuation_db: f64, nominal_ohm: f64) -> LspResult<Self> {
         validate_pos("attenuation_db", attenuation_db)?;
         validate_pos("nominal_ohm", nominal_ohm)?;
         let k = 10.0_f64.powf(-attenuation_db / 20.0);
@@ -323,16 +325,16 @@ impl LPadAttenuator {
     }
 }
 
-fn validate_pos(name: &'static str, value: f64) -> FilterResult<()> {
+fn validate_pos(name: &'static str, value: f64) -> LspResult<()> {
     if !value.is_finite() || value <= 0.0 {
-        return Err(FilterError::InvalidComponentValue { name, value });
+        return Err(LspError::InvalidComponentValue { name, value });
     }
     Ok(())
 }
 
-fn validate_non_neg(name: &'static str, value: f64) -> FilterResult<()> {
+fn validate_non_neg(name: &'static str, value: f64) -> LspResult<()> {
     if !value.is_finite() || value < 0.0 {
-        return Err(FilterError::InvalidComponentValue { name, value });
+        return Err(LspError::InvalidComponentValue { name, value });
     }
     Ok(())
 }

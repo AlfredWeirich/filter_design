@@ -1,6 +1,6 @@
 [package]
 name = "filter_design_lsp"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -13,21 +13,39 @@ keywords = ["crossover", "loudspeaker", "lc-filter", "audio", "simulation"]
 categories = ["science", "multimedia::audio", "simulation", "algorithms"]
 
 [dependencies]
-filter_design = { version = "0.3", path = "../filter-design" }
+filter_design = { version = "0.4", path = "../filter-design" }
 num-complex.workspace = true
+thiserror.workspace = true
 chifit = { workspace = true, optional = true }
 
 [features]
-default = ["fitting"]
+default = ["fitting", "schematic"]
 fitting = ["dep:chifit", "filter_design/fitting"]
+schematic = []
 
 [dev-dependencies]
 approx.workspace = true
 cartesius.workspace = true
 
 [[example]]
+name = "01_lc_losses_and_eseries"
+required-features = ["schematic"]
+
+[[example]]
+name = "02_second_order_crossover"
+required-features = ["schematic"]
+
+[[example]]
+name = "03_third_order_crossover"
+required-features = ["schematic"]
+
+[[example]]
+name = "04_fourth_order_three_way_speaker_crossover"
+required-features = ["schematic"]
+
+[[example]]
 name = "05_chifit_driver_and_crossover_opt"
-required-features = ["fitting"]
+required-features = ["fitting", "schematic"]
 
 [package.metadata.docs.rs]
 all-features = true

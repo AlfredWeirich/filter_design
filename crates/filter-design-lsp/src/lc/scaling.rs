@@ -3,7 +3,9 @@
 
 use core::f64::consts::TAU;
 
-use crate::error::{FilterError, FilterResult};
+use filter_design::FilterError;
+
+use crate::error::{LspError, LspResult};
 use crate::lc::LadderStage;
 use crate::lc::components::{PassiveComponent, RealCapacitor, RealInductor, TwoTerminal};
 use crate::lc::synthesis::{NormBranch, NormLadderStage};
@@ -15,16 +17,23 @@ pub fn scale_normalized_ladder(
     norm_stages: &[NormLadderStage],
     r0_ohm: f64,
     band: FilterBand,
-) -> FilterResult<Vec<LadderStage>> {
+) -> LspResult<Vec<LadderStage>> {
     if !r0_ohm.is_finite() || r0_ohm <= 0.0 {
-        return Err(FilterError::InvalidComponentValue {
+        return Err(LspError::InvalidComponentValue {
             name: "r0_ohm",
             value: r0_ohm,
         });
     }
-    if matches!(band, FilterBand::Allpass { .. }) {
-        return Err(FilterError::SynthesisFailed(
-            "Allpass erfordert Kreuzglied-/Brückentopologie statt Abzweig-Ladder".into(),
+    if !matches!(
+        band,
+        FilterBand::Lowpass { .. }
+            | FilterBand::Highpass { .. }
+            | FilterBand::Bandpass { .. }
+            | FilterBand::Bandstop { .. }
+    ) {
+        return Err(LspError::SynthesisFailed(
+            "Dieses Filterband wird von der passiven Abzweig-Ladder-Skalierung nicht unterstützt"
+                .into(),
         ));
     }
 
@@ -62,7 +71,7 @@ fn scale_norm_inductor(
     prefix: &str,
     r0: f64,
     band: FilterBand,
-) -> FilterResult<TwoTerminal> {
+) -> LspResult<TwoTerminal> {
     match band {
         FilterBand::Lowpass { cutoff_hz } => {
             let wc = validate_cutoff_rad(cutoff_hz)?;
@@ -95,8 +104,8 @@ fn scale_norm_inductor(
                 TwoTerminal::Element(PassiveComponent::Capacitor(c)),
             ]))
         }
-        FilterBand::Allpass { .. } => Err(FilterError::SynthesisFailed(
-            "Allpass wird in scale_norm_inductor nicht unterstützt".into(),
+        _ => Err(LspError::SynthesisFailed(
+            "Dieses Filterband wird in scale_norm_inductor nicht unterstützt".into(),
         )),
     }
 }
@@ -106,7 +115,7 @@ fn scale_norm_capacitor(
     prefix: &str,
     r0: f64,
     band: FilterBand,
-) -> FilterResult<TwoTerminal> {
+) -> LspResult<TwoTerminal> {
     match band {
         FilterBand::Lowpass { cutoff_hz } => {
             let wc = validate_cutoff_rad(cutoff_hz)?;
@@ -139,15 +148,15 @@ fn scale_norm_capacitor(
                 TwoTerminal::Element(PassiveComponent::Inductor(l)),
             ]))
         }
-        FilterBand::Allpass { .. } => Err(FilterError::SynthesisFailed(
-            "Allpass wird in scale_norm_capacitor nicht unterstützt".into(),
+        _ => Err(LspError::SynthesisFailed(
+            "Dieses Filterband wird in scale_norm_capacitor nicht unterstützt".into(),
         )),
     }
 }
 
-fn validate_cutoff_rad(cutoff_hz: f64) -> FilterResult<f64> {
+fn validate_cutoff_rad(cutoff_hz: f64) -> LspResult<f64> {
     if !cutoff_hz.is_finite() || cutoff_hz <= 0.0 {
-        return Err(FilterError::InvalidAnalogFrequency(cutoff_hz));
+        return Err(FilterError::InvalidAnalogFrequency(cutoff_hz).into());
     }
     Ok(TAU * cutoff_hz)
 }

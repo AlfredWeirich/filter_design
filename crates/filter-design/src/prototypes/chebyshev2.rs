@@ -4,6 +4,8 @@ use core::f64::consts::{LN_10, PI};
 use num_complex::Complex64;
 
 use crate::error::{FilterError, FilterResult};
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::prototypes::butterworth::MAX_PROTOTYPE_ORDER;
 use crate::zpk::AnalogZpk;
 
@@ -111,15 +113,15 @@ mod tests {
             for order in 1..=10 {
                 let zpk = cheb2ap(order, rs).unwrap();
                 assert!(zpk.is_stable());
-                assert_eq!(zpk.poles.len(), order);
-                assert_eq!(zpk.zeros.len(), 2 * (order / 2));
+                assert_eq!(zpk.poles().len(), order);
+                assert_eq!(zpk.zeros().len(), 2 * (order / 2));
 
                 assert_abs_diff_eq!(zpk.magnitude_omega(0.0), 1.0, epsilon = 1e-13);
                 assert_abs_diff_eq!(zpk.magnitude_db_omega(1.0), -rs, epsilon = 1e-11);
 
                 // Algebraische Kontrolle für gerade Ordnungen: lim_{w->inf} |H(jw)| = gain = 10^(-Rs/20)
                 if order.is_multiple_of(2) {
-                    assert_abs_diff_eq!(zpk.gain, 10.0_f64.powf(-rs / 20.0), epsilon = 1e-12);
+                    assert_abs_diff_eq!(zpk.gain(), 10.0_f64.powf(-rs / 20.0), epsilon = 1e-12);
                 }
 
                 // Durchlassbereich [0, 1]: monoton fallend

@@ -4,6 +4,8 @@ use core::f64::consts::PI;
 use num_complex::Complex64;
 
 use crate::error::{FilterError, FilterResult};
+#[allow(unused_imports)]
+use crate::prelude::*;
 use crate::zpk::AnalogZpk;
 
 /// Maximal unterstützte Ordnung für klassische IIR-Tiefpass-Prototypen
@@ -67,8 +69,8 @@ mod tests {
         for order in 1..=12 {
             let zpk = buttap(order).unwrap();
             assert!(zpk.is_stable());
-            assert_eq!(zpk.poles.len(), order);
-            assert!(zpk.zeros.is_empty());
+            assert_eq!(zpk.poles().len(), order);
+            assert!(zpk.zeros().is_empty());
 
             // DC = 0 dB, Eckfrequenz = -3.01 dB
             assert_abs_diff_eq!(zpk.magnitude_omega(0.0), 1.0, epsilon = 1e-14);

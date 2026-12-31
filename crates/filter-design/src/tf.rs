@@ -1,0 +1,895 @@
+//! Übertragungsfunktions-Darstellungen (`TF`) im $s$- und $z$-Bereich sowie
+//! Konverter zwischen `TF`, `ZPK` und `SOS` (analog `scipy.signal.zpk2tf`, `tf2zpk`,
+//! `tf2sos`, `sos2zpk`, `sos2tf`, `freqs`, `freqz`).
+
+use core::f64::consts::TAU;
+use num_complex::Complex64;
+
+use crate::digital::sos::SosFilter;
+use crate::digital::zpk2sos::SosPairing;
+use crate::error::{FilterError, FilterResult};
+use crate::lti::{analog_impulse_response_at, analog_step_response_at, default_time_grid};
+use crate::math::poly::Poly;
+#[allow(unused_imports)]
+use crate::prelude::*;
+use crate::zpk::{AnalogZpk, DigitalZpk, digital_freq_to_omega, mag_to_db};
+
+#[cfg(feature = "serde")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TfSerde {
+    b: Vec<f64>,
+    a: Vec<f64>,
+}
+
+#[cfg(feature = "serde")]
+impl From<AnalogTf> for TfSerde {
+    fn from(v: AnalogTf) -> Self {
+        Self {
+            b: v.num.coeffs().to_vec(),
+            a: v.den.coeffs().to_vec(),
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<TfSerde> for AnalogTf {
+    type Error = FilterError;
+
+    fn try_from(v: TfSerde) -> FilterResult<Self> {
+        Self::from_ascending(&v.b, &v.a)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl From<DigitalTf> for TfSerde {
+    fn from(v: DigitalTf) -> Self {
+        Self {
+            b: v.b_poly.coeffs().to_vec(),
+            a: v.a_poly.coeffs().to_vec(),
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<TfSerde> for DigitalTf {
+    type Error = FilterError;
+
+    fn try_from(v: TfSerde) -> FilterResult<Self> {
+        Self::new(v.b, v.a)
+    }
+}
+
+/// Analoge rationale Übertragungsfunktion $H(s) = B(s) / A(s)$ mit monischem Nennerpolynom.
+///
+/// Zähler und Nenner werden intern als [`Poly`] in **aufsteigenden** Potenzen von $s$
+/// gespeichert (`[c_0, c_1, ..., c_n]`).
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "TfSerde", into = "TfSerde"))]
+pub struct AnalogTf {
+    num: Poly,
+    den: Poly,
+}
+
+impl AnalogTf {
+    /// Erzeugt eine validierte analoge Übertragungsfunktion aus Zähler- und Nennerpolynom
+    /// in aufsteigenden Potenzen von $s$ und normiert auf einen monischen Nenner.
+    pub fn new(num: Poly, den: Poly) -> FilterResult<Self> {
+        if den.is_zero() {
+            return Err(FilterError::DegeneratePolynomial {
+                context: "AnalogTf::new: Nullpolynom im Nenner",
+            });
+        }
+        if !num.coeffs().iter().chain(den.coeffs()).all(|c| c.is_finite()) {
+            return Err(FilterError::InvalidCoefficients {
+                context: "AnalogTf::new",
+            });
+        }
+        if !num.is_zero() && num.degree() > den.degree() {
+            return Err(FilterError::ImproperTransferFunction {
+                num_zeros: num.degree(),
+                num_poles: den.degree(),
+            });
+        }
+        let inv_lead = 1.0 / den.leading_coeff();
+        Ok(Self {
+            num: num.scale(inv_lead),
+            den: den.scale(inv_lead),
+        })
+    }
+
+    /// Erzeugt eine analoge Übertragungsfunktion aus aufsteigenden Koeffizienten `[c_0, ..., c_n]`.
+    pub fn from_ascending(b_asc: &[f64], a_asc: &[f64]) -> FilterResult<Self> {
+        if b_asc.is_empty() || a_asc.is_empty() {
+            return Err(FilterError::InvalidCoefficients {
+                context: "AnalogTf::from_ascending",
+            });
+        }
+        Self::new(Poly::new(b_asc.to_vec()), Poly::new(a_asc.to_vec()))
+    }
+
+    /// Erzeugt eine analoge Übertragungsfunktion aus absteigenden Koeffizienten `[c_n, ..., c_0]`
+    /// (Konvention von `scipy.signal.freqs` / MATLAB).
+    pub fn from_descending(b_desc: &[f64], a_desc: &[f64]) -> FilterResult<Self> {
+        if b_desc.is_empty() || a_desc.is_empty() {
+            return Err(FilterError::InvalidCoefficients {
+                context: "AnalogTf::from_descending",
+            });
+        }
+        let b_asc: Vec<f64> = b_desc.iter().copied().rev().collect();
+        let a_asc: Vec<f64> = a_desc.iter().copied().rev().collect();
+        Self::new(Poly::new(b_asc), Poly::new(a_asc))
+    }
+
+    /// Wandelt eine [`AnalogZpk`]-Übertragungsfunktion in [`AnalogTf`] um (`zpk2tf`).
+    pub fn from_zpk(zpk: &AnalogZpk) -> FilterResult<Self> {
+        let num = Poly::from_roots_symmetric(zpk.zeros()).scale(zpk.gain());
+        let den = Poly::from_roots_symmetric(zpk.poles());
+        Self::new(num, den)
+    }
+
+    /// Zählerpolynom $B(s)$ in aufsteigenden Potenzen von $s$.
+    #[inline]
+    pub fn num(&self) -> &Poly {
+        &self.num
+    }
+
+    /// Normiertes Nennerpolynom $A(s)$ in aufsteigenden Potenzen von $s$.
+    #[inline]
+    pub fn den(&self) -> &Poly {
+        &self.den
+    }
+
+    /// Zählerkoeffizienten in aufsteigender Potenzordnung.
+    #[inline]
+    pub fn b_asc(&self) -> &[f64] {
+        self.num.coeffs()
+    }
+
+    /// Nennerkoeffizienten in aufsteigender Potenzordnung.
+    #[inline]
+    pub fn a_asc(&self) -> &[f64] {
+        self.den.coeffs()
+    }
+
+    /// Gibt `(b_desc, a_desc)` in absteigender Potenzordnung zurück (SciPy-Konvention).
+    pub fn to_descending(&self) -> (Vec<f64>, Vec<f64>) {
+        (
+            self.num.coeffs().iter().copied().rev().collect(),
+            self.den.coeffs().iter().copied().rev().collect(),
+        )
+    }
+
+    /// Filterordnung (Grad des Nennerpolynoms).
+    #[inline]
+    pub fn order(&self) -> usize {
+        self.den.degree()
+    }
+
+    /// Wandelt diese Übertragungsfunktion per Polynomwurzelsuche in [`AnalogZpk`] um (`tf2zpk`).
+    pub fn to_zpk(&self) -> FilterResult<AnalogZpk> {
+        let poles = if self.den.degree() == 0 {
+            Vec::new()
+        } else {
+            self.den.roots()?
+        };
+        if self.num.is_zero() {
+            return AnalogZpk::new(Vec::new(), poles, 0.0);
+        }
+        let gain = self.num.leading_coeff();
+        let zeros = if self.num.degree() == 0 {
+            Vec::new()
+        } else {
+            self.num.roots()?
+        };
+        AnalogZpk::new(zeros, poles, gain)
+    }
+
+    /// Prüft über die Polstellen, ob alle Pole strikt in der linken $s$-Halbebene liegen.
+    pub fn is_stable(&self) -> FilterResult<bool> {
+        Ok(self.to_zpk()?.is_stable())
+    }
+
+    /// Wertet $H(s)$ direkt über das Horner-Schema aus.
+    pub fn eval_s(&self, s: Complex64) -> Complex64 {
+        self.num.eval_complex(s) / self.den.eval_complex(s)
+    }
+
+    /// Komplexer Frequenzgang $H(j\omega)$ bei Kreisfrequenz $\omega$ ($\text{rad/s}$).
+    pub fn freq_response_omega(&self, omega: f64) -> Complex64 {
+        self.eval_s(Complex64::new(0.0, omega))
+    }
+
+    /// Komplexer Frequenzgang $H(j 2\pi f)$ bei Frequenz $f$ ($\text{Hz}$).
+    pub fn freq_response_hz(&self, freq_hz: f64) -> Complex64 {
+        self.freq_response_omega(TAU * freq_hz)
+    }
+
+    /// Linearer Betragsgang $|H(j\omega)|$.
+    pub fn magnitude_omega(&self, omega: f64) -> f64 {
+        self.freq_response_omega(omega).norm()
+    }
+
+    /// Linearer Betragsgang $|H(j 2\pi f)|$.
+    pub fn magnitude_hz(&self, freq_hz: f64) -> f64 {
+        self.freq_response_hz(freq_hz).norm()
+    }
+
+    /// Betragsgang $20 \log_{10}|H(j\omega)|$ in dB.
+    pub fn magnitude_db_omega(&self, omega: f64) -> f64 {
+        mag_to_db(self.magnitude_omega(omega))
+    }
+
+    /// Betragsgang $20 \log_{10}|H(j 2\pi f)|$ in dB.
+    pub fn magnitude_db_hz(&self, freq_hz: f64) -> f64 {
+        mag_to_db(self.magnitude_hz(freq_hz))
+    }
+
+    /// Phasengang $\arg H(j\omega)$ in Radiant.
+    pub fn phase_rad_omega(&self, omega: f64) -> f64 {
+        self.freq_response_omega(omega).arg()
+    }
+
+    /// Phasengang $\arg H(j 2\pi f)$ in Grad.
+    pub fn phase_deg_hz(&self, freq_hz: f64) -> f64 {
+        self.freq_response_hz(freq_hz).arg().to_degrees()
+    }
+
+    /// Batch-Auswertung $H(j\omega)$ für einen Vektor von Kreisfrequenzen ($\text{rad/s}$).
+    pub fn freqs_omega(&self, omegas_rad_s: &[f64]) -> Vec<Complex64> {
+        omegas_rad_s
+            .iter()
+            .map(|&w| self.freq_response_omega(w))
+            .collect()
+    }
+
+    /// Batch-Auswertung $H(j 2\pi f)$ für einen Vektor von Frequenzen ($\text{Hz}$).
+    pub fn freqs_hz(&self, freqs_hz: &[f64]) -> Vec<Complex64> {
+        freqs_hz.iter().map(|&f| self.freq_response_hz(f)).collect()
+    }
+
+    /// Kontinuierliche Impulsantwort $h(t)$ auf einem automatischen Zeitraster.
+    pub fn impulse_response(&self, num_points: usize) -> FilterResult<(Vec<f64>, Vec<f64>)> {
+        let zpk = self.to_zpk()?;
+        let times = default_time_grid(zpk.poles(), num_points);
+        let values = analog_impulse_response_at(&zpk, &times)?;
+        Ok((times, values))
+    }
+
+    /// Kontinuierliche Impulsantwort $h(t)$ an den Zeitpunkten `times_s`.
+    pub fn impulse_response_at(&self, times_s: &[f64]) -> FilterResult<Vec<f64>> {
+        let zpk = self.to_zpk()?;
+        analog_impulse_response_at(&zpk, times_s)
+    }
+
+    /// Kontinuierliche Sprungantwort $s(t)$ auf einem automatischen Zeitraster.
+    pub fn step_response(&self, num_points: usize) -> FilterResult<(Vec<f64>, Vec<f64>)> {
+        let zpk = self.to_zpk()?;
+        let times = default_time_grid(zpk.poles(), num_points);
+        let values = analog_step_response_at(&zpk, &times)?;
+        Ok((times, values))
+    }
+
+    /// Kontinuierliche Sprungantwort $s(t)$ an den Zeitpunkten `times_s`.
+    pub fn step_response_at(&self, times_s: &[f64]) -> FilterResult<Vec<f64>> {
+        let zpk = self.to_zpk()?;
+        analog_step_response_at(&zpk, times_s)
+    }
+}
+
+/// Digitale rationale Übertragungsfunktion in $z^{-1}$-Darstellung (`a[0] == 1.0`):
+/// $$H(z) = \frac{b_0 + b_1 z^{-1} + \dots + b_M z^{-M}}{1 + a_1 z^{-1} + \dots + a_N z^{-N}}.$$
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(try_from = "TfSerde", into = "TfSerde"))]
+pub struct DigitalTf {
+    b_poly: Poly,
+    a_poly: Poly,
+}
+
+impl DigitalTf {
+    /// Erzeugt eine validierte, auf `a[0] = 1.0` normierte digitale Übertragungsfunktion.
+    pub fn new(b: Vec<f64>, a: Vec<f64>) -> FilterResult<Self> {
+        if b.is_empty() || a.is_empty() || !b.iter().chain(&a).all(|c| c.is_finite()) || a[0] == 0.0
+        {
+            return Err(FilterError::InvalidCoefficients {
+                context: "DigitalTf::new",
+            });
+        }
+        let inv_a0 = 1.0 / a[0];
+        let b_norm: Vec<f64> = b.into_iter().map(|c| c * inv_a0).collect();
+        let mut a_norm: Vec<f64> = a.into_iter().map(|c| c * inv_a0).collect();
+        a_norm[0] = 1.0;
+        Ok(Self {
+            b_poly: Poly::new(b_norm),
+            a_poly: Poly::new(a_norm),
+        })
+    }
+
+    /// Erzeugt eine digitale Übertragungsfunktion aus zwei Polynomen in $q = z^{-1}$.
+    pub fn from_polys(b_poly: Poly, a_poly: Poly) -> FilterResult<Self> {
+        Self::new(b_poly.coeffs().to_vec(), a_poly.coeffs().to_vec())
+    }
+
+    /// Wandelt eine [`DigitalZpk`]-Übertragungsfunktion in [`DigitalTf`] um (`zpk2tf`).
+    pub fn from_zpk(zpk: &DigitalZpk) -> FilterResult<Self> {
+        let p_num_z = Poly::from_roots_symmetric(zpk.zeros()).scale(zpk.gain());
+        let p_den_z = Poly::from_roots_symmetric(zpk.poles());
+        let n = p_num_z.degree().max(p_den_z.degree());
+
+        let mut b = vec![0.0_f64; n + 1];
+        for (i, &c) in p_num_z.coeffs().iter().enumerate() {
+            b[n - i] = c;
+        }
+        let mut a = vec![0.0_f64; n + 1];
+        for (i, &c) in p_den_z.coeffs().iter().enumerate() {
+            a[n - i] = c;
+        }
+        Self::new(b, a)
+    }
+
+    /// Multipliziert alle Sektionen eines [`SosFilter`] zu einer einzelnen [`DigitalTf`] (`sos2tf`).
+    pub fn from_sos(sos: &SosFilter) -> Self {
+        sos2tf(sos)
+    }
+
+    /// Zählerkoeffizienten `[b_0, b_1, ...]` in aufsteigender $z^{-1}$-Ordnung.
+    #[inline]
+    pub fn b(&self) -> &[f64] {
+        self.b_poly.coeffs()
+    }
+
+    /// Normierte Nennerkoeffizienten `[1.0, a_1, ...]` in aufsteigender $z^{-1}$-Ordnung.
+    #[inline]
+    pub fn a(&self) -> &[f64] {
+        self.a_poly.coeffs()
+    }
+
+    /// Zählerpolynom in $q = z^{-1}$.
+    #[inline]
+    pub fn num_poly(&self) -> &Poly {
+        &self.b_poly
+    }
+
+    /// Nennerpolynom in $q = z^{-1}$.
+    #[inline]
+    pub fn den_poly(&self) -> &Poly {
+        &self.a_poly
+    }
+
+    /// Filterordnung `max(deg(b), deg(a))`.
+    #[inline]
+    pub fn order(&self) -> usize {
+        self.b_poly.degree().max(self.a_poly.degree())
+    }
+
+    /// Wandelt diese digitale Übertragungsfunktion per Polynomwurzelsuche in [`DigitalZpk`] um (`tf2zpk`).
+    pub fn to_zpk(&self) -> FilterResult<DigitalZpk> {
+        let n = self.order();
+        let mut a_z = vec![0.0_f64; n + 1];
+        for (k, &ak) in self.a_poly.coeffs().iter().enumerate() {
+            a_z[n - k] = ak;
+        }
+        let p_den_z = Poly::new(a_z);
+        let poles = if n == 0 {
+            Vec::new()
+        } else {
+            p_den_z.roots()?
+        };
+
+        if self.b_poly.is_zero() {
+            return DigitalZpk::new(Vec::new(), poles, 0.0);
+        }
+
+        let mut b_z = vec![0.0_f64; n + 1];
+        for (k, &bk) in self.b_poly.coeffs().iter().enumerate() {
+            b_z[n - k] = bk;
+        }
+        let p_num_z = Poly::new(b_z);
+        let gain = p_num_z.leading_coeff();
+        let zeros = if p_num_z.degree() == 0 {
+            Vec::new()
+        } else {
+            p_num_z.roots()?
+        };
+        DigitalZpk::new(zeros, poles, gain)
+    }
+
+    /// Faktorisiert diese Übertragungsfunktion in eine stabile [`SosFilter`]-Kaskade (`tf2sos`).
+    pub fn to_sos(&self) -> FilterResult<SosFilter> {
+        self.to_sos_with_pairing(SosPairing::Nearest)
+    }
+
+    /// Faktorisiert diese Übertragungsfunktion gemäß `pairing` in eine stabile [`SosFilter`]-Kaskade.
+    pub fn to_sos_with_pairing(&self, pairing: SosPairing) -> FilterResult<SosFilter> {
+        SosFilter::from_digital_zpk_with_pairing(&self.to_zpk()?, pairing)
+    }
+
+    /// Prüft über die Polstellen, ob alle Pole strikt im Inneren des Einheitskreises liegen.
+    pub fn is_stable(&self) -> FilterResult<bool> {
+        Ok(self.to_zpk()?.is_stable())
+    }
+
+    /// Wertet $H(z)$ für beliebiges $z \in \mathbb{C}$ aus.
+    pub fn eval_z(&self, z: Complex64) -> Complex64 {
+        if z.norm_sqr() == 0.0 {
+            let n = self.order();
+            let b_n = self.b_poly.coeffs().get(n).copied().unwrap_or(0.0);
+            let a_n = self.a_poly.coeffs().get(n).copied().unwrap_or(0.0);
+            return Complex64::new(b_n / a_n, 0.0);
+        }
+        let q = Complex64::new(1.0, 0.0) / z;
+        self.b_poly.eval_complex(q) / self.a_poly.eval_complex(q)
+    }
+
+    /// Komplexer Frequenzgang $H(e^{j\omega})$ bei normierter Kreisfrequenz $\omega$ ($\text{rad/Sample}$).
+    pub fn freq_response(&self, omega: f64) -> Complex64 {
+        let (sin_w, cos_w) = omega.sin_cos();
+        let q = Complex64::new(cos_w, -sin_w);
+        self.b_poly.eval_complex(q) / self.a_poly.eval_complex(q)
+    }
+
+    /// Komplexer Frequenzgang $H(e^{j 2\pi f / f_s})$ bei Frequenz `freq_hz`.
+    pub fn freq_response_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<Complex64> {
+        Ok(self.freq_response(digital_freq_to_omega(freq_hz, sample_rate_hz)?))
+    }
+
+    /// Linearer Betrag $|H(e^{j\omega})|$.
+    pub fn magnitude(&self, omega: f64) -> f64 {
+        self.freq_response(omega).norm()
+    }
+
+    /// Linearer Betrag $|H(e^{j 2\pi f / f_s})|$.
+    pub fn magnitude_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
+        Ok(self.freq_response_hz(freq_hz, sample_rate_hz)?.norm())
+    }
+
+    /// Pegel $20\log_{10}|H(e^{j\omega})|$ in dB.
+    pub fn magnitude_db(&self, omega: f64) -> f64 {
+        mag_to_db(self.magnitude(omega))
+    }
+
+    /// Pegel $20\log_{10}|H(e^{j 2\pi f / f_s})|$ in dB.
+    pub fn magnitude_db_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
+        Ok(mag_to_db(self.magnitude_hz(freq_hz, sample_rate_hz)?))
+    }
+
+    /// Phase in Radiant.
+    pub fn phase_rad(&self, omega: f64) -> f64 {
+        self.freq_response(omega).arg()
+    }
+
+    /// Phase in Grad.
+    pub fn phase_deg(&self, omega: f64) -> f64 {
+        self.phase_rad(omega).to_degrees()
+    }
+
+    /// Phase in Radiant bei `freq_hz`.
+    pub fn phase_rad_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
+        Ok(self.freq_response_hz(freq_hz, sample_rate_hz)?.arg())
+    }
+
+    /// Phase in Grad bei `freq_hz`.
+    pub fn phase_deg_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
+        Ok(self
+            .freq_response_hz(freq_hz, sample_rate_hz)?
+            .arg()
+            .to_degrees())
+    }
+
+    /// Batch-Auswertung $H(e^{j\omega})$ für normierte Kreisfrequenzen ($\text{rad/Sample}$).
+    pub fn freqz(&self, omegas: &[f64]) -> Vec<Complex64> {
+        omegas.iter().map(|&w| self.freq_response(w)).collect()
+    }
+
+    /// Batch-Auswertung $H(e^{j 2\pi f / f_s})$ für Frequenzen in $\text{Hz}$.
+    pub fn freqz_hz(&self, freqs_hz: &[f64], sample_rate_hz: f64) -> FilterResult<Vec<Complex64>> {
+        freqs_hz
+            .iter()
+            .map(|&f| self.freq_response_hz(f, sample_rate_hz))
+            .collect()
+    }
+
+    /// Diskrete Impulsantwort $h[0..num\_samples]$ per direkter Differenzengleichung.
+    pub fn impulse_response(&self, num_samples: usize) -> Vec<f64> {
+        self.filter_sequence(num_samples, true)
+    }
+
+    /// Diskrete Sprungantwort $s[0..num\_samples]$ per direkter Differenzengleichung.
+    pub fn step_response(&self, num_samples: usize) -> Vec<f64> {
+        self.filter_sequence(num_samples, false)
+    }
+
+    fn filter_sequence(&self, num_samples: usize, is_impulse: bool) -> Vec<f64> {
+        let b = self.b_poly.coeffs();
+        let a = self.a_poly.coeffs();
+        let mut out = vec![0.0_f64; num_samples];
+        for n in 0..num_samples {
+            let mut acc = 0.0_f64;
+            if is_impulse {
+                if n < b.len() {
+                    acc += b[n];
+                }
+            } else {
+                let lim = b.len().min(n + 1);
+                for &bk in &b[..lim] {
+                    acc += bk;
+                }
+            }
+            let a_lim = a.len().min(n + 1);
+            for (k, &ak) in a.iter().enumerate().take(a_lim).skip(1) {
+                acc -= ak * out[n - k];
+            }
+            out[n] = acc;
+        }
+        out
+    }
+}
+
+/// Wandelt eine digitale ZPK-Übertragungsfunktion in [`DigitalTf`] um (`scipy.signal.zpk2tf`).
+pub fn zpk2tf(zpk: &DigitalZpk) -> FilterResult<DigitalTf> {
+    DigitalTf::from_zpk(zpk)
+}
+
+/// Wandelt eine digitale Übertragungsfunktion in [`DigitalZpk`] um (`scipy.signal.tf2zpk`).
+pub fn tf2zpk(tf: &DigitalTf) -> FilterResult<DigitalZpk> {
+    tf.to_zpk()
+}
+
+/// Wandelt eine analoge ZPK-Übertragungsfunktion in [`AnalogTf`] um (`scipy.signal.zpk2tf`).
+pub fn analog_zpk2tf(zpk: &AnalogZpk) -> FilterResult<AnalogTf> {
+    AnalogTf::from_zpk(zpk)
+}
+
+/// Wandelt eine analoge Übertragungsfunktion in [`AnalogZpk`] um (`scipy.signal.tf2zpk`).
+pub fn analog_tf2zpk(tf: &AnalogTf) -> FilterResult<AnalogZpk> {
+    tf.to_zpk()
+}
+
+/// Wandelt eine digitale Übertragungsfunktion in ein [`SosFilter`] um (`scipy.signal.tf2sos`).
+pub fn tf2sos(tf: &DigitalTf) -> FilterResult<SosFilter> {
+    tf.to_sos()
+}
+
+/// Wandelt eine digitale Übertragungsfunktion gemäß `pairing` in ein [`SosFilter`] um.
+pub fn tf2sos_with_pairing(tf: &DigitalTf, pairing: SosPairing) -> FilterResult<SosFilter> {
+    tf.to_sos_with_pairing(pairing)
+}
+
+/// Multipliziert sämtliche Biquad-Sektionen eines [`SosFilter`] zu einer [`DigitalTf`] aus (`scipy.signal.sos2tf`).
+pub fn sos2tf(sos: &SosFilter) -> DigitalTf {
+    let mut b_poly = Poly::one();
+    let mut a_poly = Poly::one();
+    for sec in sos.sections() {
+        let (b, a) = sec.coeffs();
+        b_poly = &b_poly * &Poly::new(b.to_vec());
+        a_poly = &a_poly * &Poly::new(a.to_vec());
+    }
+    DigitalTf { b_poly, a_poly }
+}
+
+/// Extrahiert Nullstellen, Pole und Gesamt-Gain eines [`SosFilter`] exakt sektionsweise
+/// in geschlossener Form (`scipy.signal.sos2zpk`).
+pub fn sos2zpk(sos: &SosFilter) -> FilterResult<DigitalZpk> {
+    let mut zeros = Vec::new();
+    let mut poles = Vec::new();
+    let mut gain = 1.0_f64;
+
+    for sec in sos.sections() {
+        let (b, a) = sec.coeffs();
+        if b == [0.0, 0.0, 0.0] {
+            gain = 0.0;
+        }
+        let d_b = if b[2] != 0.0 {
+            2
+        } else if b[1] != 0.0 {
+            1
+        } else {
+            0
+        };
+        let d_a = if a[2] != 0.0 {
+            2
+        } else if a[1] != 0.0 {
+            1
+        } else {
+            0
+        };
+        let n_sec = d_b.max(d_a);
+        if n_sec > 0 {
+            let mut a_z = vec![0.0_f64; n_sec + 1];
+            for (k, &ak) in a.iter().enumerate().take(d_a + 1) {
+                a_z[n_sec - k] = ak;
+            }
+            poles.extend(Poly::new(a_z).roots()?);
+
+            if gain != 0.0 {
+                let mut b_z = vec![0.0_f64; n_sec + 1];
+                for (k, &bk) in b.iter().enumerate().take(d_b + 1) {
+                    b_z[n_sec - k] = bk;
+                }
+                let p_num_z = Poly::new(b_z);
+                gain *= p_num_z.leading_coeff();
+                if p_num_z.degree() > 0 {
+                    zeros.extend(p_num_z.roots()?);
+                }
+            }
+        } else {
+            gain *= b[0];
+        }
+    }
+
+    if gain == 0.0 {
+        zeros.clear();
+    }
+    DigitalZpk::new(zeros, poles, gain)
+}
+
+/// Berechnet den analogen Frequenzgang $H(j\omega)$ für [`AnalogTf`] (`scipy.signal.freqs`).
+pub fn freqs(tf: &AnalogTf, omegas_rad_s: &[f64]) -> Vec<Complex64> {
+    tf.freqs_omega(omegas_rad_s)
+}
+
+/// Berechnet den digitalen Frequenzgang $H(e^{j\omega})$ für [`DigitalTf`] (`scipy.signal.freqz`).
+pub fn freqz(tf: &DigitalTf, omegas: &[f64]) -> Vec<Complex64> {
+    tf.freqz(omegas)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::digital::design_digital_zpk;
+    use crate::prototypes::{BesselNorm, FilterFamily};
+    use crate::transform::{FilterBand, design_analog_zpk};
+    use approx::assert_abs_diff_eq;
+    use core::f64::consts::SQRT_2;
+
+    #[test]
+    fn scipy_golden_butter_2_and_3_tf_coefficients() {
+        let fs = 2.0; // normierte Nyquist-Frequenz = 1.0, Wn = 0.5 -> fc = 0.5 Hz
+
+        let zpk2 = design_digital_zpk(
+            FilterFamily::Butterworth,
+            2,
+            FilterBand::Lowpass { cutoff_hz: 0.5 },
+            fs,
+        )
+        .unwrap();
+        let tf2 = zpk2tf(&zpk2).unwrap();
+        let sos2 = SosFilter::from_digital_zpk(&zpk2).unwrap();
+        let tf2_sos = sos2tf(&sos2);
+
+        let exp_b2 = [1.0 - 0.5 * SQRT_2, 2.0 - SQRT_2, 1.0 - 0.5 * SQRT_2];
+        let exp_a2 = [1.0, 0.0, 3.0 - 2.0 * SQRT_2];
+        for (&got, exp) in tf2.b().iter().zip(exp_b2) {
+            assert_abs_diff_eq!(got, exp, epsilon = 1e-14);
+        }
+        assert_abs_diff_eq!(tf2.a()[0], exp_a2[0], epsilon = 1e-14);
+        assert_abs_diff_eq!(tf2.a()[1], exp_a2[1], epsilon = 1e-14);
+        assert_abs_diff_eq!(tf2.a()[2], exp_a2[2], epsilon = 1e-14);
+        for (&got, exp) in tf2_sos.b().iter().zip(exp_b2) {
+            assert_abs_diff_eq!(got, exp, epsilon = 1e-14);
+        }
+
+        let zpk3 = design_digital_zpk(
+            FilterFamily::Butterworth,
+            3,
+            FilterBand::Lowpass { cutoff_hz: 0.5 },
+            fs,
+        )
+        .unwrap();
+        let tf3 = zpk2tf(&zpk3).unwrap();
+        let exp_b3 = [1.0 / 6.0, 3.0 / 6.0, 3.0 / 6.0, 1.0 / 6.0];
+        let exp_a3 = [1.0, 0.0, 1.0 / 3.0];
+        for (&got, exp) in tf3.b().iter().zip(exp_b3) {
+            assert_abs_diff_eq!(got, exp, epsilon = 1e-14);
+        }
+        for (&got, exp) in tf3.a().iter().zip(exp_a3) {
+            assert_abs_diff_eq!(got, exp, epsilon = 1e-14);
+        }
+    }
+
+    #[test]
+    fn representation_triangle_roundtrips_and_edge_cases() {
+        let fs = 48_000.0;
+        let families = [
+            FilterFamily::Butterworth,
+            FilterFamily::Chebyshev1 { ripple_db: 0.8 },
+            FilterFamily::Chebyshev2 {
+                stopband_atten_db: 40.0,
+            },
+            FilterFamily::Elliptic {
+                ripple_db: 0.8,
+                stopband_atten_db: 45.0,
+            },
+            FilterFamily::Bessel {
+                norm: BesselNorm::Cutoff3dB,
+            },
+            FilterFamily::LinkwitzRiley,
+        ];
+        let bands = [
+            FilterBand::Lowpass { cutoff_hz: 2_000.0 },
+            FilterBand::Highpass { cutoff_hz: 2_000.0 },
+            FilterBand::Bandpass {
+                low_hz: 900.0,
+                high_hz: 4_500.0,
+            },
+            FilterBand::Bandstop {
+                low_hz: 900.0,
+                high_hz: 4_500.0,
+            },
+        ];
+
+        for &fam in &families {
+            for &band in &bands {
+                // Digital: direkter Roundtrip ZPK -> SOS -> ZPK (ohne Konditionsverlust)
+                let dzpk = design_digital_zpk(fam, 4, band, fs).unwrap();
+                let dsos_direct = SosFilter::from_digital_zpk(&dzpk).unwrap();
+                let dzpk_direct = sos2zpk(&dsos_direct).unwrap();
+                assert!(dzpk_direct.is_stable());
+
+                // Digital: ZPK -> TF -> SOS -> ZPK
+                let dtf = dzpk.to_tf().unwrap();
+                let dsos = tf2sos(&dtf).unwrap();
+                let dzpk_back = sos2zpk(&dsos).unwrap();
+                assert!(dtf.is_stable().unwrap());
+                assert!(dzpk_back.is_stable());
+
+                let omegas = [0.05, 0.25, 0.6, 1.2, 2.4];
+                let h_ref = dzpk.freqz(&omegas);
+                let h_direct = dzpk_direct.freqz(&omegas);
+                let h_tf = freqz(&dtf, &omegas);
+                let h_sos = dsos.freqz(&omegas);
+                let h_back = dzpk_back.freqz(&omegas);
+                // Familien ohne endliche Prototyp-Nullstellen erzeugen 4-fache Wurzeln
+                // in ausmultiplizierter TF-Darstellung (Wilkinson-Kondition ~ eps^(1/4)).
+                let has_multiple_roots = !matches!(
+                    fam,
+                    FilterFamily::Chebyshev2 { .. } | FilterFamily::Elliptic { .. }
+                );
+                let root_extract_tol = if has_multiple_roots { 5e-3 } else { 1e-6 };
+
+                for k in 0..omegas.len() {
+                    assert!(
+                        (h_direct[k] - h_ref[k]).norm() < 1e-10,
+                        "Direct SOS diff ({fam:?}, {band:?}, w={}): {:e}",
+                        omegas[k],
+                        (h_direct[k] - h_ref[k]).norm()
+                    );
+                    assert!(
+                        (h_tf[k] - h_ref[k]).norm() < 1e-8,
+                        "TF diff ({fam:?}, {band:?}, w={}): {:e}",
+                        omegas[k],
+                        (h_tf[k] - h_ref[k]).norm()
+                    );
+                    assert!(
+                        (h_sos[k] - h_ref[k]).norm() < root_extract_tol,
+                        "SOS diff ({fam:?}, {band:?}, w={}): {:e}",
+                        omegas[k],
+                        (h_sos[k] - h_ref[k]).norm()
+                    );
+                    assert!(
+                        (h_back[k] - h_ref[k]).norm() < root_extract_tol,
+                        "Back diff ({fam:?}, {band:?}, w={}): {:e}",
+                        omegas[k],
+                        (h_back[k] - h_ref[k]).norm()
+                    );
+                }
+
+                // Analog: ZPK -> TF -> ZPK
+                let azpk = design_analog_zpk(fam, 4, band).unwrap();
+                let atf = azpk.to_tf().unwrap();
+                let azpk_back = atf.to_zpk().unwrap();
+                assert!(azpk_back.is_stable());
+                let w_test = [TAU * 200.0, TAU * 2_000.0, TAU * 8_000.0];
+                let a_ref = azpk.freqs_omega(&w_test);
+                let a_tf = freqs(&atf, &w_test);
+                let a_back = azpk_back.freqs_omega(&w_test);
+                for k in 0..w_test.len() {
+                    assert!((a_tf[k] - a_ref[k]).norm() < 1e-7 * a_ref[k].norm().max(1.0));
+                    assert!(
+                        (a_back[k] - a_ref[k]).norm()
+                            < root_extract_tol * a_ref[k].norm().max(1.0)
+                    );
+                }
+            }
+        }
+
+        // sos2zpk funktioniert exakt sektionsweise auch für sehr hohe Ordnungen (N = 20).
+        let hi_zpk = design_digital_zpk(
+            FilterFamily::Elliptic {
+                ripple_db: 0.5,
+                stopband_atten_db: 70.0,
+            },
+            20,
+            FilterBand::Lowpass { cutoff_hz: 3_000.0 },
+            fs,
+        )
+        .unwrap();
+        let hi_sos = SosFilter::from_digital_zpk(&hi_zpk).unwrap();
+        let hi_back = sos2zpk(&hi_sos).unwrap();
+        assert!(hi_back.is_stable());
+        assert_eq!(hi_back.poles().len(), 20);
+        for f in [100.0, 1_500.0, 2_900.0, 6_000.0] {
+            let db_ref = hi_zpk.magnitude_db_hz(f, fs).unwrap();
+            let db_got = hi_back.magnitude_db_hz(f, fs).unwrap();
+            assert_abs_diff_eq!(db_got, db_ref, epsilon = 1e-8);
+        }
+
+        // Edge cases: FIR, reine Verzögerung, Null-Gain, nicht-kausale analoge TF.
+        let fir_tf = DigitalTf::new(vec![0.25, 0.5, 0.25], vec![1.0]).unwrap();
+        let fir_zpk = fir_tf.to_zpk().unwrap();
+        assert_eq!(fir_zpk.poles().len(), 2);
+        assert_eq!(fir_zpk.zeros().len(), 2);
+
+        let delay_tf = DigitalTf::new(vec![0.0, 1.0], vec![1.0]).unwrap();
+        let delay_zpk = delay_tf.to_zpk().unwrap();
+        assert_eq!(delay_zpk.poles(), &[Complex64::new(0.0, 0.0)]);
+        assert!(delay_zpk.zeros().is_empty());
+
+        let zero_tf = DigitalTf::new(vec![0.0], vec![1.0, -0.5]).unwrap();
+        assert_eq!(zero_tf.to_zpk().unwrap().gain(), 0.0);
+
+        let improper = AnalogTf::from_descending(&[1.0, 0.0, 1.0], &[1.0, 1.0]);
+        assert!(matches!(
+            improper,
+            Err(FilterError::ImproperTransferFunction { .. })
+        ));
+    }
+
+    #[test]
+    fn analog_impulse_and_step_match_closed_form_solutions() {
+        let wc = TAU * 500.0;
+        let times: Vec<f64> = (0..50).map(|i| (i as f64) * 0.000_1).collect();
+
+        // 1. RC-Tiefpass 1. Ordnung: h(t) = wc * e^(-wc*t), s(t) = 1 - e^(-wc*t).
+        let rc = design_analog_zpk(
+            FilterFamily::Butterworth,
+            1,
+            FilterBand::Lowpass { cutoff_hz: 500.0 },
+        )
+        .unwrap();
+        let h_rc = rc.impulse_response_at(&times).unwrap();
+        let s_rc = rc.step_response_at(&times).unwrap();
+        for (&t, (&h, &s)) in times.iter().zip(h_rc.iter().zip(&s_rc)) {
+            assert_abs_diff_eq!(h, wc * (-wc * t).exp(), epsilon = 1e-10 * wc);
+            assert_abs_diff_eq!(s, 1.0 - (-wc * t).exp(), epsilon = 1e-12);
+        }
+
+        // 2. Linkwitz-Riley LR2 (exakter Doppelpol bei s = -wc):
+        // h(t) = wc^2 * t * e^(-wc*t), s(t) = 1 - (1 + wc*t) * e^(-wc*t).
+        let lr2 = design_analog_zpk(
+            FilterFamily::LinkwitzRiley,
+            2,
+            FilterBand::Lowpass { cutoff_hz: 500.0 },
+        )
+        .unwrap();
+        let h_lr = lr2.impulse_response_at(&times).unwrap();
+        let s_lr = lr2.step_response_at(&times).unwrap();
+        for (&t, (&h, &s)) in times.iter().zip(h_lr.iter().zip(&s_lr)) {
+            let e = (-wc * t).exp();
+            assert_abs_diff_eq!(h, wc * wc * t * e, epsilon = 1e-10 * wc);
+            assert_abs_diff_eq!(s, 1.0 - (1.0 + wc * t) * e, epsilon = 1e-12);
+        }
+
+        // 3. Hochpass 1. Ordnung (Feedthrough D = 1.0): s(0) = 1.0, s(t) = e^(-wc*t).
+        let hp = design_analog_zpk(
+            FilterFamily::Butterworth,
+            1,
+            FilterBand::Highpass { cutoff_hz: 500.0 },
+        )
+        .unwrap();
+        let s_hp = hp.step_response_at(&times).unwrap();
+        for (&t, &s) in times.iter().zip(&s_hp) {
+            assert_abs_diff_eq!(s, (-wc * t).exp(), epsilon = 1e-12);
+        }
+
+        // Automatisches Zeitraster & TF-Wrapper.
+        let (auto_t, auto_s) = lr2.to_tf().unwrap().step_response(100).unwrap();
+        assert_eq!(auto_t.len(), 100);
+        assert_abs_diff_eq!(*auto_s.last().unwrap(), 1.0, epsilon = 1e-2);
+        assert!(matches!(
+            rc.step_response_at(&[-0.1]),
+            Err(FilterError::InvalidParameter { name: "t_s", .. })
+        ));
+    }
+}

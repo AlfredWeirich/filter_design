@@ -14,6 +14,8 @@ use core::f64::consts::{FRAC_PI_2, PI};
 use num_complex::Complex64;
 
 use crate::error::{FilterError, FilterResult};
+#[allow(unused_imports)]
+use crate::prelude::*;
 
 /// Maximale Iterationszahl für die AGM-Rekursion.
 const MAX_AGM_ITER: usize = 32;
