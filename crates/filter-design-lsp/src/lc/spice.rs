@@ -1,5 +1,11 @@
-//! LTspice- und ngspice-kompatibler `.cir`-Netzlisten-Export für [`LcFilter`] und
-//! parallele [`MultiWayCrossover`]-Frequenzweichen.
+//! LTspice- and ngspice-compatible `.cir` netlist export for [`LcFilter`] and parallel
+//! [`MultiWayCrossover`] loudspeaker crossovers.
+//!
+//! The generated netlists contain an AC voltage source, the ladder network including parasitic
+//! elements (inductor DC resistance and parallel capacitance, capacitor ESR/ESL), the load
+//! model, and a default `.ac dec 100 10 20000` analysis card. Loss models that cannot be
+//! represented by static SPICE elements (constant-Q inductors, capacitor loss tangent, Leach
+//! semi-inductance) are emitted as `* NOTE:` comment lines.
 
 use std::fmt::Write as _;
 
@@ -69,7 +75,7 @@ impl SpiceEmitter {
                 if let Some(q) = ind.q_loss {
                     let _ = writeln!(
                         self.out,
-                        "* HINWEIS: {full_label} besitzt konstante AC-Güte Q_L={q:.3} (nicht als statischer SPICE-R exportierbar)"
+                        "* NOTE: {full_label} has constant AC quality factor Q_L={q:.3} (cannot be exported as a static SPICE resistor)"
                     );
                 }
                 let l_node_a = if ind.r_dc_ohm > 0.0 {
@@ -91,7 +97,7 @@ impl SpiceEmitter {
                 if cap.tan_delta > 0.0 {
                     let _ = writeln!(
                         self.out,
-                        "* HINWEIS: {full_label} besitzt Verlustfaktor tan_delta={:.6} (nicht als statischer SPICE-R exportierbar)",
+                        "* NOTE: {full_label} has loss tangent tan_delta={:.6} (cannot be exported as a static SPICE resistor)",
                         cap.tan_delta
                     );
                 }
@@ -188,7 +194,7 @@ impl SpiceEmitter {
                     VoiceCoilHfModel::Leach { k_e, n_e } => {
                         let _ = writeln!(
                             self.out,
-                            "* HINWEIS: {pfx} nutzt Leach-Semi-Induktivität (K_e={k_e:.6e}, n_e={n_e:.4}); nicht als statisches RLC darstellbar"
+                            "* NOTE: {pfx} uses Leach semi-inductance (K_e={k_e:.6e}, n_e={n_e:.4}); not representable as a static RLC network"
                         );
                     }
                     VoiceCoilHfModel::EddyLr2 { l2_henry, r2_ohm } => {
@@ -277,8 +283,8 @@ impl SpiceEmitter {
             }
         }
 
-        // Wenn keine Längs-/BridgedT-Stufe vorhanden war, verbinde n_in direkt mit n_out
-        // (bzw. schließe die Last unmittelbar an cur == n_in an).
+        // If there was no series/bridged-T stage, n_in is connected directly to n_out
+        // (i.e. the load attaches directly to cur == n_in).
         let load_node = if cur != n_out && has_series_like.is_empty() {
             &cur
         } else {
@@ -306,7 +312,42 @@ fn sanitize_ident(raw: &str) -> String {
     out
 }
 
-/// Exportiert ein einzelnes [`LcFilter`] als LTspice-/ngspice-kompatible `.cir`-Netzliste.
+/// Exports a single [`LcFilter`] as an LTspice/ngspice-compatible `.cir` netlist.
+///
+/// The netlist starts with a title comment line and drives node `in` with an AC source
+/// (`Vsrc`, 1 V). If the filter has a non-zero source resistance, the source is placed behind a
+/// resistor `R_src`. The output node is `out` (or `in` if the filter has no series stage). The
+/// netlist ends with `.ac dec 100 10 20000` and `.end`.
+///
+/// # Arguments
+///
+/// * `filter` - The filter to export, including losses and load model.
+///
+/// # Returns
+///
+/// The complete netlist text.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design_lsp::lc::spice::lc_to_spice_netlist;
+/// use filter_design_lsp::lc::{LcFilter, LcTopology, TerminationSpec};
+/// use filter_design_lsp::prototypes::FilterFamily;
+/// use filter_design_lsp::transform::FilterBand;
+///
+/// let filter = LcFilter::design(
+///     FilterFamily::Butterworth,
+///     3,
+///     FilterBand::Lowpass { cutoff_hz: 2000.0 },
+///     TerminationSpec::VoltageSource { load_ohm: 8.0 },
+///     LcTopology::TSeriesFirst,
+/// )?;
+/// let netlist = lc_to_spice_netlist(&filter);
+/// assert!(netlist.contains("Vsrc in 0 AC 1 0"));
+/// assert!(netlist.contains(".ac dec 100 10 20000"));
+/// assert!(netlist.trim_end().ends_with(".end"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn lc_to_spice_netlist(filter: &LcFilter) -> String {
     let mut em = SpiceEmitter::new("filter_design_lsp LcFilter AC netlist");
     let r_s = filter.termination.source_ohm();
@@ -326,7 +367,57 @@ pub fn lc_to_spice_netlist(filter: &LcFilter) -> String {
     em.finish()
 }
 
-/// Exportiert eine parallele [`MultiWayCrossover`]-Weiche als LTspice-/ngspice-kompatible `.cir`-Netzliste.
+/// Exports a parallel [`MultiWayCrossover`] as an LTspice/ngspice-compatible `.cir` netlist.
+///
+/// All ways are connected to a common `bus` node driven by the amplifier source `Vamp`
+/// (optionally behind `R_amp` if the amplifier output resistance is non-zero). Component names
+/// of way `w` are prefixed with `w{w}`, and each way's output node is `out_w{w}`.
+///
+/// # Arguments
+///
+/// * `xo` - The crossover to export.
+///
+/// # Returns
+///
+/// The complete netlist text.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design_lsp::lc::{LcFilter, LcTopology, TerminationSpec};
+/// use filter_design_lsp::prototypes::FilterFamily;
+/// use filter_design_lsp::lc::spice::crossover_to_spice_netlist;
+/// use filter_design_lsp::sim::{CrossoverWay, MultiWayCrossover, Polarity};
+/// use filter_design_lsp::transform::FilterBand;
+///
+/// let low = LcFilter::design(
+///     FilterFamily::Butterworth,
+///     2,
+///     FilterBand::Lowpass { cutoff_hz: 2000.0 },
+///     TerminationSpec::VoltageSource { load_ohm: 8.0 },
+///     LcTopology::TSeriesFirst,
+/// )?;
+/// let high = LcFilter::design(
+///     FilterFamily::Butterworth,
+///     2,
+///     FilterBand::Highpass { cutoff_hz: 2000.0 },
+///     TerminationSpec::VoltageSource { load_ohm: 8.0 },
+///     LcTopology::TSeriesFirst,
+/// )?;
+/// let xo = MultiWayCrossover::new(
+///     2.83,
+///     0.0,
+///     vec![
+///         CrossoverWay::new("Woofer", low, Polarity::Normal),
+///         CrossoverWay::new("Tweeter", high, Polarity::Normal),
+///     ],
+/// )?;
+/// let netlist = crossover_to_spice_netlist(&xo);
+/// assert!(netlist.contains("* Way 0: Woofer"));
+/// assert!(netlist.contains("* Way 1: Tweeter"));
+/// assert!(netlist.contains("Vamp bus 0 AC"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn crossover_to_spice_netlist(xo: &MultiWayCrossover) -> String {
     let mut em = SpiceEmitter::new(&format!(
         "filter_design_lsp {}-way MultiWayCrossover AC netlist",
@@ -341,7 +432,7 @@ pub fn crossover_to_spice_netlist(xo: &MultiWayCrossover) -> String {
 
     for (w, way) in xo.ways.iter().enumerate() {
         let pfx = format!("w{w}");
-        let _ = writeln!(em.out, "* Zweig {w}: {}", way.name);
+        let _ = writeln!(em.out, "* Way {w}: {}", way.name);
         let has_series = way
             .filter
             .stages
@@ -518,7 +609,7 @@ mod tests {
             }
         }
 
-        // Gauß-Elimination mit Spalten-Pivotwahl.
+        // Gaussian elimination with column pivoting.
         for k in 0..dim {
             let mut piv = k;
             let mut max_norm = a[k][k].norm();
@@ -588,7 +679,7 @@ mod tests {
         .with_capacitor_losses(0.03, 0.0)
         .unwrap();
 
-        // Füge parasitäre C_p / ESL hinzu sowie Baffle-Step, Sperrkreis, Saugkreis, Bridged-T, L-Pad, Zobel.
+        // Add parasitic C_p / ESL as well as baffle step, rejector circuit, acceptor circuit, bridged-T, L-pad, Zobel.
         if let Some(st) = flt.stages.first_mut() {
             let _ = st.branch.try_for_each_component_mut(&mut |c| {
                 match c {
@@ -638,7 +729,7 @@ mod tests {
 
             let v_in_err = (v_map["in"] - snap.v_in_rms).norm();
             let v_out_err = (v_map["out"] - snap.v_load_rms).norm();
-            // SPICE-Konvention: Strom durch Spannungsquelle fließt von + nach - (also -i_in).
+            // SPICE convention: current through a voltage source flows from + to - (i.e. -i_in).
             let i_err = (-i_src[0] - snap.i_in_rms).norm();
             assert!(
                 v_in_err < 1e-10 && v_out_err < 1e-10 && i_err < 1e-10,

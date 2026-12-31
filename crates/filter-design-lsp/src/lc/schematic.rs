@@ -1,13 +1,38 @@
-//! Automatische Schaltbild-Generierung für passive [`LcFilter`] und parallele
-//! [`MultiWayCrossover`]-Weichen:
+//! Automatic schematic generation for passive [`LcFilter`]s and parallel
+//! [`MultiWayCrossover`]s.
 //!
-//! * **ASCII-/Unicode-Schaltplan** (`to_ascii_schematic`) inklusive Stückliste (BOM) für das Terminal.
-//! * **Vektor-SVG** (`to_svg_schematic`) mit normgerechten Spulen-, Kondensator-, Widerstands-,
-//!   Masse- und Lautsprechersymbolen.
-//! * **Anti-Aliased RGB8-Rasterbild** (`render_schematic_rgb`) zur direkten Anzeige als
-//!   `cartesius::RawImage`-Kachel neben Frequenzgang- und Stromdiagrammen.
+//! This module is only available with the `schematic` Cargo feature (enabled by default).
+//! Three output back-ends share one topology analysis:
 //!
-//! Sämtliche Ausgaben arbeiten rein in sicherem Rust ohne zusätzliche externe Crates.
+//! * **ASCII / Unicode schematic** ([`lc_to_ascii_schematic`],
+//!   [`crossover_to_ascii_schematic`]) including a bill of materials (BOM) for the terminal.
+//! * **Vector SVG** ([`lc_to_svg_schematic`], [`crossover_to_svg_schematic`]) with
+//!   standards-style inductor, capacitor, resistor, ground and loudspeaker symbols.
+//! * **Anti-aliased RGB8 raster image** ([`lc_render_schematic_rgb`],
+//!   [`crossover_render_schematic_rgb`]) for direct display, e.g. as a
+//!   `cartesius::RawImage` tile next to frequency-response and current plots.
+//!
+//! All back-ends are implemented in safe Rust without additional external crates. The same
+//! functionality is also exposed as the methods `LcFilter::to_ascii_schematic`,
+//! `LcFilter::to_svg_schematic` and `LcFilter::render_schematic_rgb`.
+//!
+//! # Examples
+//!
+//! ```
+//! use filter_design_lsp::lc::schematic::lc_to_ascii_schematic;
+//! use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+//!
+//! let lp = LcFilter::design(
+//!     FilterFamily::Butterworth,
+//!     3,
+//!     FilterBand::Lowpass { cutoff_hz: 2_000.0 },
+//!     TerminationSpec::VoltageSource { load_ohm: 8.0 },
+//!     LcTopology::TSeriesFirst,
+//! )?;
+//! let text = lc_to_ascii_schematic(&lp);
+//! assert!(text.contains("BOM"));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use core::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
@@ -20,10 +45,10 @@ use crate::lc::{
 use crate::sim::{MultiWayCrossover, Polarity};
 
 // ============================================================================
-// 1. Topologie-Aufbereitung (L-Glied-Gruppierung) & SI-Formatierung
+// 1. Topology preparation (L-section grouping) & SI formatting
 // ============================================================================
 
-/// Ein L-Glied oder überbrücktes T-Glied innerhalb einer Abzweigschaltung.
+/// An L-section or bridged-T section within a ladder network.
 #[derive(Debug, Clone, Copy)]
 struct LadderCell<'a> {
     series: Option<&'a TwoTerminal>,
@@ -31,8 +56,8 @@ struct LadderCell<'a> {
     bridged_t: Option<BridgedTRef<'a>>,
 }
 
-/// Gruppiert aufeinanderfolgende [`LadderStage`]s wie in klassischen Schaltplänen in L-Glieder
-/// (bzw. eigenständige Bridged-T-Zellen).
+/// Groups consecutive [`LadderStage`]s into L-sections, as in classical schematics
+/// (or standalone bridged-T cells).
 fn group_into_cells(stages: &[LadderStage]) -> Vec<LadderCell<'_>> {
     let mut cells = Vec::new();
     let mut i = 0usize;
@@ -151,7 +176,7 @@ fn driver_summary(drv: &SpeakerDriverLoad) -> String {
 }
 
 // ============================================================================
-// 2. ASCII-/Unicode-Schaltplan + Stückliste (BOM)
+// 2. ASCII/Unicode schematic + bill of materials (BOM)
 // ============================================================================
 
 fn format_branch_inline(branch: &TwoTerminal) -> String {
@@ -297,7 +322,7 @@ fn write_ascii_filter_body(
 
     let _ = writeln!(out, "{top}");
 
-    // Vertikale Querzweige zeichnen.
+    // Draw the vertical shunt branches.
     let rows = max_shunt_rows.max(1);
     let line_width = total_top_before_load + 2;
     for r in 0..rows {
@@ -328,7 +353,7 @@ fn write_ascii_filter_body(
         let _ = writeln!(out, "{}", line.trim_end());
     }
 
-    // Masse-Schiene.
+    // Ground rail.
     let mut gnd: Vec<char> = vec!['─'; total_top_before_load.max(src_len) + 4];
     let gnd_prefix: Vec<char> = "GND(−)".chars().collect();
     for (i, ch) in gnd_prefix.into_iter().enumerate() {
@@ -376,7 +401,30 @@ fn write_bom_table(out: &mut String, prefix: &str, filter: &LcFilter) {
     }
 }
 
-/// Erzeugt einen mehrzeiligen Unicode-/ASCII-Schaltplan inklusive Stückliste für ein [`LcFilter`].
+/// Renders a multi-line Unicode/ASCII schematic of an [`LcFilter`], followed by its bill of
+/// materials (BOM).
+///
+/// # Arguments
+///
+/// * `filter` – the filter whose topology, terminations and component values are drawn.
+///
+/// # Returns
+///
+/// The schematic and BOM as a single `String` with `\n` line breaks.
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::*;
+/// # use filter_design_lsp::lc::schematic::*;
+/// # let lp = LcFilter::design(
+/// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 2_000.0 },
+/// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst)?;
+/// let text = lc_to_ascii_schematic(&lp);
+/// assert!(text.contains("LC-Filter"));
+/// assert!(text.contains("BOM"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn lc_to_ascii_schematic(filter: &LcFilter) -> String {
     let mut out = String::new();
     let r_s = filter.termination.source_ohm();
@@ -392,7 +440,32 @@ pub fn lc_to_ascii_schematic(filter: &LcFilter) -> String {
     out
 }
 
-/// Erzeugt einen mehrzeiligen Unicode-/ASCII-Schaltplan inklusive Stückliste für eine [`MultiWayCrossover`].
+/// Renders a multi-line Unicode/ASCII schematic of a [`MultiWayCrossover`], with one section per
+/// way followed by the bill of materials (BOM).
+///
+/// # Arguments
+///
+/// * `xo` – the crossover whose ways (filters, polarities) and amplifier source are drawn.
+///
+/// # Returns
+///
+/// The schematic and BOM as a single `String` with `\n` line breaks.
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::*;
+/// # use filter_design_lsp::lc::schematic::*;
+/// # let mk = |band| LcFilter::design(FilterFamily::Butterworth, 2, band,
+/// #     TerminationSpec::DoublyTerminated { source_ohm: 8.0, load_ohm: 8.0 }, LcTopology::TSeriesFirst);
+/// # let lp = mk(FilterBand::Lowpass { cutoff_hz: 2_000.0 })?;
+/// # let hp = mk(FilterBand::Highpass { cutoff_hz: 2_000.0 })?;
+/// # let xo = MultiWayCrossover::new(2.83, 0.05, vec![CrossoverWay::normal("Woofer", lp), CrossoverWay::normal("Tweeter", hp)])?;
+/// let text = crossover_to_ascii_schematic(&xo);
+/// assert!(text.contains("Woofer") && text.contains("Tweeter"));
+/// assert!(text.contains("BOM"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn crossover_to_ascii_schematic(xo: &MultiWayCrossover) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -416,7 +489,7 @@ pub fn crossover_to_ascii_schematic(xo: &MultiWayCrossover) -> String {
 }
 
 // ============================================================================
-// 3. Gemeinsame 2D-Vektorszene (Basis für SVG und Anti-Aliased RGB8-Rasterizer)
+// 3. Shared 2D vector scene (basis for SVG and the anti-aliased RGB8 rasterizer)
 // ============================================================================
 
 #[derive(Debug, Clone, Copy)]
@@ -625,7 +698,7 @@ impl Scene {
     }
 }
 
-/// Abmessungen für horizontales Zeichnen eines Zweipols.
+/// Dimensions for drawing a two-terminal component horizontally.
 fn branch_h_width(branch: &TwoTerminal) -> f32 {
     match branch {
         TwoTerminal::Element(_) => 104.0,
@@ -787,7 +860,7 @@ fn short_label(label: &str) -> String {
     if count <= MAX_CHARS {
         label.to_owned()
     } else {
-        // Mittel-Auslassung erhält sowohl den Zweig-Präfix als auch das Bauteil-Suffix (z. B. "_Trap2_C").
+        // The middle ellipsis keeps both the branch prefix and the component suffix (e.g. "_Trap2_C").
         let head: String = label.chars().take(6).collect();
         let tail: String = label.chars().skip(count - 6).collect();
         format!("{head}..{tail}")
@@ -913,7 +986,7 @@ fn draw_voltage_source(
     scene.line(cx, y_top, cx, cy - r, 2.4, pal.wire);
     scene.line(cx, cy + r, cx, y_bot, 2.4, pal.wire);
     scene.circle(cx, cy, r, Some(pal.bg), Some((2.4, pal.accent)));
-    // Sinuswelle im Quellenkreis.
+    // Sine wave in the source circle.
     scene.arc((cx - 6.0, cy), 6.0, (PI as f32, (2.0 * PI) as f32), 2.0, pal.accent);
     scene.arc((cx + 6.0, cy), 6.0, (0.0, PI as f32), 2.0, pal.accent);
     scene.text(cx, cy - r - 18.0, label, 1.8, TextAlign::Center, pal.text);
@@ -965,7 +1038,7 @@ fn draw_load_symbol(
             );
         }
         LoadModel::SpeakerDriver(drv) => {
-            // Klassisches Lautsprecher-Symbol: rechteckige Schwingspule + trapezförmiger Trichter.
+            // Classic loudspeaker symbol: rectangular voice coil + trapezoidal cone.
             let body_h = 44.0;
             let sy = cy - 0.5 * body_h;
             let ey = cy + 0.5 * body_h;
@@ -1086,7 +1159,7 @@ fn draw_ladder_strip(
             draw_two_terminal_h(scene, bt.right_series, mid_x, right_x, y_top, pal);
             draw_two_terminal_v(scene, bt.center_shunt, mid_x, y_top, y_bot, pal);
 
-            // Überbrückender Zweig oberhalb der Hauptleitung.
+            // Bridging branch above the main line.
             scene.line(left_x, y_top, left_x, bridge_y, 2.4, pal.wire);
             scene.line(right_x, y_top, right_x, bridge_y, 2.4, pal.wire);
             draw_two_terminal_h(scene, bt.bridge, left_x, right_x, bridge_y, pal);
@@ -1216,7 +1289,7 @@ fn build_crossover_scene(xo: &MultiWayCrossover, dark_theme: bool) -> Scene {
         pal.text,
     );
 
-    // Gemeinsame Verstärker-Sammelschiene (BUS+ / GND-) links außerhalb der Zweigkarten.
+    // Shared amplifier bus (BUS+ / GND-) to the left of the branch cards.
     let card_x = bus_x + 12.0;
     let card_w = total_w - margin_x - card_x + 16.0;
     let mut cur_y = header_h;
@@ -1280,8 +1353,8 @@ fn build_crossover_scene(xo: &MultiWayCrossover, dark_theme: bool) -> Scene {
             scene.dot(bus_gnd_x, by, pal.wire);
         }
 
-        // Einspeisung auf Höhe des obersten Zweigs (t0..b0): vermeidet Kollisionen bei
-        // gerader Zweiganzahl (2-Wege-Weiche) und kreuzt die erst bei b0 beginnende GND-Schiene nicht.
+        // Feed-in at the height of the topmost branch (t0..b0): avoids collisions for
+        // an even number of branches (2-way crossover) and does not cross the GND rail, which only starts at b0.
         let src_x = margin_x + 28.0;
         draw_voltage_source(
             &mut scene,
@@ -1311,7 +1384,7 @@ fn build_crossover_scene(xo: &MultiWayCrossover, dark_theme: bool) -> Scene {
 }
 
 // ============================================================================
-// 4. SVG-Serialisierung
+// 4. SVG serialization
 // ============================================================================
 
 fn escape_xml(s: &str) -> String {
@@ -1453,7 +1526,7 @@ fn scene_to_svg(scene: &Scene) -> String {
 }
 
 // ============================================================================
-// 5. Anti-Aliased RGB8-Software-Rasterizer + 5×7-Bitmap-Font
+// 5. Anti-aliased RGB8 software rasterizer + 5×7 bitmap font
 // ============================================================================
 
 struct Canvas {
@@ -1606,7 +1679,7 @@ impl Canvas {
             return;
         }
 
-        // Even-Odd-Scanline-Füllung mit 4×4-Subpixel-Abdeckung für glatte Kanten.
+        // Even-odd scanline fill with 4×4 sub-pixel coverage for smooth edges.
         const SUB: usize = 4;
         let inv_sub = 1.0 / (SUB as f32);
         let weight = 1.0 / ((SUB * SUB) as f32);
@@ -1890,7 +1963,7 @@ fn scene_to_rgb(scene: &Scene, width: u32, height: u32) -> LspResult<Vec<u8>> {
     Ok(canvas.buf)
 }
 
-/// Kompakte 5×7-Bitmap-Schrift für ASCII sowie `Ω`, `µ`, `°`, `±`, `−` und deutsche Umlaute.
+/// Compact 5×7 bitmap font for ASCII as well as `Ω`, `µ`, `°`, `±`, `−` and German umlauts.
 fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch {
         ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
@@ -1993,15 +2066,67 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
 }
 
 // ============================================================================
-// 6. Öffentliche Einstiegspunkte für LcFilter & MultiWayCrossover
+// 6. Public entry points for LcFilter & MultiWayCrossover
 // ============================================================================
 
-/// Rendert ein [`LcFilter`] als eigenständigen Vektor-SVG-Schaltplan.
+/// Renders an [`LcFilter`] as a standalone vector SVG schematic.
+///
+/// # Arguments
+///
+/// * `filter` – the filter whose topology, terminations and component values are drawn.
+/// * `dark_theme` – `true` for light strokes on a dark background, `false` for the light theme.
+///
+/// # Returns
+///
+/// A complete SVG document (starting with `<svg`) as a `String`.
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::*;
+/// # use filter_design_lsp::lc::schematic::*;
+/// # let lp = LcFilter::design(
+/// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 2_000.0 },
+/// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst)?;
+/// let svg = lc_to_svg_schematic(&lp, true);
+/// assert!(svg.starts_with("<svg"));
+/// assert!(svg.trim_end().ends_with("</svg>"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn lc_to_svg_schematic(filter: &LcFilter, dark_theme: bool) -> String {
     scene_to_svg(&build_lc_scene(filter, dark_theme))
 }
 
-/// Rendert ein [`LcFilter`] als anti-aliased RGB8-Bild (`width * height * 3` Bytes) für `cartesius`.
+/// Renders an [`LcFilter`] as an anti-aliased RGB8 image (`width * height * 3` bytes), suitable
+/// for `cartesius`.
+///
+/// # Arguments
+///
+/// * `filter` – the filter whose topology, terminations and component values are drawn.
+/// * `width`, `height` – image size in pixels.
+/// * `dark_theme` – `true` for light strokes on a dark background, `false` for the light theme.
+///
+/// # Returns
+///
+/// Tightly packed row-major RGB8 pixel data of length `width * height * 3`.
+///
+/// # Errors
+///
+/// Returns an [`LspError`] if `width` or `height` is zero or the pixel buffer size would overflow.
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::*;
+/// # use filter_design_lsp::lc::schematic::*;
+/// # let lp = LcFilter::design(
+/// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 2_000.0 },
+/// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst)?;
+/// let rgb = lc_render_schematic_rgb(&lp, 320, 120, false)?;
+/// assert_eq!(rgb.len(), 320 * 120 * 3);
+/// assert!(lc_render_schematic_rgb(&lp, 0, 120, false).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn lc_render_schematic_rgb(
     filter: &LcFilter,
     width: u32,
@@ -2011,12 +2136,68 @@ pub fn lc_render_schematic_rgb(
     scene_to_rgb(&build_lc_scene(filter, dark_theme), width, height)
 }
 
-/// Rendert eine [`MultiWayCrossover`] als eigenständigen Vektor-SVG-Schaltplan.
+/// Renders a [`MultiWayCrossover`] as a standalone vector SVG schematic.
+///
+/// # Arguments
+///
+/// * `xo` – the crossover whose ways (filters, polarities) and amplifier source are drawn.
+/// * `dark_theme` – `true` for light strokes on a dark background, `false` for the light theme.
+///
+/// # Returns
+///
+/// A complete SVG document (starting with `<svg`) as a `String`.
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::*;
+/// # use filter_design_lsp::lc::schematic::*;
+/// # let mk = |band| LcFilter::design(FilterFamily::Butterworth, 2, band,
+/// #     TerminationSpec::DoublyTerminated { source_ohm: 8.0, load_ohm: 8.0 }, LcTopology::TSeriesFirst);
+/// # let lp = mk(FilterBand::Lowpass { cutoff_hz: 2_000.0 })?;
+/// # let hp = mk(FilterBand::Highpass { cutoff_hz: 2_000.0 })?;
+/// # let xo = MultiWayCrossover::new(2.83, 0.05, vec![CrossoverWay::normal("Woofer", lp), CrossoverWay::normal("Tweeter", hp)])?;
+/// let svg = crossover_to_svg_schematic(&xo, false);
+/// assert!(svg.starts_with("<svg"));
+/// assert!(svg.trim_end().ends_with("</svg>"));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn crossover_to_svg_schematic(xo: &MultiWayCrossover, dark_theme: bool) -> String {
     scene_to_svg(&build_crossover_scene(xo, dark_theme))
 }
 
-/// Rendert eine [`MultiWayCrossover`] als anti-aliased RGB8-Bild (`width * height * 3` Bytes) für `cartesius`.
+/// Renders a [`MultiWayCrossover`] as an anti-aliased RGB8 image (`width * height * 3` bytes),
+/// suitable for `cartesius`.
+///
+/// # Arguments
+///
+/// * `xo` – the crossover whose ways (filters, polarities) and amplifier source are drawn.
+/// * `width`, `height` – image size in pixels.
+/// * `dark_theme` – `true` for light strokes on a dark background, `false` for the light theme.
+///
+/// # Returns
+///
+/// Tightly packed row-major RGB8 pixel data of length `width * height * 3`.
+///
+/// # Errors
+///
+/// Returns an [`LspError`] if `width` or `height` is zero or the pixel buffer size would overflow.
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::*;
+/// # use filter_design_lsp::lc::schematic::*;
+/// # let mk = |band| LcFilter::design(FilterFamily::Butterworth, 2, band,
+/// #     TerminationSpec::DoublyTerminated { source_ohm: 8.0, load_ohm: 8.0 }, LcTopology::TSeriesFirst);
+/// # let lp = mk(FilterBand::Lowpass { cutoff_hz: 2_000.0 })?;
+/// # let hp = mk(FilterBand::Highpass { cutoff_hz: 2_000.0 })?;
+/// # let xo = MultiWayCrossover::new(2.83, 0.05, vec![CrossoverWay::normal("Woofer", lp), CrossoverWay::normal("Tweeter", hp)])?;
+/// let rgb = crossover_render_schematic_rgb(&xo, 400, 240, true)?;
+/// assert_eq!(rgb.len(), 400 * 240 * 3);
+/// assert!(crossover_render_schematic_rgb(&xo, 400, 0, true).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn crossover_render_schematic_rgb(
     xo: &MultiWayCrossover,
     width: u32,
@@ -2072,7 +2253,7 @@ mod tests {
         let bp_labels = bp.component_labels();
         assert_eq!(bp_labels, vec!["S1_L", "S1_C", "S2_C", "S2_L"]);
 
-        // Jedes Label stimmt mit seinem tatsächlichen Bauteil-Typ überein.
+        // Every label matches its actual component type.
         for filter in [&lp, &hp, &bp] {
             for st in &filter.stages {
                 st.branch.for_each_component(&mut |c| match c {
@@ -2115,7 +2296,7 @@ mod tests {
         assert!(ascii.contains("R_DC="));
         assert!(ascii.contains("Q_L=45"));
 
-        // RGB8-Rendering + Fehlerprüfung bei Dimension 0.
+        // RGB8 rendering + error check for zero dimensions.
         let rgb = cauer.render_schematic_rgb(640, 400, true).unwrap();
         assert_eq!(rgb.len(), 640 * 400 * 3);
         let bg = Palette::from_dark(true).bg;
@@ -2131,7 +2312,7 @@ mod tests {
             Err(LspError::InvalidComponentValue { .. })
         ));
 
-        // Kleinerer Thumbnail-Render prüft fraktionale Textskalierung (< 1.0).
+        // A smaller thumbnail render exercises fractional text scaling (< 1.0).
         let thumb = cauer.render_schematic_rgb(320, 180, true).unwrap();
         assert_eq!(thumb.len(), 320 * 180 * 3);
         let thumb_fg = thumb
@@ -2142,7 +2323,7 @@ mod tests {
             .count();
         assert!(thumb_fg > 100);
 
-        // 3-Wege-Weiche inkl. verpoltem Mitteltöner (LR2).
+        // 3-way crossover including a reverse-polarity midrange (LR2).
         let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
         let drv = SpeakerDriverLoad::new(
             6.2,
@@ -2193,7 +2374,7 @@ mod tests {
         let xo_rgb = xo.render_schematic_rgb(960, 600, false).unwrap();
         assert_eq!(xo_rgb.len(), 960 * 600 * 3);
 
-        // 2-Wege-Weiche & UTF-8-/Cauer-Label-Eindeutigkeit in short_label.
+        // 2-way crossover & UTF-8/Cauer label uniqueness in short_label.
         let xo_2way = MultiWayCrossover::new(
             15.0,
             0.05,
@@ -2228,7 +2409,7 @@ mod tests {
 
         let mut canvas = Canvas::try_new(4, 4, [0, 0, 0]).unwrap();
         canvas.blend(1, 1, [255, 255, 255], 0.5);
-        // Linear 0.5 -> sRGB ~ 188 (deutlich heller als sRGB-Mittelwert 128).
+        // Linear 0.5 -> sRGB ~ 188 (clearly brighter than the sRGB midpoint 128).
         let blended = canvas.buf[(4 + 1) * 3];
         assert!((185..=190).contains(&blended), "unexpected sRGB blend: {blended}");
     }

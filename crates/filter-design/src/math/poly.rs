@@ -1,7 +1,7 @@
-//! Reelle univariate Polynome, euklidische Division und simultane komplexe
-//! Wurzelsuche nach Aberth-Ehrlich.
+//! Real univariate polynomials, Euclidean division and simultaneous complex root finding
+//! (Aberth–Ehrlich).
 //!
-//! Koeffizienten sind in aufsteigender Potenzordnung gespeichert:
+//! Coefficients are stored in ascending order of powers:
 //! $$P(s) = c_0 + c_1 s + c_2 s^2 + \dots + c_n s^n \quad \Longleftrightarrow \quad \texttt{coeffs} = [c_0, c_1, \dots, c_n].$$
 
 use core::f64::consts::TAU;
@@ -12,15 +12,28 @@ use crate::error::{FilterError, FilterResult};
 #[allow(unused_imports)]
 use crate::prelude::*;
 
-/// Maximale Iterationszahl für den Aberth-Ehrlich-Wurzelsucher.
+/// Maximum number of iterations of the Aberth–Ehrlich root finder.
 const MAX_ABERTH_ITER: usize = 500;
 
-/// Reelles univariates Polynom in aufsteigender Potenzdarstellung.
+/// Real univariate polynomial in ascending power representation.
+///
+/// The coefficient vector never carries leading zeros; the zero polynomial is stored as `[0.0]`.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::math::poly::Poly;
+///
+/// // P(s) = 1 + 2 s + 3 s^2
+/// let p = Poly::new(vec![1.0, 2.0, 3.0]);
+/// assert_eq!(p.degree(), 2);
+/// assert_eq!(p.eval(1.0), 6.0);
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(from = "PolySerde", into = "PolySerde"))]
 pub struct Poly {
-    /// Koeffizienten `[c_0, c_1, ..., c_n]` ohne führende Nullen (Nullpolynom: `[0.0]`).
+    /// Coefficients `[c_0, c_1, ..., c_n]` without leading zeros (zero polynomial: `[0.0]`).
     coeffs: Vec<f64>,
 }
 
@@ -45,9 +58,26 @@ impl From<PolySerde> for Poly {
 }
 
 impl Poly {
-    /// Erzeugt ein Polynom aus aufsteigenden Koeffizienten und entfernt führende Nullen.
+    /// Creates a polynomial from ascending coefficients and strips leading zeros.
     ///
-    /// Ein leerer Vektor wird als Nullpolynom `[0.0]` interpretiert.
+    /// An empty vector is interpreted as the zero polynomial `[0.0]`.
+    ///
+    /// # Arguments
+    /// * `coeffs` – coefficients `[c_0, c_1, ..., c_n]` in ascending order of powers.
+    ///
+    /// # Returns
+    /// The normalized polynomial.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    ///
+    /// let p = Poly::new(vec![1.0, 2.0, 0.0, 0.0]);
+    /// assert_eq!(p.coeffs(), &[1.0, 2.0]);
+    /// assert_eq!(p.degree(), 1);
+    /// assert!(Poly::new(vec![]).is_zero());
+    /// ```
     pub fn new(mut coeffs: Vec<f64>) -> Self {
         while coeffs.len() > 1 && coeffs.last().is_some_and(|&c| c == 0.0) {
             coeffs.pop();
@@ -58,17 +88,53 @@ impl Poly {
         Self { coeffs }
     }
 
-    /// Das Nullpolynom $P(s) = 0$.
+    /// The zero polynomial $P(s) = 0$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    ///
+    /// let z = Poly::zero();
+    /// assert!(z.is_zero());
+    /// assert_eq!(z.eval(3.0), 0.0);
+    /// ```
     pub fn zero() -> Self {
         Self { coeffs: vec![0.0] }
     }
 
-    /// Das konstante Eins-Polynom $P(s) = 1$.
+    /// The constant unit polynomial $P(s) = 1$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    ///
+    /// let one = Poly::one();
+    /// assert_eq!(one.coeffs(), &[1.0]);
+    /// assert_eq!(one.eval(42.0), 1.0);
+    /// ```
     pub fn one() -> Self {
         Self { coeffs: vec![1.0] }
     }
 
-    /// Erzeugt ein Monom $c \cdot s^{\text{degree}}$.
+    /// Creates the monomial $c \cdot s^{\text{degree}}$.
+    ///
+    /// A zero coefficient yields the zero polynomial.
+    ///
+    /// # Arguments
+    /// * `coeff` – the coefficient $c$.
+    /// * `degree` – the exponent of $s$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    ///
+    /// let m = Poly::monomial(3.0, 2);
+    /// assert_eq!(m.coeffs(), &[0.0, 0.0, 3.0]);
+    /// assert!(Poly::monomial(0.0, 5).is_zero());
+    /// ```
     pub fn monomial(coeff: f64, degree: usize) -> Self {
         if coeff == 0.0 {
             return Self::zero();
@@ -78,7 +144,17 @@ impl Poly {
         Self { coeffs }
     }
 
-    /// Konstruiert das normierte Polynom $\prod_k (s - r_k)$ aus reellen Nullstellen.
+    /// Builds the monic polynomial $\prod_k (s - r_k)$ from real roots.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    ///
+    /// // (s - 1)(s - 2) = 2 - 3 s + s^2
+    /// let p = Poly::from_roots_real(&[1.0, 2.0]);
+    /// assert_eq!(p.coeffs(), &[2.0, -3.0, 1.0]);
+    /// ```
     pub fn from_roots_real(roots: &[f64]) -> Self {
         let mut p = Self::one();
         for &r in roots {
@@ -87,11 +163,22 @@ impl Poly {
         p
     }
 
-    /// Konstruiert das normierte reelle Polynom $\prod_k (s - r_k)$ aus einer
-    /// konjugiert-symmetrischen Menge komplexer Nullstellen (z. B. LHP-Polstellen).
+    /// Builds the monic real polynomial $\prod_k (s - r_k)$ from a conjugate-symmetric set of
+    /// complex roots (e.g. left-half-plane poles).
     ///
-    /// Die Imaginärteile verschwinden bei exakt symmetrischen Paaren bis auf
-    /// Rundungsfehler und werden verworfen.
+    /// For exactly symmetric pairs the imaginary parts vanish up to rounding errors and are
+    /// discarded.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    /// use num_complex::Complex64;
+    ///
+    /// // (s + 1 - j)(s + 1 + j) = s^2 + 2 s + 2
+    /// let p = Poly::from_roots_symmetric(&[Complex64::new(-1.0, 1.0), Complex64::new(-1.0, -1.0)]);
+    /// assert_eq!(p.coeffs(), &[2.0, 2.0, 1.0]);
+    /// ```
     pub fn from_roots_symmetric(roots: &[Complex64]) -> Self {
         let mut coeffs = vec![Complex64::new(1.0, 0.0)];
         for &r in roots {
@@ -105,31 +192,75 @@ impl Poly {
         Self::new(coeffs.into_iter().map(|c| c.re).collect())
     }
 
-    /// Schreibgeschützte Sicht auf die Koeffizienten in aufsteigender Reihenfolge.
+    /// Read-only view of the coefficients in ascending order.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    ///
+    /// let p = Poly::new(vec![1.0, 2.0]);
+    /// assert_eq!(p.coeffs(), &[1.0, 2.0]);
+    /// ```
     #[inline]
     pub fn coeffs(&self) -> &[f64] {
         &self.coeffs
     }
 
-    /// Grad des Polynoms (`0` für Konstanten inkl. Nullpolynom).
+    /// Degree of the polynomial (`0` for constants including the zero polynomial).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    ///
+    /// assert_eq!(Poly::new(vec![1.0, 0.0, 4.0]).degree(), 2);
+    /// assert_eq!(Poly::zero().degree(), 0);
+    /// ```
     #[inline]
     pub fn degree(&self) -> usize {
         self.coeffs.len() - 1
     }
 
-    /// Prüft, ob das Polynom identisch `0` ist.
+    /// Returns `true` if the polynomial is identically zero.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    ///
+    /// assert!(Poly::zero().is_zero());
+    /// assert!(!Poly::one().is_zero());
+    /// ```
     #[inline]
     pub fn is_zero(&self) -> bool {
         self.coeffs.len() == 1 && self.coeffs[0] == 0.0
     }
 
-    /// Führender Koeffizient $c_n$.
+    /// Leading coefficient $c_n$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    ///
+    /// assert_eq!(Poly::new(vec![1.0, 2.0, 5.0]).leading_coeff(), 5.0);
+    /// ```
     #[inline]
     pub fn leading_coeff(&self) -> f64 {
         self.coeffs[self.degree()]
     }
 
-    /// Wertet $P(x)$ mittels Horner-Schema aus.
+    /// Evaluates $P(x)$ using Horner's scheme.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    ///
+    /// let p = Poly::new(vec![1.0, 2.0, 3.0]);
+    /// assert_eq!(p.eval(2.0), 17.0); // 1 + 4 + 12
+    /// ```
     pub fn eval(&self, x: f64) -> f64 {
         let mut acc = 0.0;
         for &c in self.coeffs.iter().rev() {
@@ -138,7 +269,19 @@ impl Poly {
         acc
     }
 
-    /// Wertet $P(z)$ für komplexes $z \in \mathbb{C}$ mittels Horner-Schema aus.
+    /// Evaluates $P(z)$ for complex $z \in \mathbb{C}$ using Horner's scheme.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    /// use num_complex::Complex64;
+    ///
+    /// // P(s) = s^2 + 1 has the root s = j.
+    /// let p = Poly::new(vec![1.0, 0.0, 1.0]);
+    /// let v = p.eval_complex(Complex64::new(0.0, 1.0));
+    /// assert!(v.norm() < 1e-15);
+    /// ```
     pub fn eval_complex(&self, z: Complex64) -> Complex64 {
         let mut acc = Complex64::new(0.0, 0.0);
         for &c in self.coeffs.iter().rev() {
@@ -147,7 +290,20 @@ impl Poly {
         acc
     }
 
-    /// Wertet $(P(z), P'(z))$ simultan mittels Horner-Schema aus.
+    /// Evaluates $(P(z), P'(z))$ simultaneously using Horner's scheme.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    /// use num_complex::Complex64;
+    ///
+    /// // P(s) = 1 + 2 s + 3 s^2, P'(s) = 2 + 6 s
+    /// let p = Poly::new(vec![1.0, 2.0, 3.0]);
+    /// let (v, dv) = p.eval_with_deriv_complex(Complex64::new(1.0, 0.0));
+    /// assert!((v.re - 6.0).abs() < 1e-14 && v.im.abs() < 1e-14);
+    /// assert!((dv.re - 8.0).abs() < 1e-14 && dv.im.abs() < 1e-14);
+    /// ```
     pub fn eval_with_deriv_complex(&self, z: Complex64) -> (Complex64, Complex64) {
         let n = self.degree();
         let mut p = Complex64::new(self.coeffs[n], 0.0);
@@ -159,12 +315,32 @@ impl Poly {
         (p, dp)
     }
 
-    /// Skaliert alle Koeffizienten mit einem reellen Faktor.
+    /// Scales all coefficients by a real factor.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    ///
+    /// let p = Poly::new(vec![1.0, 2.0]).scale(3.0);
+    /// assert_eq!(p.coeffs(), &[3.0, 6.0]);
+    /// assert!(p.scale(0.0).is_zero());
+    /// ```
     pub fn scale(&self, factor: f64) -> Self {
         Self::new(self.coeffs.iter().map(|&c| c * factor).collect())
     }
 
-    /// Berechnet die formale Ableitung $P'(s)$.
+    /// Computes the formal derivative $P'(s)$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    ///
+    /// let d = Poly::new(vec![1.0, 2.0, 3.0]).derivative();
+    /// assert_eq!(d.coeffs(), &[2.0, 6.0]);
+    /// assert!(Poly::one().derivative().is_zero());
+    /// ```
     pub fn derivative(&self) -> Self {
         if self.coeffs.len() <= 1 {
             return Self::zero();
@@ -177,7 +353,20 @@ impl Poly {
         Self::new(coeffs)
     }
 
-    /// Zerlegt $P(s) = E(s) + O(s)$ in seinen geraden Anteil $E(s)$ und ungeraden Anteil $O(s)$.
+    /// Splits $P(s) = E(s) + O(s)$ into its even part $E(s)$ and odd part $O(s)$.
+    ///
+    /// # Returns
+    /// The tuple `(even, odd)`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    ///
+    /// let (even, odd) = Poly::new(vec![1.0, 2.0, 3.0, 4.0]).even_odd_parts();
+    /// assert_eq!(even.coeffs(), &[1.0, 0.0, 3.0]);
+    /// assert_eq!(odd.coeffs(), &[0.0, 2.0, 0.0, 4.0]);
+    /// ```
     pub fn even_odd_parts(&self) -> (Self, Self) {
         let mut even = vec![0.0; self.coeffs.len()];
         let mut odd = vec![0.0; self.coeffs.len()];
@@ -191,10 +380,31 @@ impl Poly {
         (Self::new(even), Self::new(odd))
     }
 
-    /// Führt die euklidische Polynomdivision `self = q * divisor + r` durch.
+    /// Performs Euclidean polynomial division `self = q * divisor + r`.
     ///
-    /// Gibt `(q, r)` zurück und entfernt winzige Auslöschungsreste $< 10^{-13} \cdot \|P\|_\infty$
-    /// am führenden Ende von `r`.
+    /// Returns `(q, r)` and removes tiny cancellation residues
+    /// $< 10^{-13} \cdot \|P\|_\infty$ at the leading end of `r`.
+    ///
+    /// # Arguments
+    /// * `divisor` – the divisor polynomial.
+    ///
+    /// # Errors
+    /// Returns [`FilterError::DegeneratePolynomial`] if `divisor` is the zero polynomial.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    ///
+    /// // (s^2 - 1) / (s - 1) = s + 1 remainder 0
+    /// let a = Poly::new(vec![-1.0, 0.0, 1.0]);
+    /// let b = Poly::new(vec![-1.0, 1.0]);
+    /// let (q, r) = a.div_rem(&b)?;
+    /// assert_eq!(q.coeffs(), &[1.0, 1.0]);
+    /// assert!(r.is_zero());
+    /// assert!(a.div_rem(&Poly::zero()).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn div_rem(&self, divisor: &Self) -> FilterResult<(Self, Self)> {
         if divisor.is_zero() {
             return Err(FilterError::DegeneratePolynomial {
@@ -236,9 +446,36 @@ impl Poly {
         Ok((Self::new(quot), Self::new(rem)))
     }
 
-    /// Berechnet alle komplexen Nullstellen von `self` mittels simultaner
-    /// **Aberth-Ehrlich-Iteration** inklusive automatischer geometrischer Skalierung
-    /// und konjugiert-komplexer Symmetrieerhaltung.
+    /// Computes all complex roots of `self` by simultaneous **Aberth–Ehrlich iteration**,
+    /// including automatic geometric scaling and preservation of complex-conjugate symmetry.
+    ///
+    /// Exact roots at `s = 0` are split off first and reported with their multiplicity.
+    ///
+    /// # Returns
+    /// A vector with `degree()` roots (counted with multiplicity).
+    ///
+    /// # Errors
+    /// * [`FilterError::DegeneratePolynomial`] for the zero polynomial or non-finite coefficients.
+    /// * [`FilterError::ConvergenceFailure`] if the iteration does not converge.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    ///
+    /// // (s + 1)(s + 2)(s^2 + 2 s + 5)
+    /// let p = Poly::from_roots_real(&[-1.0, -2.0]);
+    /// let q = Poly::new(vec![5.0, 2.0, 1.0]);
+    /// let p = &p * &q;
+    /// let roots = p.roots()?;
+    /// assert_eq!(roots.len(), 4);
+    /// for r in &roots {
+    ///     assert!(p.eval_complex(*r).norm() < 1e-9);
+    ///     assert!(r.re < 0.0);
+    /// }
+    /// assert!(Poly::zero().roots().is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn roots(&self) -> FilterResult<Vec<Complex64>> {
         if self.is_zero() {
             return Err(FilterError::DegeneratePolynomial {
@@ -253,7 +490,7 @@ impl Poly {
 
         let mut roots = Vec::with_capacity(self.degree());
 
-        // 1. Exakte Nullstellen bei s = 0 abspalten.
+        // 1. Split off exact roots at s = 0.
         let mut zero_count = 0;
         while zero_count < self.coeffs.len() && self.coeffs[zero_count] == 0.0 {
             zero_count += 1;
@@ -291,7 +528,7 @@ impl Poly {
             _ => {}
         }
 
-        // 2. Normierung und geometrische Skalierung s = R * w gegen Überlauf bei hohem Grad.
+        // 2. Normalization and geometric scaling s = R * w to avoid overflow at high degree.
         let lead = reduced[n];
         let radius = (reduced[0] / lead).abs().powf(1.0 / n as f64);
         let scale_r = if radius.is_finite() && radius > 0.0 {
@@ -310,7 +547,7 @@ impl Poly {
 
         let scaled_poly = Self::new(scaled.clone());
 
-        // 3. Asymmetrische Initialisierung auf einem Kreis außerhalb des Einheitskreises.
+        // 3. Asymmetric initialization on a circle outside the unit circle.
         let init_r = 1.0 + 1.0 / n as f64;
         let mut w: Vec<Complex64> = (0..n)
             .map(|k| {
@@ -380,7 +617,7 @@ impl Poly {
             });
         }
 
-        // 5. Monotonie-gesicherte Newton-Nachpolierung auf dem skalierten Polynom und Rückskalierung.
+        // 5. Monotonicity-safeguarded Newton polishing on the scaled polynomial and back-scaling.
         enforce_conjugate_symmetry(&mut w);
         for wi in &mut w {
             if wi.im == 0.0 {
@@ -436,7 +673,7 @@ impl Poly {
     }
 }
 
-/// Horner-Auswertung von $(P(z), P'(z))$ direkt auf einem Koeffizienten-Slice.
+/// Horner evaluation of $(P(z), P'(z))$ directly on a coefficient slice.
 fn eval_with_deriv_slice(coeffs: &[f64], z: Complex64) -> (Complex64, Complex64) {
     let last = coeffs.len() - 1;
     let mut p = Complex64::new(coeffs[last], 0.0);
@@ -448,7 +685,7 @@ fn eval_with_deriv_slice(coeffs: &[f64], z: Complex64) -> (Complex64, Complex64)
     (p, dp)
 }
 
-/// Berechnet die Horner-Rundungsfehlerschranke $\sum_{k=0}^n |c_k| |z|^k$.
+/// Computes the Horner rounding-error bound $\sum_{k=0}^n |c_k| |z|^k$.
 fn eval_error_bound(coeffs: &[f64], abs_z: f64) -> f64 {
     let mut acc = 0.0_f64;
     for &c in coeffs.iter().rev() {
@@ -457,7 +694,7 @@ fn eval_error_bound(coeffs: &[f64], abs_z: f64) -> f64 {
     acc.max(f64::MIN_POSITIVE)
 }
 
-/// Rundet winzige Imaginärteile auf `0.0` und stellt exakte Konjugationssymmetrie her.
+/// Rounds tiny imaginary parts to `0.0` and enforces exact conjugate symmetry.
 pub(crate) fn enforce_conjugate_symmetry(roots: &mut [Complex64]) {
     let mut pos: Vec<usize> = Vec::new();
     let mut neg: Vec<usize> = Vec::new();
@@ -473,8 +710,8 @@ pub(crate) fn enforce_conjugate_symmetry(roots: &mut [Complex64]) {
         }
     }
 
-    // Bei ungerader Parität zwischen positiver und negativer Halbebene die Wurzeln
-    // mit kleinstem relativem Imaginärteil auf die reelle Achse ziehen.
+    // For odd parity between the positive and negative half-planes, pull the roots
+    // with the smallest relative imaginary part onto the real axis.
     while pos.len() != neg.len() {
         let list = if pos.len() > neg.len() {
             &mut pos
@@ -495,7 +732,7 @@ pub(crate) fn enforce_conjugate_symmetry(roots: &mut [Complex64]) {
         }
     }
 
-    // Jede Wurzel mit Im > 0 mit ihrem nächstgelegenen konjugierten Partner paaren.
+    // Pair each root with Im > 0 with its nearest conjugate partner.
     let mut used = vec![false; neg.len()];
     for &ip in &pos {
         let rp = roots[ip];
@@ -530,6 +767,7 @@ pub(crate) fn enforce_conjugate_symmetry(roots: &mut [Complex64]) {
     }
 }
 
+/// Polynomial addition.
 impl Add for &Poly {
     type Output = Poly;
 
@@ -546,6 +784,7 @@ impl Add for &Poly {
     }
 }
 
+/// Polynomial subtraction.
 impl Sub for &Poly {
     type Output = Poly;
 
@@ -562,6 +801,7 @@ impl Sub for &Poly {
     }
 }
 
+/// Polynomial multiplication (convolution of the coefficients).
 impl Mul for &Poly {
     type Output = Poly;
 
@@ -584,7 +824,7 @@ mod tests {
     use super::*;
     use approx::assert_abs_diff_eq;
 
-    /// Erzeugt das reverse Bessel-Polynom theta_N(s) rekursiv.
+    /// Generates the reverse Bessel polynomial theta_N(s) recursively.
     fn reverse_bessel(order: usize) -> Poly {
         match order {
             0 => Poly::one(),
@@ -643,7 +883,7 @@ mod tests {
             assert_abs_diff_eq!(got, exp, epsilon = 1e-12);
         }
 
-        // Grad-16-Testpolynom aus bekannten reellen und komplexen Wurzeln.
+        // Degree-16 test polynomial built from known real and complex roots.
         let mut expected_roots = vec![
             Complex64::new(-0.5, 0.0),
             Complex64::new(-1.2, 0.0),

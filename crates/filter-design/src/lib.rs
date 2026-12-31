@@ -1,23 +1,32 @@
-//! Entwurf, Analyse und Optimierung analoger Filter sowie digitaler IIR- und FIR-Filter
-//! in reinem, sicherem Rust – ohne C-/Fortran-Abhängigkeiten.
+//! Design, analysis and optimisation of analog filters as well as digital IIR and FIR filters
+//! in pure, safe Rust – without C/Fortran dependencies.
 //!
-//! Passive LC-Filter, reale Bauteilverluste, Lautsprecher-Treibermodelle, 2-/3-Wege-Weichen,
-//! Schaltbild-Generierung und Weichen-Optimierung befinden sich im Begleit-Crate
+//! Passive LC filters, real component losses, loudspeaker driver models, 2-/3-way crossovers,
+//! schematic generation and crossover optimisation live in the companion crate
 //! **`filter_design_lsp`**.
 //!
-//! # Module
-//! * [`error`]: Domänenspezifische Fehlertypen ([`FilterError`], [`FilterResult`]) auf Basis von `thiserror`.
-//! * [`math`]: Elliptische Integrale, Jacobi-elliptische Funktionen sowie Polynomarithmetik mit Aberth-Ehrlich-Wurzelsuche.
-//! * [`zpk`]: Nullstellen-Polstellen-Verstärkungs-Darstellungen ([`AnalogZpk`], [`DigitalZpk`]), analytische Gruppenlaufzeit, Phasen-Unwrapping und [`log_freq_grid`].
-//! * [`prototypes`]: Normierte analoge Tiefpass-Prototypen (Butterworth, Chebyshev I/II, Elliptisch/Cauer, Bessel-Thomson, Linkwitz-Riley).
-//! * [`transform`]: Analoge Frequenztransformationen (`LP`, `HP`, `BP`, `BS`) und Allpass-Phasenkorrekturglieder.
-//! * [`order`]: Automatische Filterordnungsbestimmung (`buttord`, `cheb1ord`, `cheb2ord`, `ellipord`) analog und digital (vorgewarpt).
-//! * [`digital`]: Digitale IIR-Filter (bilineare Transformation, `zpk2sos`, [`SosFilter`], [`StreamingSos`], `filtfilt`), linearphasige und optimale FIR-Filter ([`FirFilter`], [`FirWindow`], [`kaiserord`], [`firls`], [`remez`], [`remezord`], [`minimum_phase`], [`StreamingFir`], [`FirConvolver`]) sowie Multirate-Resampling ([`PolyphaseFir`], [`upfirdn`], [`resample_poly`]).
-//! * `fit` *(optionales Feature `fitting`)*: `chifit`-basierte 1D-Brent-Extremwertsuche und digitales parametrisches EQ-Fitting (beliebige Bandanzahl, gemischte Topologien).
+//! # Modules
+//! * [`error`]: Domain-specific error types ([`FilterError`], [`FilterResult`]) based on `thiserror`.
+//! * [`math`]: Elliptic integrals, Jacobi elliptic functions and polynomial arithmetic with Aberth–Ehrlich root finding.
+//! * [`zpk`]: Zero-pole-gain representations ([`AnalogZpk`], [`DigitalZpk`]), analytic group delay, phase unwrapping and [`log_freq_grid`].
+//! * [`prototypes`]: Normalised analog lowpass prototypes (Butterworth, Chebyshev I/II, elliptic/Cauer, Bessel-Thomson, Linkwitz-Riley).
+//! * [`transform`]: Analog frequency transformations (`LP`, `HP`, `BP`, `BS`) and all-pass phase correction sections.
+//! * [`order`]: Automatic filter order estimation (`buttord`, `cheb1ord`, `cheb2ord`, `ellipord`), analog and digital (pre-warped).
+//! * [`digital`]: Digital IIR filters (bilinear transform, `zpk2sos`, [`SosFilter`], [`StreamingSos`], `filtfilt`), linear-phase and optimal FIR filters ([`FirFilter`], [`FirWindow`], [`kaiserord`], [`firls`], [`remez`], [`remezord`], [`minimum_phase`], [`StreamingFir`], [`FirConvolver`]) and multirate resampling ([`PolyphaseFir`], [`upfirdn`], [`resample_poly`]).
+//! * `fit` *(optional feature `fitting`)*: `chifit`-based 1D Brent extremum search and digital parametric EQ fitting (arbitrary band count, mixed topologies).
 //!
-//! # Schnellstart
+//! # Feature flags
 //!
-//! ## Digitales IIR-Filter aus Toleranzmaske und nullphasiges `filtfilt`
+//! | Feature   | Default | Description |
+//! |-----------|---------|-------------|
+//! | `std`     | yes     | Uses the standard library; enables `std::error::Error` for [`FilterError`]. |
+//! | `libm`    | no      | Marker for `no_std` builds relying on `libm` for floating-point math. |
+//! | `serde`   | no      | `Serialize`/`Deserialize` for the specification, ZPK and TF types. |
+//! | `fitting` | no      | Enables the `fit` module (parametric EQ fitting, implies `std`). |
+//!
+//! # Quick start
+//!
+//! ## Digital IIR filter from a tolerance mask and zero-phase `filtfilt`
 //!
 //! ```rust
 //! use filter_design::{BandEdgesSpec, FilterMaskSpec, OrderFamily, SosFilter};
@@ -37,7 +46,7 @@
 //! let (est, sos) = SosFilter::design_from_mask(OrderFamily::Elliptic, &spec)?;
 //! assert!(est.order >= 1);
 //!
-//! // Symmetrisches Signal ohne Phasenversatz filtern.
+//! // Filter the signal without phase shift.
 //! let signal: Vec<f64> = (0..256).map(|n| (n as f64 * 0.05).sin()).collect();
 //! let filtered = sos.filtfilt(&signal)?;
 //! assert_eq!(filtered.len(), signal.len());
@@ -45,7 +54,7 @@
 //! # }
 //! ```
 //!
-//! ## Linearphasiges Kaiser-FIR-Filter mit nullphasiger Filterung ohne `|H|²`
+//! ## Linear-phase Kaiser FIR filter with zero-phase filtering without `|H|²`
 //!
 //! ```rust
 //! use filter_design::{BandEdgesSpec, FilterMaskSpec, FirFilter};

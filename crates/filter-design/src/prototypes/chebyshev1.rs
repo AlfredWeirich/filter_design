@@ -1,4 +1,4 @@
-//! Normierter analoger Chebyshev-Typ-I-Tiefpass-Prototyp ($\Omega_p = 1\,\text{rad/s}$).
+//! Normalised analogue Chebyshev type I lowpass prototype ($\Omega_p = 1\,\text{rad/s}$).
 
 use core::f64::consts::{LN_10, PI};
 use num_complex::Complex64;
@@ -9,16 +9,29 @@ use crate::prelude::*;
 use crate::prototypes::butterworth::MAX_PROTOTYPE_ORDER;
 use crate::zpk::AnalogZpk;
 
-/// Erzeugt einen normierten analogen Chebyshev-Typ-I-Tiefpass-Prototyp der Ordnung `order`
-/// mit maximaler Durchlass-Welligkeit `ripple_db` ($> 0\,\text{dB}$).
+/// Creates a normalised analogue Chebyshev type I lowpass prototype of order `order`
+/// with maximum passband ripple `ripple_db` ($> 0\,\text{dB}$).
 ///
-/// Mit $\varepsilon = \sqrt{10^{R_p/10} - 1}$ und $\mu = \frac{1}{N}\operatorname{arsinh}(1/\varepsilon)$
-/// liegen die Polstellen auf einer Ellipse in der linken $s$-Halbebene:
+/// With $\varepsilon = \sqrt{10^{R_p/10} - 1}$ and $\mu = \frac{1}{N}\operatorname{arsinh}(1/\varepsilon)$
+/// the poles lie on an ellipse in the left half of the $s$-plane:
 /// $$p_k = -\sinh(\mu)\sin\phi_k \pm j\cosh(\mu)\cos\phi_k, \quad \phi_k = \frac{(2k + 1)\pi}{2N}.$$
 ///
-/// Im Durchlassbereich $\Omega \in [0, 1]$ gilt $-R_p \le |H(j\Omega)|_{\text{dB}} \le 0$ mit
-/// $|H(j\cdot 1)|_{\text{dB}} = -R_p\,\text{dB}$. Bei gerader Ordnung beginnt der Betragsgang bei
-/// $|H(0)|_{\text{dB}} = -R_p\,\text{dB}$, bei ungerader bei $0\,\text{dB}$.
+/// In the passband $\Omega \in [0, 1]$, $-R_p \le |H(j\Omega)|_{\text{dB}} \le 0$ holds with
+/// $|H(j\cdot 1)|_{\text{dB}} = -R_p\,\text{dB}$. For even orders the magnitude response starts at
+/// $|H(0)|_{\text{dB}} = -R_p\,\text{dB}$, for odd orders at $0\,\text{dB}$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::cheb1ap;
+///
+/// let h = cheb1ap(3, 1.0)?;
+/// // -1 dB at the passband edge Omega = 1
+/// assert!((h.magnitude_db_omega(1.0) + 1.0).abs() < 1e-9);
+/// assert!(h.is_stable());
+/// assert!(cheb1ap(3, -1.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn cheb1ap(order: usize, ripple_db: f64) -> FilterResult<AnalogZpk> {
     if order == 0 {
         return Err(FilterError::InvalidOrder(0));
@@ -33,7 +46,7 @@ pub fn cheb1ap(order: usize, ripple_db: f64) -> FilterResult<AnalogZpk> {
         return Err(FilterError::InvalidPassbandRipple(ripple_db));
     }
 
-    // Auslöschungsfrei: 10^(Rp/10) - 1 = expm1(0.1 * Rp * ln(10))
+    // Cancellation-free: 10^(Rp/10) - 1 = expm1(0.1 * Rp * ln(10))
     let eps_sq = (0.1 * ripple_db * LN_10).exp_m1();
     let eps = eps_sq.sqrt();
     let mu = (1.0 / eps).asinh() / order as f64;
@@ -109,7 +122,7 @@ mod tests {
                 assert_abs_diff_eq!(zpk.magnitude_db_omega(0.0), expected_dc_db, epsilon = 1e-12);
                 assert_abs_diff_eq!(zpk.magnitude_db_omega(1.0), -rp, epsilon = 1e-12);
 
-                // Durchlassbereich [0, 1]: strikt innerhalb [-Rp, 0] dB
+                // Passband [0, 1]: strictly within [-Rp, 0] dB
                 for i in 0..=200 {
                     let w = i as f64 / 200.0;
                     let db = zpk.magnitude_db_omega(w);
@@ -119,14 +132,14 @@ mod tests {
                     );
                 }
 
-                // Sperrbereich (w > 1): streng monoton fallend
+                // Stopband (w > 1): strictly monotonically decreasing
                 let mut prev = zpk.magnitude_db_omega(1.0);
                 for i in 1..=100 {
                     let w = 1.0 + i as f64 * 0.1;
                     let db = zpk.magnitude_db_omega(w);
                     assert!(
                         db <= prev + 1e-12,
-                        "Cheb1 Sperrbereich nicht monoton (N={order}, Rp={rp}, w={w})"
+                        "Cheb1 stopband not monotonic (N={order}, Rp={rp}, w={w})"
                     );
                     prev = db;
                 }

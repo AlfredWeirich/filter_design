@@ -1,15 +1,15 @@
-//! Nachoptimierung realer Mehrwege-Weichen mit `chifit` (Levenberg-Marquardt).
+//! Post-optimisation of real multi-way crossovers with `chifit` (Levenberg-Marquardt).
 //!
-//! Die freien Bauteile (`L`, `C`, `R`) werden als $\theta_k = \ln x_k$ optimiert. Das Zielmodell ist
-//! ein gekoppelter Multi-Channel-WLS-Fit mit den Kanälen
+//! The free components (`L`, `C`, `R`) are optimised as $\theta_k = \ln x_k$. The target model is
+//! a coupled multi-channel WLS fit with the channels
 //!
-//! * `Sum`: Pegel der polaritätsrichtigen Gesamtsumme → Zielpegel (typ. $0\,\text{dB}$),
-//! * `Way`: Pegel eines Zweigs → ideale Ziel-Kurve (optional),
-//! * `ImpedanceFloor`: glatter Strafterm $\max(0, Z_{\min} - |Z_{\text{in,total}}|)$ → $0$,
-//! * `Prior`: schwache Regularisierung $\theta_k \to \ln x_{k,0}$ (hält Werte nahe am Startentwurf).
+//! * `Sum`: level of the polarity-correct total sum → target level (typ. $0\,\text{dB}$),
+//! * `Way`: level of a way → ideal target curve (optional),
+//! * `ImpedanceFloor`: smooth penalty term $\max(0, Z_{\min} - |Z_{\text{in,total}}|)$ → $0$,
+//! * `Prior`: weak regularisation $\theta_k \to \ln x_{k,0}$ (keeps values close to the initial design).
 //!
-//! Typischer Praxis-Workflow: Spulen auf E12 quantisieren und einfrieren, danach nur Kondensatoren
-//! und Widerstände nachtunen ([`ParamSelector::CAPACITORS_AND_RESISTORS`]).
+//! Typical practical workflow: quantise the inductors to E12 and freeze them, then only retune the capacitors
+//! and resistors ([`ParamSelector::CAPACITORS_AND_RESISTORS`]).
 
 use std::cell::RefCell;
 
@@ -25,42 +25,42 @@ use crate::lc::{ESeries, ParallelCapPair, PassiveComponent, RealCapacitor, TwoTe
 use crate::sim::crossover::{eval_way_acoustic_pressure, validate_radiation_params};
 use crate::sim::{ComponentKind, MultiWayCrossover};
 
-/// Ein freier Optimierungsparameter: Hauptwert eines benannten Bauteils in einem Weichenzweig.
+/// A free optimisation parameter: the main value of a named component in a crossover way.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrossoverParam {
-    /// Index des Weichenzweigs in `MultiWayCrossover::ways`.
+    /// Index of the crossover way in `MultiWayCrossover::ways`.
     pub way: usize,
-    /// Bauteil-Label innerhalb des Zweigs (z. B. `"S1_C"`).
+    /// Component label within the way (e.g. `"S1_C"`).
     pub label: String,
-    /// Bauteilart (`L` → Henry, `C` → Farad, `R` → Ohm).
+    /// Component kind (`L` → henry, `C` → farad, `R` → ohm).
     pub kind: ComponentKind,
 }
 
-/// Auswahl, welche Bauteilarten zur Optimierung freigegeben werden.
+/// Selection of which component kinds are released for optimisation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParamSelector {
-    /// Induktivitäten freigeben.
+    /// Release inductors.
     pub inductors: bool,
-    /// Kapazitäten freigeben.
+    /// Release capacitors.
     pub capacitors: bool,
-    /// Widerstände (L-Pad, Zobel) freigeben.
+    /// Release resistors (L-pad, Zobel).
     pub resistors: bool,
 }
 
 impl ParamSelector {
-    /// Alle Spulen und Kondensatoren.
+    /// All inductors and capacitors.
     pub const REACTIVE: Self = Self {
         inductors: true,
         capacitors: true,
         resistors: false,
     };
-    /// Nur Kondensatoren und Widerstände (Spulen eingefroren, z. B. auf E12-Werte).
+    /// Capacitors and resistors only (inductors frozen, e.g. to E12 values).
     pub const CAPACITORS_AND_RESISTORS: Self = Self {
         inductors: false,
         capacitors: true,
         resistors: true,
     };
-    /// Alle Bauteile.
+    /// All components.
     pub const ALL: Self = Self {
         inductors: true,
         capacitors: true,
@@ -96,7 +96,40 @@ fn set_component_value(comp: &mut PassiveComponent, value: f64) {
     }
 }
 
-/// Listet alle durch `selector` freigegebenen Bauteile der Weiche in Topologie-Reihenfolge auf.
+/// Lists all components of the crossover released by `selector`, in topology order.
+///
+/// # Arguments
+/// * `xo` - Crossover whose components are enumerated.
+/// * `selector` - Which component kinds (L, C, R) are released.
+///
+/// # Returns
+/// One [`CrossoverParam`] per released component, in topology order (way by way).
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::*;
+/// # fn two_way() -> Result<MultiWayCrossover, Box<dyn std::error::Error>> {
+/// #     let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
+/// #     let lp = LcFilter::design(FilterFamily::LinkwitzRiley, 2, FilterBand::Lowpass { cutoff_hz: 2000.0 }, term, LcTopology::TSeriesFirst)?;
+/// #     let hp = LcFilter::design(FilterFamily::LinkwitzRiley, 2, FilterBand::Highpass { cutoff_hz: 2000.0 }, term, LcTopology::TSeriesFirst)?;
+/// #     Ok(MultiWayCrossover::new(2.83, 0.0, vec![
+/// #         CrossoverWay::normal("Woofer", lp),
+/// #         CrossoverWay::new("Tweeter", hp, Polarity::Inverted),
+/// #     ])?)
+/// # }
+/// let xo = two_way()?;
+/// let reactive = free_params(&xo, ParamSelector::REACTIVE);
+/// let all = free_params(&xo, ParamSelector::ALL);
+/// // A 2nd-order LR section has one L and one C per way.
+/// assert_eq!(reactive.len(), 4);
+/// assert!(reactive.iter().all(|p| p.kind != ComponentKind::Resistor));
+/// assert!(all.len() >= reactive.len());
+/// // Capacitors-only selection excludes every inductor.
+/// let caps = free_params(&xo, ParamSelector { inductors: false, capacitors: true, resistors: false });
+/// assert!(caps.iter().all(|p| p.kind == ComponentKind::Capacitor));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn free_params(xo: &MultiWayCrossover, selector: ParamSelector) -> Vec<CrossoverParam> {
     let mut out = Vec::new();
     for (way_idx, way) in xo.ways.iter().enumerate() {
@@ -168,16 +201,16 @@ fn write_values(
     Ok(())
 }
 
-/// Datenpunkt (Messkanal) des Weichen-Fits; die Zahl bezeichnet den Index im Fit-Frequenzraster.
+/// Data point (measurement channel) of the crossover fit; the number is the index into the fit frequency grid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CrossoverFitChannel {
-    /// Pegel der Gesamtsumme bei `freqs_hz[idx]`.
+    /// Level of the total sum at `freqs_hz[idx]`.
     Sum(usize),
-    /// Pegel des Zweigs `way` bei `freqs_hz[idx]`.
+    /// Level of way `way` at `freqs_hz[idx]`.
     Way(usize, usize),
-    /// Impedanz-Strafterm bei `freqs_hz[idx]`.
+    /// Impedance penalty term at `freqs_hz[idx]`.
     ImpedanceFloor(usize),
-    /// Regularisierung des freien Parameters `k` zum Startwert.
+    /// Regularisation of free parameter `k` towards its initial value.
     Prior(usize),
 }
 
@@ -242,8 +275,8 @@ struct CrossoverFitModel {
 }
 
 impl CrossoverFitModel {
-    /// Findet oder belegt einen Ringpuffer-Slot für `p_slice` (deckt Basisvektor + alle `2*N`
-    /// Finite-Differenzen-Spalten einer LM-Iteration ohne Thrashing ab).
+    /// Finds or allocates a ring-buffer slot for `p_slice` (covers the base vector + all `2*N`
+    /// finite-difference columns of one LM iteration without thrashing).
     fn ensure_slot(cache: &mut CrossoverEvalCache, p_slice: &[f64]) -> usize {
         if let Some(idx) = cache
             .slots
@@ -423,34 +456,49 @@ impl DynamicFitModel<CrossoverFitChannel> for CrossoverFitModel {
     }
 }
 
-/// Konfiguration der Weichen-Nachoptimierung.
+/// Configuration of the crossover post-optimisation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrossoverOptConfig {
-    /// Fit-Frequenzraster in $\text{Hz}$.
+    /// Fit frequency grid in $\text{Hz}$.
     pub freqs_hz: Vec<f64>,
-    /// Zielpegel der Gesamtsumme in $\text{dB}$ (typ. `0.0`).
+    /// Target level of the total sum in $\text{dB}$ (typ. `0.0`).
     pub sum_target_db: f64,
-    /// Unsicherheit des Summenziels in $\text{dB}$ (kleiner = stärkere Gewichtung).
+    /// Uncertainty of the sum target in $\text{dB}$ (smaller = stronger weighting).
     pub sum_sigma_db: f64,
-    /// Optionale Ziel-Pegelkurven je Zweig in $\text{dB}$ (Länge = Anzahl Zweige; Einträge je `freqs_hz.len()` Werte).
+    /// Optional target level curves per way in $\text{dB}$ (length = number of ways; each entry has `freqs_hz.len()` values).
     pub way_targets_db: Vec<Option<Vec<f64>>>,
-    /// Unsicherheit der Zweig-Zielkurven in $\text{dB}$.
+    /// Uncertainty of the per-way target curves in $\text{dB}$.
     pub way_sigma_db: f64,
-    /// Minimal zulässige Gesamtimpedanz $Z_{\min}$ in $\Omega$ (`None` = kein Impedanz-Boden).
+    /// Minimum permitted total impedance $Z_{\min}$ in $\Omega$ (`None` = no impedance floor).
     pub z_min_ohm: Option<f64>,
-    /// Unsicherheit des Impedanz-Strafterms in $\Omega$.
+    /// Uncertainty of the impedance penalty term in $\Omega$.
     pub z_sigma_ohm: f64,
-    /// Frequenzraster des Impedanz-Bodens in $\text{Hz}$ (leer = `freqs_hz`); sollte den gesamten
-    /// Hörbereich abdecken, da das Impedanzminimum meist außerhalb des Fit-Bands liegt.
+    /// Frequency grid of the impedance floor in $\text{Hz}$ (empty = `freqs_hz`); should cover the entire
+    /// audible range, since the impedance minimum usually lies outside the fit band.
     pub z_freqs_hz: Vec<f64>,
-    /// Regularisierung: erlaubte Log-Abweichung je Parameter (`0.7` ≈ Faktor 2); `None` = aus.
+    /// Regularisation: permitted log deviation per parameter (`0.7` ≈ factor 2); `None` = off.
     pub prior_sigma_log: Option<f64>,
-    /// Geduld des Levenberg-Marquardt-Solvers.
+    /// Patience of the Levenberg-Marquardt solver.
     pub patience: usize,
 }
 
 impl CrossoverOptConfig {
-    /// Standardkonfiguration: Summe flach auf $0\,\text{dB}$ (`σ = 0,1 dB`), Regularisierung `σ = 0,7`.
+    /// Default configuration: sum flat at $0\,\text{dB}$ (`σ = 0.1 dB`), regularisation `σ = 0.7`.
+    ///
+    /// # Arguments
+    /// * `freqs_hz` - Fit frequency grid in Hz.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::CrossoverOptConfig;
+    /// let cfg = CrossoverOptConfig::new(vec![500.0, 1_000.0, 2_000.0]);
+    /// assert_eq!(cfg.freqs_hz.len(), 3);
+    /// assert_eq!(cfg.sum_target_db, 0.0);
+    /// assert_eq!(cfg.sum_sigma_db, 0.1);
+    /// assert!(cfg.z_min_ohm.is_none());
+    /// assert_eq!(cfg.prior_sigma_log, Some(0.7));
+    /// ```
     pub fn new(freqs_hz: Vec<f64>) -> Self {
         Self {
             freqs_hz,
@@ -467,29 +515,72 @@ impl CrossoverOptConfig {
     }
 }
 
-/// Ergebnis der Weichen-Nachoptimierung.
+/// Result of the crossover post-optimisation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OptimizedCrossover {
-    /// Optimierte Weiche.
+    /// Optimised crossover.
     pub crossover: MultiWayCrossover,
-    /// Optimierte Parameter (Reihenfolge wie in `initial_values` / `final_values`).
+    /// Optimised parameters (order as in `initial_values` / `final_values`).
     pub params: Vec<CrossoverParam>,
-    /// Bauteilwerte vor der Optimierung (SI-Einheiten).
+    /// Component values before the optimisation (SI units).
     pub initial_values: Vec<f64>,
-    /// Bauteilwerte nach der Optimierung (SI-Einheiten).
+    /// Component values after the optimisation (SI units).
     pub final_values: Vec<f64>,
-    /// Relative $1\sigma$-Fehler der Bauteilwerte (Sensitivität; `None`, falls Statistik singulär).
+    /// Relative $1\sigma$ errors of the component values (sensitivity; `None` if the statistics are singular).
     pub rel_std_errors: Option<Vec<f64>>,
-    /// Reduziertes $\chi^2_\nu$ (falls berechenbar).
+    /// Reduced $\chi^2_\nu$ (if computable).
     pub reduced_chi_squared: Option<f64>,
-    /// `true`, falls der Solver regulär konvergiert ist.
+    /// `true` if the solver converged regularly.
     pub converged: bool,
-    /// Anzahl der Modellauswertungen.
+    /// Number of model evaluations.
     pub evaluations: usize,
 }
 
-/// Optimiert die freien Bauteile `params` der Weiche `xo` gemäß `config`
-/// (unterstützt beliebige Parameteranzahl `n >= 1`; ab `n > 16` über den dynamischen LM-Solver).
+/// Optimises the free components `params` of the crossover `xo` according to `config`
+/// (supports any parameter count `n >= 1`; for `n > 16` via the dynamic LM solver).
+///
+/// # Arguments
+/// * `xo` - Starting crossover (left unchanged; the result holds a modified copy).
+/// * `params` - Free parameters to tune (non-empty, no duplicates), e.g. from [`free_params`].
+/// * `config` - Fit grid, targets and uncertainties.
+///
+/// # Returns
+/// An [`OptimizedCrossover`] with the tuned crossover, initial/final values and solver statistics.
+///
+/// # Errors
+/// [`LspError::OptimizationFailed`] for an empty or duplicate
+/// parameter list or an unknown component; a [`FilterError`]
+/// for an invalid grid, mismatched target lengths or non-positive sigmas.
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::*;
+/// # fn two_way() -> Result<MultiWayCrossover, Box<dyn std::error::Error>> {
+/// #     let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
+/// #     let lp = LcFilter::design(FilterFamily::LinkwitzRiley, 2, FilterBand::Lowpass { cutoff_hz: 2000.0 }, term, LcTopology::TSeriesFirst)?;
+/// #     let hp = LcFilter::design(FilterFamily::LinkwitzRiley, 2, FilterBand::Highpass { cutoff_hz: 2000.0 }, term, LcTopology::TSeriesFirst)?;
+/// #     Ok(MultiWayCrossover::new(2.83, 0.0, vec![
+/// #         CrossoverWay::normal("Woofer", lp),
+/// #         CrossoverWay::new("Tweeter", hp, Polarity::Inverted),
+/// #     ])?)
+/// # }
+/// use filter_design_lsp::sim::log_freq_grid;
+/// let xo = two_way()?;
+/// let params = free_params(&xo, ParamSelector::REACTIVE);
+/// let mut cfg = CrossoverOptConfig::new(log_freq_grid(800.0, 5_000.0, 10)?);
+/// cfg.patience = 20;
+/// let opt = optimize_crossover(&xo, &params, &cfg)?;
+/// assert_eq!(opt.final_values.len(), params.len());
+/// assert_eq!(opt.initial_values.len(), params.len());
+/// assert!(opt.final_values.iter().all(|v| v.is_finite() && *v > 0.0));
+/// assert!(opt.evaluations > 0);
+/// assert_eq!(opt.crossover.ways.len(), 2);
+///
+/// // An empty parameter list is rejected.
+/// assert!(optimize_crossover(&xo, &[], &cfg).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn optimize_crossover(
     xo: &MultiWayCrossover,
     params: &[CrossoverParam],
@@ -522,7 +613,7 @@ pub fn optimize_crossover(
         }
     }
 
-    // Prüfe Eindeutigkeit der übergebenen Parameter-Liste (keine doppelten (way, label)-Paare).
+    // Check uniqueness of the given parameter list (no duplicate (way, label) pairs).
     for (idx, p) in params.iter().enumerate() {
         if params[..idx]
             .iter()
@@ -640,7 +731,7 @@ pub fn optimize_crossover(
     })
 }
 
-/// Datenpunkt (Messkanal) der akustischen Weichenoptimierung.
+/// Data point (measurement channel) of the acoustic crossover optimisation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AcousticFitChannel {
     OnAxisSum(usize),
@@ -651,48 +742,63 @@ enum AcousticFitChannel {
     Prior(usize),
 }
 
-/// Konfiguration für die akustische Weichenoptimierung auf Ziel-Schalldruckkurven,
-/// Off-Axis-Energiegang, Impedanz-Boden und thermische Verlustgrenze.
+/// Configuration for the acoustic crossover optimisation towards target sound-pressure curves,
+/// off-axis energy response, impedance floor and thermal loss limit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrossoverAcousticOptConfig {
-    /// Fit-Frequenzraster in $\text{Hz}$.
+    /// Fit frequency grid in $\text{Hz}$.
     pub freqs_hz: Vec<f64>,
-    /// Messabstand in Metern (`> 0.05`, typ. `1.0`).
+    /// Measurement distance in metres (`> 0.05`, typ. `1.0`).
     pub distance_m: f64,
-    /// Vertikaler Bezugswinkel auf Achse in Grad (typ. `0.0`).
+    /// Vertical on-axis reference angle in degrees (typ. `0.0`).
     pub on_axis_angle_deg: f64,
-    /// Ziel-Schalldruckpegel auf Achse in $\text{dB SPL}$ (Länge = `freqs_hz.len()`).
+    /// Target on-axis sound pressure level in $\text{dB SPL}$ (length = `freqs_hz.len()`).
     pub on_axis_target_spl_db: Vec<f64>,
-    /// Unsicherheit des On-Axis-Ziels in $\text{dB}$.
+    /// Uncertainty of the on-axis target in $\text{dB}$.
     pub on_axis_sigma_db: f64,
-    /// Optionale akustische Zielkurven je Zweig in $\text{dB SPL}$.
+    /// Optional acoustic target curves per way in $\text{dB SPL}$.
     pub way_targets_spl_db: Vec<Option<Vec<f64>>>,
-    /// Unsicherheit der Zweig-Zielkurven in $\text{dB}$.
+    /// Uncertainty of the per-way target curves in $\text{dB}$.
     pub way_sigma_db: f64,
-    /// Vertikale Abstrahlwinkel in Grad für den energetischen Off-Axis-Mittelwert.
+    /// Vertical radiation angles in degrees for the energetic off-axis average.
     pub off_axis_angles_deg: Vec<f64>,
-    /// Optionale Zielkurve für den energetischen Off-Axis-Energiegang in $\text{dB SPL}$.
+    /// Optional target curve for the energetic off-axis energy response in $\text{dB SPL}$.
     pub off_axis_target_spl_db: Option<Vec<f64>>,
-    /// Unsicherheit des Off-Axis-Energieziels in $\text{dB}$.
+    /// Uncertainty of the off-axis energy target in $\text{dB}$.
     pub off_axis_sigma_db: f64,
-    /// Minimal zulässige Gesamtimpedanz $Z_{\min}$ in $\Omega$.
+    /// Minimum permitted total impedance $Z_{\min}$ in $\Omega$.
     pub z_min_ohm: Option<f64>,
-    /// Unsicherheit des Impedanz-Strafterms in $\Omega$.
+    /// Uncertainty of the impedance penalty term in $\Omega$.
     pub z_sigma_ohm: f64,
-    /// Frequenzraster für den Impedanz-Boden (leer = `freqs_hz`).
+    /// Frequency grid for the impedance floor (empty = `freqs_hz`).
     pub z_freqs_hz: Vec<f64>,
-    /// Maximale zulässige Gesamt-Wirkverlustleistung in den Weichenbauteilen je Frequenz in $\text{W}$.
+    /// Maximum permitted total active power loss in the crossover components per frequency in $\text{W}$.
     pub max_crossover_loss_watts: Option<f64>,
-    /// Unsicherheit des Verlustleistungs-Strafterms in $\text{W}$.
+    /// Uncertainty of the loss-power penalty term in $\text{W}$.
     pub loss_sigma_watts: f64,
-    /// Schwache Regularisierung $\sigma$ im Log-Parameterraum (`None` = aus).
+    /// Weak regularisation $\sigma$ in log-parameter space (`None` = off).
     pub prior_sigma_log: Option<f64>,
-    /// Geduld des Levenberg-Marquardt-Solvers.
+    /// Patience of the Levenberg-Marquardt solver.
     pub patience: usize,
 }
 
 impl CrossoverAcousticOptConfig {
-    /// Standardkonfiguration mit flachem akustischem Achsen-Ziel `target_spl_db`.
+    /// Default configuration with a flat acoustic on-axis target `target_spl_db`.
+    ///
+    /// # Arguments
+    /// * `freqs_hz` - Fit frequency grid in Hz.
+    /// * `target_spl_db` - Flat on-axis target in dB SPL (replicated per grid point).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::CrossoverAcousticOptConfig;
+    /// let cfg = CrossoverAcousticOptConfig::flat_spl(vec![500.0, 1_000.0, 2_000.0], 85.0);
+    /// assert_eq!(cfg.on_axis_target_spl_db, vec![85.0; 3]);
+    /// assert_eq!(cfg.distance_m, 1.0);
+    /// assert!(cfg.off_axis_target_spl_db.is_none());
+    /// assert!(cfg.max_crossover_loss_watts.is_none());
+    /// ```
     pub fn flat_spl(freqs_hz: Vec<f64>, target_spl_db: f64) -> Self {
         let len = freqs_hz.len();
         Self {
@@ -1006,8 +1112,56 @@ impl DynamicFitModel<AcousticFitChannel> for AcousticFitModel {
     }
 }
 
-/// Optimiert eine Mehrwege-Weiche auf akustische Zielkurven (Zweigziele, Achsensumme,
-/// vertikaler Off-Axis-Energiegang, $Z_{\min}$-Boden und maximale Verlustleistung).
+/// Optimises a multi-way crossover towards acoustic target curves (per-way targets, on-axis sum,
+/// vertical off-axis energy response, $Z_{\min}$ floor and maximum power loss).
+///
+/// # Arguments
+/// * `xo` - Starting crossover; every way needs `acoustics` set.
+/// * `params` - Free parameters (non-empty, no duplicates).
+/// * `config` - Acoustic targets, off-axis settings, impedance floor and loss limit.
+///
+/// # Returns
+/// An [`OptimizedCrossover`] (same structure as for [`optimize_crossover`]).
+///
+/// # Errors
+/// [`LspError::OptimizationFailed`] for empty/duplicate parameters;
+/// [`LspError::InvalidComponentValue`] for non-positive sigmas;
+/// a [`FilterError`] for an invalid grid or length mismatch
+/// of `on_axis_target_spl_db`.
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::*;
+/// # fn two_way() -> Result<MultiWayCrossover, Box<dyn std::error::Error>> {
+/// #     let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
+/// #     let lp = LcFilter::design(FilterFamily::LinkwitzRiley, 2, FilterBand::Lowpass { cutoff_hz: 2000.0 }, term, LcTopology::TSeriesFirst)?;
+/// #     let hp = LcFilter::design(FilterFamily::LinkwitzRiley, 2, FilterBand::Highpass { cutoff_hz: 2000.0 }, term, LcTopology::TSeriesFirst)?;
+/// #     Ok(MultiWayCrossover::new(2.83, 0.0, vec![
+/// #         CrossoverWay::normal("Woofer", lp),
+/// #         CrossoverWay::new("Tweeter", hp, Polarity::Inverted),
+/// #     ])?)
+/// # }
+/// # fn with_acoustics(mut xo: MultiWayCrossover) -> Result<MultiWayCrossover, Box<dyn std::error::Error>> {
+/// #     for way in &mut xo.ways {
+/// #         way.acoustics = Some(filter_design_lsp::sim::DriverAcoustics::ideal_flat(88.0, 0.0)?);
+/// #     }
+/// #     Ok(xo)
+/// # }
+/// use filter_design_lsp::sim::log_freq_grid;
+/// let xo = with_acoustics(two_way()?)?;
+/// let params = free_params(&xo, ParamSelector::REACTIVE);
+/// let mut cfg = CrossoverAcousticOptConfig::flat_spl(log_freq_grid(800.0, 5_000.0, 8)?, 85.0);
+/// cfg.patience = 15;
+/// let opt = optimize_crossover_acoustic(&xo, &params, &cfg)?;
+/// assert_eq!(opt.final_values.len(), params.len());
+/// assert!(opt.final_values.iter().all(|v| v.is_finite() && *v > 0.0));
+///
+/// // Mismatched target length is an error.
+/// cfg.on_axis_target_spl_db.pop();
+/// assert!(optimize_crossover_acoustic(&xo, &params, &cfg).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn optimize_crossover_acoustic(
     xo: &MultiWayCrossover,
     params: &[CrossoverParam],
@@ -1221,30 +1375,44 @@ pub fn optimize_crossover_acoustic(
     })
 }
 
-/// Konfiguration für das diskrete E-Reihen-Polishing (Coordinate-Descent + optionales $C_1 \parallel C_2$-Matching).
+/// Configuration for the discrete E-series polishing (coordinate descent + optional $C_1 \parallel C_2$ matching).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ESeriesPolishConfig {
-    /// Ziel-Normwertreihe (z. B. `ESeries::E12` oder `ESeries::E24`).
+    /// Target preferred-value series (e.g. `ESeries::E12` or `ESeries::E24`).
     pub series: ESeries,
-    /// Suchradius in E-Reihen-Schritten für 1D-Coordinate-Descent.
+    /// Search radius in E-series steps for 1-D coordinate descent.
     pub search_radius: usize,
-    /// Suchradius für korrelierte 2-Parameter-Schritte innerhalb desselben Zweigs.
+    /// Search radius for correlated two-parameter steps within the same way.
     pub pair_radius: usize,
-    /// Maximale Anzahl Polishing-Durchläufe.
+    /// Maximum number of polishing passes.
     pub max_passes: usize,
-    /// Testet zusätzlich Spulen-Rundung mit anschließendem kontinuierlichem C/R-Retuning als Startpunkt.
+    /// Additionally tests inductor rounding followed by continuous C/R retuning as a starting point.
     pub retune_caps_after_inductor_round: bool,
-    /// Erlaubt das Ersetzen einzelner Kondensatoren durch parallele E-Reihen-Paare ($C_1 \parallel C_2$).
+    /// Allows replacing individual capacitors by parallel E-series pairs ($C_1 \parallel C_2$).
     pub allow_parallel_capacitors: bool,
-    /// Maximales Kapazitätsverhältnis $C_1 / C_2$ bei parallelen Paaren.
+    /// Maximum capacitance ratio $C_1 / C_2$ for parallel pairs.
     pub max_parallel_cap_ratio: f64,
-    /// Gewichtung eines zusätzlichen Spitze-Spitze-Welligkeits-Strafterms
-    /// `(ripple_peak_weight * (max_err - min_err) / sigma)^2` (`0.0` = reines WLS).
+    /// Weight of an additional peak-to-peak ripple penalty term
+    /// `(ripple_peak_weight * (max_err - min_err) / sigma)^2` (`0.0` = pure WLS).
     pub ripple_peak_weight: f64,
 }
 
 impl ESeriesPolishConfig {
-    /// Standard-Konfiguration für diskretes E-Reihen-Polishing.
+    /// Default configuration for discrete E-series polishing.
+    ///
+    /// # Arguments
+    /// * `series` - Target preferred-value series.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{ESeries, ESeriesPolishConfig};
+    /// let cfg = ESeriesPolishConfig::new(ESeries::E12);
+    /// assert_eq!(cfg.series, ESeries::E12);
+    /// assert_eq!(cfg.search_radius, 2);
+    /// assert!(!cfg.allow_parallel_capacitors);
+    /// assert!(cfg.max_passes > 0);
+    /// ```
     pub fn new(series: ESeries) -> Self {
         Self {
             series,
@@ -1258,48 +1426,102 @@ impl ESeriesPolishConfig {
         }
     }
 
-    /// Aktiviert oder deaktiviert paralleles Kondensator-Matching ($C_1 \parallel C_2$).
+    /// Enables or disables parallel capacitor matching ($C_1 \parallel C_2$).
+    ///
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{ESeries, ESeriesPolishConfig};
+    /// let cfg = ESeriesPolishConfig::new(ESeries::E24).with_parallel_capacitors(true);
+    /// assert!(cfg.allow_parallel_capacitors);
+    /// assert!(!cfg.with_parallel_capacitors(false).allow_parallel_capacitors);
+    /// ```
     pub fn with_parallel_capacitors(mut self, allow: bool) -> Self {
         self.allow_parallel_capacitors = allow;
         self
     }
 
-    /// Setzt die Gewichtung des zusätzlichen Spitze-Spitze-Welligkeits-Strafterms (`>= 0.0`).
+    /// Sets the weight of the additional peak-to-peak ripple penalty term (`>= 0.0`).
+    ///
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{ESeries, ESeriesPolishConfig};
+    /// let cfg = ESeriesPolishConfig::new(ESeries::E12).with_ripple_peak_weight(1.5);
+    /// assert_eq!(cfg.ripple_peak_weight, 1.5);
+    /// // Negative weights are clamped to zero.
+    /// assert_eq!(cfg.with_ripple_peak_weight(-2.0).ripple_peak_weight, 0.0);
+    /// ```
     pub fn with_ripple_peak_weight(mut self, weight: f64) -> Self {
         self.ripple_peak_weight = weight.max(0.0);
         self
     }
 }
 
-/// Ergebnis des diskreten E-Reihen-Polishings.
+/// Result of the discrete E-series polishing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ESeriesPolishResult {
-    /// Diskret realisierte Weiche (jedes optimierte Einzelbauteil ist ein exakter E-Reihen-Wert).
+    /// Discretely realised crossover (every optimised component is an exact E-series value).
     pub crossover: MultiWayCrossover,
-    /// Verwendete IEC-E-Reihe.
+    /// IEC E-series used.
     pub series: ESeries,
-    /// Optimierte Parameterliste.
+    /// Optimised parameter list.
     pub params: Vec<CrossoverParam>,
-    /// Naiv gerundete Ausgangswerte (SI-Einheiten).
+    /// Naively rounded starting values (SI units).
     pub naive_quantized_values: Vec<f64>,
-    /// Gepolishte Bauteilwerte (bei parallelem Paar entspricht der Eintrag `C1 + C2`).
+    /// Polished component values (for a parallel pair the entry equals `C1 + C2`).
     pub polished_values: Vec<f64>,
-    /// Eingesetzte parallele E-Reihen-Kondensatorpaare (`(param, pair)`).
+    /// Parallel E-series capacitor pairs that were used (`(param, pair)`).
     pub parallel_cap_pairs: Vec<(CrossoverParam, ParallelCapPair)>,
-    /// Zielfunktionswert (Summe quadrierter gewichteter Residuen) des kontinuierlichen Entwurfs.
+    /// Objective value (sum of squared weighted residuals) of the continuous design.
     pub continuous_cost: f64,
-    /// Zielfunktionswert nach naiver Quantisierung.
+    /// Objective value after naive quantisation.
     pub naive_quantized_cost: f64,
-    /// Zielfunktionswert nach diskretem Polishing.
+    /// Objective value after discrete polishing.
     pub polished_cost: f64,
-    /// Gesamtanzahl durchgeführter Modellauswertungen.
+    /// Total number of model evaluations performed.
     pub evaluations: usize,
-    /// Anzahl durchgeführter Polishing-Durchläufe.
+    /// Number of polishing passes performed.
     pub passes: usize,
 }
 
 impl OptimizedCrossover {
-    /// Polisht das kontinuierlich optimierte Ergebnis direkt auf die angegebene [`ESeries`].
+    /// Polishes the continuously optimised result directly onto the given [`ESeries`].
+    ///
+    /// # Arguments
+    /// * `series` - Target E-series.
+    /// * `config` - The same configuration used for the continuous optimisation.
+    ///
+    /// # Errors
+    /// Propagates the errors of [`polish_on_eseries_with_config`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::*;
+    /// # fn two_way() -> Result<MultiWayCrossover, Box<dyn std::error::Error>> {
+    /// #     let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
+    /// #     let lp = LcFilter::design(FilterFamily::LinkwitzRiley, 2, FilterBand::Lowpass { cutoff_hz: 2000.0 }, term, LcTopology::TSeriesFirst)?;
+    /// #     let hp = LcFilter::design(FilterFamily::LinkwitzRiley, 2, FilterBand::Highpass { cutoff_hz: 2000.0 }, term, LcTopology::TSeriesFirst)?;
+    /// #     Ok(MultiWayCrossover::new(2.83, 0.0, vec![
+    /// #         CrossoverWay::normal("Woofer", lp),
+    /// #         CrossoverWay::new("Tweeter", hp, Polarity::Inverted),
+    /// #     ])?)
+    /// # }
+    /// use filter_design_lsp::sim::log_freq_grid;
+    /// let xo = two_way()?;
+    /// let params = free_params(&xo, ParamSelector::CAPACITORS_AND_RESISTORS);
+    /// let mut cfg = CrossoverOptConfig::new(log_freq_grid(800.0, 5_000.0, 8)?);
+    /// cfg.patience = 15;
+    /// let opt = optimize_crossover(&xo, &params, &cfg)?;
+    /// let res = opt.polish_on_eseries(ESeries::E12, &cfg)?;
+    /// assert_eq!(res.series, ESeries::E12);
+    /// assert_eq!(res.polished_values.len(), params.len());
+    /// assert!(res.polished_cost.is_finite());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn polish_on_eseries(
         &self,
         series: ESeries,
@@ -1308,7 +1530,40 @@ impl OptimizedCrossover {
         polish_on_eseries(&self.crossover, &self.params, series, config)
     }
 
-    /// Polisht das kontinuierlich optimierte Ergebnis mit ausführlicher [`ESeriesPolishConfig`].
+    /// Polishes the continuously optimised result using a detailed [`ESeriesPolishConfig`].
+    ///
+    /// # Arguments
+    /// * `polish_config` - Search radii, pass limit and parallel-capacitor options.
+    /// * `config` - The same configuration used for the continuous optimisation.
+    ///
+    /// # Errors
+    /// Propagates the errors of [`polish_on_eseries_with_config`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::*;
+    /// # fn two_way() -> Result<MultiWayCrossover, Box<dyn std::error::Error>> {
+    /// #     let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
+    /// #     let lp = LcFilter::design(FilterFamily::LinkwitzRiley, 2, FilterBand::Lowpass { cutoff_hz: 2000.0 }, term, LcTopology::TSeriesFirst)?;
+    /// #     let hp = LcFilter::design(FilterFamily::LinkwitzRiley, 2, FilterBand::Highpass { cutoff_hz: 2000.0 }, term, LcTopology::TSeriesFirst)?;
+    /// #     Ok(MultiWayCrossover::new(2.83, 0.0, vec![
+    /// #         CrossoverWay::normal("Woofer", lp),
+    /// #         CrossoverWay::new("Tweeter", hp, Polarity::Inverted),
+    /// #     ])?)
+    /// # }
+    /// use filter_design_lsp::sim::log_freq_grid;
+    /// let xo = two_way()?;
+    /// let params = free_params(&xo, ParamSelector::CAPACITORS_AND_RESISTORS);
+    /// let mut cfg = CrossoverOptConfig::new(log_freq_grid(800.0, 5_000.0, 8)?);
+    /// cfg.patience = 15;
+    /// let opt = optimize_crossover(&xo, &params, &cfg)?;
+    /// let pc = ESeriesPolishConfig::new(ESeries::E24);
+    /// let res = opt.polish_on_eseries_with(&pc, &cfg)?;
+    /// assert_eq!(res.series, ESeries::E24);
+    /// assert_eq!(res.naive_quantized_values.len(), params.len());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn polish_on_eseries_with(
         &self,
         polish_config: &ESeriesPolishConfig,
@@ -1657,7 +1912,7 @@ where
         passes += 1;
         let mut improved = false;
 
-        // 1) Coordinate-Descent über einzelne Parameter.
+        // 1) Coordinate descent over individual parameters.
         for i in 0..n {
             let orig = cur_vals[i];
             let cands = series.neighbors(orig, polish_config.search_radius)?;
@@ -1684,7 +1939,7 @@ where
             }
         }
 
-        // 2) Korrelierte 2-Parameter-Schritte innerhalb desselben oder benachbarter Weichenzweige.
+        // 2) Correlated two-parameter steps within the same or neighbouring crossover ways.
         if polish_config.pair_radius > 0 {
             for i in 0..n {
                 for j in (i + 1)..n {
@@ -1728,7 +1983,7 @@ where
             }
         }
 
-        // 2b) Wenn keine Verbesserung gefunden wurde, führe eine gezielte Intra-Way-Paarsuche mit Radius 2 aus.
+        // 2b) If no improvement was found, run a targeted intra-way pair search with radius 2.
         if !improved && polish_config.search_radius >= 2 && n <= 24 {
             for i in 0..n {
                 for j in (i + 1)..n {
@@ -1852,7 +2107,7 @@ where
         }
     };
 
-    // Simultanes Warm-Start-Kandidaten-Matching für alle Kondensatoren testen.
+    // Test simultaneous warm-start candidate matching for all capacitors.
     let (simul_vals, simul_pairs) = build_simul_parallel_candidate(
         series,
         params,
@@ -1874,7 +2129,7 @@ where
     }
     write_values(&mut work, params, cur_vals.iter().copied())?;
 
-    // Kandidatenlisten je Parameter vorbereiten (Kondensatoren: Einzelwerte + parallele Paare).
+    // Prepare candidate lists per parameter (capacitors: single values + parallel pairs).
     let mut param_cands: Vec<Vec<(f64, Option<ParallelCapPair>)>> = Vec::with_capacity(n);
     for i in 0..n {
         let mut cands: Vec<(f64, Option<ParallelCapPair>)> = series
@@ -1961,7 +2216,43 @@ where
     Ok((cur_vals, cur_cost, chosen_pairs, work, evals))
 }
 
-/// Polisht die Parameter `params` einer Weiche mit Standard-Einstellungen auf die angegebene [`ESeries`].
+/// Polishes the parameters `params` of a crossover onto the given [`ESeries`] using default settings.
+///
+/// # Arguments
+/// * `xo` - Crossover to quantise.
+/// * `params` - Parameters to snap to the series (non-empty).
+/// * `series` - Target E-series.
+/// * `config` - Electrical fit configuration (grid, targets, impedance floor).
+///
+/// # Errors
+/// [`LspError::OptimizationFailed`] if `params` is empty, plus
+/// any evaluation error.
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::*;
+/// # fn two_way() -> Result<MultiWayCrossover, Box<dyn std::error::Error>> {
+/// #     let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
+/// #     let lp = LcFilter::design(FilterFamily::LinkwitzRiley, 2, FilterBand::Lowpass { cutoff_hz: 2000.0 }, term, LcTopology::TSeriesFirst)?;
+/// #     let hp = LcFilter::design(FilterFamily::LinkwitzRiley, 2, FilterBand::Highpass { cutoff_hz: 2000.0 }, term, LcTopology::TSeriesFirst)?;
+/// #     Ok(MultiWayCrossover::new(2.83, 0.0, vec![
+/// #         CrossoverWay::normal("Woofer", lp),
+/// #         CrossoverWay::new("Tweeter", hp, Polarity::Inverted),
+/// #     ])?)
+/// # }
+/// use filter_design_lsp::sim::log_freq_grid;
+/// let xo = two_way()?;
+/// let params = free_params(&xo, ParamSelector::CAPACITORS_AND_RESISTORS);
+/// let mut cfg = CrossoverOptConfig::new(log_freq_grid(800.0, 5_000.0, 8)?);
+/// cfg.patience = 15;
+/// let res = polish_on_eseries(&xo, &params, ESeries::E12, &cfg)?;
+/// assert_eq!(res.polished_values.len(), params.len());
+/// // Polishing never ends up worse than naive rounding.
+/// assert!(res.polished_cost <= res.naive_quantized_cost + 1e-9);
+/// assert!(polish_on_eseries(&xo, &[], ESeries::E12, &cfg).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn polish_on_eseries(
     xo: &MultiWayCrossover,
     params: &[CrossoverParam],
@@ -1971,7 +2262,43 @@ pub fn polish_on_eseries(
     polish_on_eseries_with_config(xo, params, &ESeriesPolishConfig::new(series), config)
 }
 
-/// Polisht die Parameter `params` einer elektrischen Weichenoptimierung diskret auf eine [`ESeries`].
+/// Discretely polishes the parameters `params` of an electrical crossover optimisation onto an [`ESeries`].
+///
+/// # Arguments
+/// * `xo` - Crossover to quantise.
+/// * `params` - Parameters to snap to the series (non-empty).
+/// * `polish_config` - Polishing options (series, radii, passes, parallel capacitors).
+/// * `config` - Electrical fit configuration.
+///
+/// # Errors
+/// [`LspError::OptimizationFailed`] if `params` is empty, plus
+/// any evaluation error.
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::*;
+/// # fn two_way() -> Result<MultiWayCrossover, Box<dyn std::error::Error>> {
+/// #     let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
+/// #     let lp = LcFilter::design(FilterFamily::LinkwitzRiley, 2, FilterBand::Lowpass { cutoff_hz: 2000.0 }, term, LcTopology::TSeriesFirst)?;
+/// #     let hp = LcFilter::design(FilterFamily::LinkwitzRiley, 2, FilterBand::Highpass { cutoff_hz: 2000.0 }, term, LcTopology::TSeriesFirst)?;
+/// #     Ok(MultiWayCrossover::new(2.83, 0.0, vec![
+/// #         CrossoverWay::normal("Woofer", lp),
+/// #         CrossoverWay::new("Tweeter", hp, Polarity::Inverted),
+/// #     ])?)
+/// # }
+/// use filter_design_lsp::sim::log_freq_grid;
+/// let xo = two_way()?;
+/// let params = free_params(&xo, ParamSelector::CAPACITORS_AND_RESISTORS);
+/// let mut cfg = CrossoverOptConfig::new(log_freq_grid(800.0, 5_000.0, 8)?);
+/// cfg.patience = 15;
+/// let pc = ESeriesPolishConfig::new(ESeries::E12).with_ripple_peak_weight(0.0);
+/// let res = polish_on_eseries_with_config(&xo, &params, &pc, &cfg)?;
+/// assert_eq!(res.params.len(), params.len());
+/// assert!(res.passes >= 1);
+/// assert!(polish_on_eseries_with_config(&xo, &[], &pc, &cfg).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn polish_on_eseries_with_config(
     xo: &MultiWayCrossover,
     params: &[CrossoverParam],
@@ -2022,7 +2349,7 @@ pub fn polish_on_eseries_with_config(
         .collect();
     let has_ind = params.iter().any(|p| p.kind == ComponentKind::Inductor);
 
-    // Optionaler alternativer Startpunkt: Spulen auf E-Reihe runden & einfrieren, C/R kontinuierlich nachtunen, dann runden.
+    // Optional alternative starting point: round inductors to the E-series and freeze them, retune C/R continuously, then round.
     let mut ind_rounded_opt: Option<(Vec<f64>, Vec<f64>)> = None;
     if polish_config.retune_caps_after_inductor_round && has_ind && !non_ind_params.is_empty() {
         let mut ind_rounded = xo.clone();
@@ -2064,7 +2391,7 @@ pub fn polish_on_eseries_with_config(
             &mut cost_fn,
         )?;
 
-    // Zweistufiges Spulen-Einfrieren + kontinuierliches C/R-Retuning nach dem ersten diskreten Durchlauf.
+    // Two-stage inductor freezing + continuous C/R retuning after the first discrete pass.
     if polish_config.retune_caps_after_inductor_round
         && has_ind
         && !non_ind_params.is_empty()
@@ -2169,7 +2496,48 @@ pub fn polish_on_eseries_with_config(
     })
 }
 
-/// Polisht die Parameter `params` einer akustischen Weichenoptimierung diskret auf eine [`ESeries`].
+/// Discretely polishes the parameters `params` of an acoustic crossover optimisation onto an [`ESeries`].
+///
+/// # Arguments
+/// * `xo` - Crossover to quantise; every way needs `acoustics` set.
+/// * `params` - Parameters to snap to the series (non-empty).
+/// * `polish_config` - Polishing options.
+/// * `config` - Acoustic fit configuration.
+///
+/// # Errors
+/// [`LspError::OptimizationFailed`] if `params` is empty, plus
+/// any evaluation error.
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::*;
+/// # fn two_way() -> Result<MultiWayCrossover, Box<dyn std::error::Error>> {
+/// #     let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
+/// #     let lp = LcFilter::design(FilterFamily::LinkwitzRiley, 2, FilterBand::Lowpass { cutoff_hz: 2000.0 }, term, LcTopology::TSeriesFirst)?;
+/// #     let hp = LcFilter::design(FilterFamily::LinkwitzRiley, 2, FilterBand::Highpass { cutoff_hz: 2000.0 }, term, LcTopology::TSeriesFirst)?;
+/// #     Ok(MultiWayCrossover::new(2.83, 0.0, vec![
+/// #         CrossoverWay::normal("Woofer", lp),
+/// #         CrossoverWay::new("Tweeter", hp, Polarity::Inverted),
+/// #     ])?)
+/// # }
+/// # fn with_acoustics(mut xo: MultiWayCrossover) -> Result<MultiWayCrossover, Box<dyn std::error::Error>> {
+/// #     for way in &mut xo.ways {
+/// #         way.acoustics = Some(filter_design_lsp::sim::DriverAcoustics::ideal_flat(88.0, 0.0)?);
+/// #     }
+/// #     Ok(xo)
+/// # }
+/// use filter_design_lsp::sim::log_freq_grid;
+/// let xo = with_acoustics(two_way()?)?;
+/// let params = free_params(&xo, ParamSelector::CAPACITORS_AND_RESISTORS);
+/// let cfg = CrossoverAcousticOptConfig::flat_spl(log_freq_grid(800.0, 5_000.0, 8)?, 85.0);
+/// let pc = ESeriesPolishConfig::new(ESeries::E12);
+/// let res = polish_acoustic_on_eseries(&xo, &params, &pc, &cfg)?;
+/// assert_eq!(res.polished_values.len(), params.len());
+/// assert!(res.polished_cost <= res.naive_quantized_cost + 1e-9);
+/// assert!(polish_acoustic_on_eseries(&xo, &[], &pc, &cfg).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn polish_acoustic_on_eseries(
     xo: &MultiWayCrossover,
     params: &[CrossoverParam],
@@ -2409,7 +2777,7 @@ mod tests {
     #[test]
     fn optimization_reduces_sum_ripple_and_keeps_impedance_floor() {
         let xo = sample_lossy_three_way();
-        // Zobel-Glieder bleiben fest (die Treiber-Linearisierung ist Teil der Last).
+        // Zobel elements stay fixed (the driver linearisation is part of the load).
         let params: Vec<CrossoverParam> = free_params(&xo, ParamSelector::REACTIVE)
             .into_iter()
             .filter(|p| !p.label.starts_with("Zobel"))
@@ -2552,7 +2920,7 @@ mod tests {
         cfg.z_sigma_ohm = 0.015;
         cfg.patience = 100;
 
-        // Szenario A: Vollständige 20-Parameter-Weiche (L, C und L-Pad-R auf striktem E12).
+        // Scenario A: full 20-parameter crossover (L, C and L-pad R on strict E12).
         let params_all: Vec<CrossoverParam> = free_params(&xo, ParamSelector::ALL)
             .into_iter()
             .filter(|p| !p.label.starts_with("Zobel"))
@@ -2651,7 +3019,7 @@ mod tests {
             }
         }
 
-        // Szenario B: Akustische 3-Wege-LR4-Weiche (Kennschalldrücke passend zu den L-Pads), 16 reaktive E12-Bauteile.
+        // Scenario B: acoustic 3-way LR4 crossover (sensitivities matched to the L-pads), 16 reactive E12 components.
         let mut xo_ac = sample_lossy_three_way();
         xo_ac.ways[0].acoustics = Some(DriverAcoustics::ideal_flat(87.0, 0.0).unwrap());
         xo_ac.ways[1].acoustics = Some(DriverAcoustics::ideal_flat(90.0, 0.0).unwrap());
@@ -2718,7 +3086,7 @@ mod tests {
         assert_all_e12(&pol_ac.crossover, false);
         assert_all_e12(&pol_ac_par.crossover, false);
 
-        // Szenario C: Eingefrorene Nicht-E12-L-Pads (-3.0 / -4.5 dB), nur 16 reaktive E12-Bauteile.
+        // Scenario C: frozen non-E12 L-pads (-3.0 / -4.5 dB), only 16 reactive E12 components.
         let params_lc: Vec<CrossoverParam> = free_params(&xo, ParamSelector::REACTIVE)
             .into_iter()
             .filter(|p| !p.label.starts_with("Zobel"))

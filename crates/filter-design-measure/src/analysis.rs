@@ -1,9 +1,19 @@
-//! Auswertung akustischer und elektrischer Messungen:
-//! * Kreuzkorrelations-Laufzeitbestimmung (mit parabolischer Subsample-Verfeinerung).
-//! * Farina-Log-Sweep-Entfaltung (Kirkeby-Regularisierung) inkl. THD-, $k_2$- und $k_3$-Analyse.
-//! * Schnelle Walsh-Hadamard-Transformation (FHT) für Maximalfolgen (MLS).
-//! * Zeitfensterung / quasi-reflexionsfreies Gating, `.frd`-Export & Bruchteil-Oktav-Glättung.
-//! * Welch-$H_1(f)$-Schätzung mit Kohärenz $\gamma^2(f)$ und Zweikanal-Impedanzmessung → `.zma`.
+//! Analysis of acoustic and electrical measurements:
+//! * Cross-correlation delay estimation (with parabolic sub-sample refinement).
+//! * Farina log-sweep deconvolution (Kirkeby regularisation) incl. THD, $k_2$ and $k_3$ analysis.
+//! * Fast Walsh-Hadamard transform (FHT) for maximum-length sequences (MLS).
+//! * Time windowing / quasi-anechoic gating, `.frd` export and fractional-octave smoothing.
+//! * Welch $H_1(f)$ estimation with coherence $\gamma^2(f)$ and two-channel impedance
+//!   measurement → `.zma`.
+//!
+//! ```
+//! use filter_design_measure::{MlsSequence, deconvolve_mls, generate_mls};
+//!
+//! let mls: MlsSequence = generate_mls(8, -6.0)?;
+//! let ir = deconvolve_mls(&mls, &mls.samples, 48_000.0)?;
+//! assert_eq!(ir.peak_index(), 0);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use core::f64::consts::{PI, TAU};
 
@@ -15,19 +25,31 @@ use num_complex::Complex64;
 use crate::error::{MeasureError, MeasureResult};
 use crate::stimulus::{LogSweep, MlsSequence};
 
-/// Diskrete Impulsantwort inklusive geschätztem Direktschall-Eintreffzeitpunkt.
+/// Discrete impulse response including the estimated direct-sound arrival time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImpulseResponse {
-    /// Impulsantwort-Samples $h[n]$.
+    /// Impulse response samples $h\[n\]$.
     pub samples: Vec<f64>,
-    /// Abtastrate in $\text{Hz}$.
+    /// Sample rate in $\text{Hz}$.
     pub sample_rate_hz: f64,
-    /// Geschätzter Start-/Peak-Index des Direktschalls in Samples.
+    /// Estimated start / peak index of the direct sound in samples.
     pub onset_samples: usize,
 }
 
 impl ImpulseResponse {
-    /// Liefert den Index des betragsmäßig größten Samples.
+    /// Returns the index of the sample with the largest magnitude (`0` for an empty response).
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::ImpulseResponse;
+    ///
+    /// let ir = ImpulseResponse {
+    ///     samples: vec![0.0, 0.2, -0.9, 0.1],
+    ///     sample_rate_hz: 48_000.0,
+    ///     onset_samples: 2,
+    /// };
+    /// assert_eq!(ir.peak_index(), 2);
+    /// ```
     pub fn peak_index(&self) -> usize {
         self.samples
             .iter()
@@ -37,20 +59,46 @@ impl ImpulseResponse {
     }
 }
 
-/// Ergebnis der Kreuzkorrelations-Laufzeitschätzung.
+/// Result of the cross-correlation delay estimation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DelayEstimate {
-    /// Ganzzahlige Verzögerung in Samples (`> 0`: `recorded` folgt nach `reference`).
+    /// Integer delay in samples (`> 0`: `recorded` lags behind `reference`).
     pub delay_samples: isize,
-    /// Parabolisch verfeinerte Subsample-Verzögerung in Samples.
+    /// Parabolically refined sub-sample delay in samples.
     pub subsample_delay_samples: f64,
-    /// Verzögerung in Sekunden.
+    /// Delay in seconds.
     pub delay_seconds: f64,
-    /// Normierter Korrelationsspitzenwert (absolut).
+    /// Normalised correlation peak value (absolute).
     pub peak_correlation: f64,
 }
 
-/// Schätzt die Laufzeit zwischen `reference` und `recorded` über FFT-Kreuzkorrelation.
+/// Estimates the delay between `reference` and `recorded` via FFT cross-correlation.
+///
+/// # Arguments
+/// * `reference` – reference (stimulus) signal.
+/// * `recorded` – recorded signal.
+/// * `sample_rate_hz` – sample rate in Hz (finite, `> 0`).
+/// * `causal_only` – if `true`, only non-negative delays are considered.
+///
+/// # Returns
+/// A [`DelayEstimate`] with integer and sub-sample delay.
+///
+/// # Errors
+/// An error for empty signals or an invalid sample rate.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{NoiseConfig, estimate_delay_samples, generate_white_noise};
+///
+/// let x = generate_white_noise(NoiseConfig::new(48_000.0, 4096, 11))?;
+/// let mut y = vec![0.0; 100];
+/// y.extend_from_slice(&x);
+/// let est = estimate_delay_samples(&x, &y, 48_000.0, true)?;
+/// assert_eq!(est.delay_samples, 100);
+/// assert!((est.delay_seconds - 100.0 / 48_000.0).abs() < 1e-6);
+/// assert!(estimate_delay_samples(&[], &y, 48_000.0, true).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn estimate_delay_samples(
     reference: &[f64],
     recorded: &[f64],
@@ -117,7 +165,7 @@ pub fn estimate_delay_samples(
         }
     }
 
-    // Parabolische 3-Punkt-Interpolation für Subsample-Genauigkeit.
+    // Parabolic 3-point interpolation for sub-sample accuracy.
     let y0 = rec_buf[(best_idx + n_fft - 1) % n_fft].re.abs();
     let y1 = rec_buf[best_idx].re.abs();
     let y2 = rec_buf[(best_idx + 1) % n_fft].re.abs();
@@ -142,14 +190,14 @@ pub fn estimate_delay_samples(
     })
 }
 
-/// Konfiguration der Farina-Log-Sweep-Entfaltung.
+/// Configuration of the Farina log-sweep deconvolution.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SweepDeconvConfig {
-    /// Relative Kirkeby-Regularisierung innerhalb `[f_start, f_end]`.
+    /// Relative Kirkeby regularisation inside `[f_start, f_end]`.
     pub reg_in_band: f64,
-    /// Relative Kirkeby-Regularisierung außerhalb des Sweep-Bands.
+    /// Relative Kirkeby regularisation outside the sweep band.
     pub reg_out_of_band: f64,
-    /// Anzahl der harmonischen Analyse-Stützstellen (`0` deaktiviert THD-Berechnung).
+    /// Number of harmonic analysis points (`0` disables the THD computation).
     pub harmonic_points: usize,
 }
 
@@ -163,31 +211,56 @@ impl Default for SweepDeconvConfig {
     }
 }
 
-/// Harmonische Verzerrungskurven ($k_2$, $k_3$, THD) aus einem Farina-Log-Sweep.
+/// Harmonic distortion curves ($k_2$, $k_3$, THD) from a Farina log sweep.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HarmonicDistortionCurve {
-    /// Grundfrequenzen in $\text{Hz}$.
+    /// Fundamental frequencies in $\text{Hz}$.
     pub freqs_hz: Vec<f64>,
-    /// Pegel des Grundtons in $\text{dB}$.
+    /// Fundamental level in $\text{dB}$.
     pub fundamental_db: Vec<f64>,
-    /// Relativer Klirrfaktor 2. Ordnung $k_2$ in Prozent (`0..`).
+    /// Relative 2nd-order distortion $k_2$ in percent (`0..`).
     pub k2_percent: Vec<f64>,
-    /// Relativer Klirrfaktor 3. Ordnung $k_3$ in Prozent (`0..`).
+    /// Relative 3rd-order distortion $k_3$ in percent (`0..`).
     pub k3_percent: Vec<f64>,
-    /// Gesamter Klirrfaktor $\text{THD} = \sqrt{k_2^2 + k_3^2}$ in Prozent.
+    /// Total harmonic distortion $\text{THD} = \sqrt{k_2^2 + k_3^2}$ in percent.
     pub thd_percent: Vec<f64>,
 }
 
-/// Ergebnis der Farina-Log-Sweep-Entfaltung.
+/// Result of the Farina log-sweep deconvolution.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SweepAnalysisResult {
-    /// Lineare Impulsantwort $h_1[n]$.
+    /// Linear impulse response $h_1\[n\]$.
     pub impulse_response: ImpulseResponse,
-    /// Optionale harmonische Verzerrungen ($k_2$, $k_3$, THD).
+    /// Optional harmonic distortion ($k_2$, $k_3$, THD).
     pub harmonics: Option<HarmonicDistortionCurve>,
 }
 
-/// Entfaltet eine aufgezeichnete Log-Sweep-Antwort mithilfe des idealen Sweeps.
+/// Deconvolves a recorded log-sweep response using the ideal sweep.
+///
+/// # Arguments
+/// * `sweep` – the generated stimulus (see [`crate::generate_log_sweep`]).
+/// * `recording` – the recorded response (at least 16 samples).
+/// * `config` – regularisation and harmonic-analysis settings.
+///
+/// # Returns
+/// The linear impulse response and, if `config.harmonic_points > 0`, the harmonic distortion curves.
+///
+/// # Errors
+/// An error for too short recordings or invalid regularisation settings.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{
+///     LogSweepConfig, SweepDeconvConfig, deconvolve_sweep, generate_log_sweep,
+/// };
+///
+/// let sweep = generate_log_sweep(LogSweepConfig::new(48_000.0, 0.5))?;
+/// let rec = sweep.with_post_silence(0.05)?; // ideal loopback
+/// let res = deconvolve_sweep(&sweep, &rec, SweepDeconvConfig::default())?;
+/// assert_eq!(res.impulse_response.sample_rate_hz, 48_000.0);
+/// assert!(res.harmonics.is_some());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn deconvolve_sweep(
     sweep: &LogSweep,
     recording: &[f64],
@@ -196,8 +269,35 @@ pub fn deconvolve_sweep(
     deconvolve_sweep_with_ref(sweep, recording, None, config)
 }
 
-/// Entfaltet eine aufgezeichnete Log-Sweep-Antwort mit optionalem Loopback-Referenzkanal
-/// (entfernt Soundkarten-Laufzeit und -Frequenzgang).
+/// Deconvolves a recorded log-sweep response with an optional loopback reference channel
+/// (removes the sound-card delay and frequency response).
+///
+/// # Arguments
+/// * `sweep` – the generated stimulus.
+/// * `recording` – the recorded device-under-test response.
+/// * `loopback_ref` – optional simultaneously recorded loopback of the stimulus; `None` uses
+///   the ideal sweep.
+/// * `config` – regularisation and harmonic-analysis settings.
+///
+/// # Errors
+/// An error for too short recordings or invalid regularisation settings.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{
+///     LogSweepConfig, SweepDeconvConfig, deconvolve_sweep_with_ref, generate_log_sweep,
+/// };
+///
+/// let sweep = generate_log_sweep(LogSweepConfig::new(48_000.0, 0.5))?;
+/// let stim = sweep.with_post_silence(0.05)?;
+/// // Device response: attenuation by 6 dB; loopback: the stimulus itself.
+/// let rec: Vec<f64> = stim.iter().map(|x| 0.5 * x).collect();
+/// let cfg = SweepDeconvConfig { harmonic_points: 0, ..Default::default() };
+/// let res = deconvolve_sweep_with_ref(&sweep, &rec, Some(&stim), cfg)?;
+/// assert!(res.harmonics.is_none());
+/// assert!(res.impulse_response.peak_index() < res.impulse_response.samples.len());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn deconvolve_sweep_with_ref(
     sweep: &LogSweep,
     recording: &[f64],
@@ -396,8 +496,8 @@ fn extract_farina_harmonics(
     }))
 }
 
-/// Führt eine schnelle Sylvester-Walsh-Hadamard-Transformation *in-place* auf einem Puffer
-/// der Zweierpotenz-Länge `2^m` aus.
+/// Performs a fast Sylvester-Walsh-Hadamard transform *in place* on a buffer
+/// of power-of-two length `2^m`.
 fn fwht_in_place(buf: &mut [f64]) {
     let n = buf.len();
     let mut step = 1usize;
@@ -417,11 +517,36 @@ fn fwht_in_place(buf: &mut [f64]) {
     }
 }
 
-/// Entfaltet eine MLS-Aufnahme über die schnelle Walsh-Hadamard-Transformation (FHT).
+/// Deconvolves an MLS recording via the fast Walsh-Hadamard transform (FHT).
 ///
-/// * Bei `recording.len() == L` wird die einzelne Periode direkt entfaltet.
-/// * Bei `recording.len() >= 2 * L` wird Periode `0` (Einschwing-/Aufwärmperiode) verworfen
-///   und alle weiteren vollständigen Perioden werden kohärent gemittelt.
+/// * For `recording.len() == L` the single period is deconvolved directly.
+/// * For `recording.len() >= 2 * L` period `0` (warm-up / transient period) is discarded and
+///   all further complete periods are averaged coherently.
+///
+/// # Arguments
+/// * `mls` – the generated sequence (see [`crate::generate_mls`]).
+/// * `recording` – recorded response, at least one period long.
+/// * `sample_rate_hz` – sample rate in Hz (finite, `> 0`).
+///
+/// # Returns
+/// The impulse response with `onset_samples` set to its peak index.
+///
+/// # Errors
+/// An error for an invalid sample rate or a recording shorter than one period.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{deconvolve_mls, generate_mls};
+///
+/// let mls = generate_mls(9, -6.0)?;
+/// let period = mls.len();
+/// // Circularly delayed by 25 samples.
+/// let rec: Vec<f64> = (0..period).map(|n| mls.samples[(n + period - 25) % period]).collect();
+/// let ir = deconvolve_mls(&mls, &rec, 48_000.0)?;
+/// assert_eq!(ir.onset_samples, 25);
+/// assert!((ir.samples[25] - 1.0).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn deconvolve_mls(
     mls: &MlsSequence,
     recording: &[f64],
@@ -492,26 +617,40 @@ pub fn deconvolve_mls(
     Ok(ir)
 }
 
-/// Konfiguration für Zeitfensterung (quasi-reflexionsfreies Gating) und FFT-Auswertung.
+/// Configuration for time windowing (quasi-anechoic gating) and FFT evaluation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GateConfig {
-    /// Konstanter Bereich vor dem Direktschall-Anker in Sekunden.
+    /// Constant region before the direct-sound anchor in seconds.
     pub pre_flat_seconds: f64,
-    /// Raised-Cosine-Einblendbereich vor `pre_flat_seconds` in Sekunden.
+    /// Raised-cosine fade-in region before `pre_flat_seconds` in seconds.
     pub pre_fade_seconds: f64,
-    /// Konstanter Bereich nach dem Direktschall-Anker in Sekunden.
+    /// Constant region after the direct-sound anchor in seconds.
     pub post_flat_seconds: f64,
-    /// Raised-Cosine-Ausblendbereich nach `post_flat_seconds` in Sekunden.
+    /// Raised-cosine fade-out region after `post_flat_seconds` in seconds.
     pub post_fade_seconds: f64,
-    /// FFT-Größe (Zweierpotenz empfohlen, `>= 64`).
+    /// FFT size (power of two recommended, `>= 64`).
     pub fft_size: usize,
-    /// Entfernt die Direktschall-Laufzeit durch zirkuläre Verschiebung von `onset_samples` nach Index `0`.
+    /// Removes the direct-sound delay by circularly shifting `onset_samples` to index `0`.
     pub remove_arrival_delay: bool,
 }
 
 impl GateConfig {
-    /// Erzeugt ein typisches quasi-reflexionsfreies Fenster mit Sicherheitsmarge vor der ersten
-    /// Raumreflexion (`first_reflection_margin_seconds`, z. B. `0.008` s).
+    /// Creates a typical quasi-anechoic window with a safety margin before the first room
+    /// reflection (`first_reflection_margin_seconds`, e.g. `0.008` s).
+    ///
+    /// # Arguments
+    /// * `sample_rate_hz` – sample rate in Hz.
+    /// * `first_reflection_margin_seconds` – time between direct sound and first reflection.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::GateConfig;
+    ///
+    /// let gate = GateConfig::quasi_anechoic(48_000.0, 0.008);
+    /// assert!(gate.fft_size.is_power_of_two() && gate.fft_size >= 4096);
+    /// assert!(gate.remove_arrival_delay);
+    /// assert!((gate.post_flat_seconds + gate.post_fade_seconds - 0.008).abs() < 1e-12);
+    /// ```
     pub fn quasi_anechoic(sample_rate_hz: f64, first_reflection_margin_seconds: f64) -> Self {
         let post_total = first_reflection_margin_seconds.max(0.001);
         let min_fft = ((post_total * 4.0 * sample_rate_hz).ceil() as usize)
@@ -528,7 +667,32 @@ impl GateConfig {
     }
 }
 
-/// Wendet ein asymmetrisches Raised-Cosine-Zeitfenster zentriert um `ir.onset_samples` an.
+/// Applies an asymmetric raised-cosine time window centred on `ir.onset_samples`.
+///
+/// # Arguments
+/// * `ir` – impulse response to window.
+/// * `config` – gate timing and FFT size.
+///
+/// # Returns
+/// The windowed samples, zero-padded to `config.fft_size`.
+///
+/// # Errors
+/// An error for an invalid gate configuration.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{GateConfig, ImpulseResponse, apply_time_gate};
+///
+/// let mut samples = vec![0.0; 2048];
+/// samples[100] = 1.0;
+/// let ir = ImpulseResponse { samples, sample_rate_hz: 48_000.0, onset_samples: 100 };
+/// let gate = GateConfig::quasi_anechoic(48_000.0, 0.008);
+/// let windowed = apply_time_gate(&ir, gate)?;
+/// assert_eq!(windowed.len(), gate.fft_size);
+/// // With `remove_arrival_delay` the direct sound is moved to index 0.
+/// assert!((windowed[0] - 1.0).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn apply_time_gate(ir: &ImpulseResponse, config: GateConfig) -> MeasureResult<Vec<f64>> {
     if ir.samples.is_empty() {
         return Err(FilterError::SignalTooShort { len: 0, min_len: 1 }.into());
@@ -607,7 +771,30 @@ pub fn apply_time_gate(ir: &ImpulseResponse, config: GateConfig) -> MeasureResul
     Ok(out)
 }
 
-/// Wandelt eine Impulsantwort über Zeitfensterung und FFT in eine `.frd`-Kurve um.
+/// Converts an impulse response into an `.frd` curve via time gating and FFT.
+///
+/// # Arguments
+/// * `ir` – impulse response.
+/// * `gate` – gating configuration.
+/// * `f_min_hz`, `f_max_hz` – exported frequency range, `0 < f_min < f_max < fs / 2`.
+/// * `use_minimum_phase` – replace the phase by the minimum-phase reconstruction.
+///
+/// # Errors
+/// An error for an invalid frequency range or gate configuration.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{GateConfig, ImpulseResponse, ir_to_frd};
+///
+/// let mut samples = vec![0.0; 2048];
+/// samples[64] = 1.0; // ideal flat response
+/// let ir = ImpulseResponse { samples, sample_rate_hz: 48_000.0, onset_samples: 64 };
+/// let gate = GateConfig::quasi_anechoic(48_000.0, 0.008);
+/// let frd = ir_to_frd(&ir, gate, 100.0, 10_000.0, false)?;
+/// assert!(frd.spl_db_at_hz(1000.0).abs() < 0.1);
+/// assert!(ir_to_frd(&ir, gate, 100.0, 30_000.0, false).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn ir_to_frd(
     ir: &ImpulseResponse,
     gate: GateConfig,
@@ -655,7 +842,29 @@ pub fn ir_to_frd(
     }
 }
 
-/// Leistungsbezogene Bruchteil-Oktav-Glättung eines Pegelverlaufs in dB (z. B. `octave_fraction = 6.0` für 1/6-Oktave).
+/// Power-based fractional-octave smoothing of a level response in dB
+/// (e.g. `octave_fraction = 6.0` for 1/6 octave).
+///
+/// # Arguments
+/// * `freqs_hz` – frequencies in Hz.
+/// * `mag_db` – levels in dB (same length as `freqs_hz`).
+/// * `octave_fraction` – `N` of `1/N` octave smoothing (`> 0`).
+///
+/// # Errors
+/// An error for mismatched lengths or an invalid fraction.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::smooth_fractional_octave_db;
+///
+/// let freqs: Vec<f64> = (1..=100).map(|i| 100.0 * i as f64).collect();
+/// let mut db = vec![80.0; freqs.len()];
+/// db[50] = 60.0; // narrow dip
+/// let sm = smooth_fractional_octave_db(&freqs, &db, 3.0)?;
+/// assert!(sm[50] > 70.0);
+/// assert!(smooth_fractional_octave_db(&freqs, &db[..10], 3.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn smooth_fractional_octave_db(
     freqs_hz: &[f64],
     mag_db: &[f64],
@@ -709,7 +918,28 @@ pub fn smooth_fractional_octave_db(
     Ok(out)
 }
 
-/// Glättet den Betragsfrequenzgang einer `.frd`-Kurve mit einer Bruchteil-Oktav-Glättung.
+/// Smooths the magnitude response of an `.frd` curve with fractional-octave smoothing.
+///
+/// A measured phase is preserved unchanged.
+///
+/// # Arguments
+/// * `frd` – input curve.
+/// * `octave_fraction` – `N` of `1/N` octave smoothing (`> 0`).
+///
+/// # Errors
+/// An error for an invalid fraction.
+///
+/// # Examples
+/// ```
+/// use filter_design_lsp::FrdCurve;
+/// use filter_design_measure::smooth_frd_fractional_octave;
+///
+/// let freqs: Vec<f64> = (1..=50).map(|i| 200.0 * i as f64).collect();
+/// let frd = FrdCurve::new(freqs.clone(), vec![90.0; freqs.len()], None)?;
+/// let smoothed = smooth_frd_fractional_octave(&frd, 6.0)?;
+/// assert!((smoothed.spl_db_at_hz(1000.0) - 90.0).abs() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn smooth_frd_fractional_octave(
     frd: &FrdCurve,
     octave_fraction: f64,
@@ -721,15 +951,15 @@ pub fn smooth_frd_fractional_octave(
     Ok(FrdCurve::new(frd.freqs_hz().to_vec(), smoothed, phase)?)
 }
 
-/// Konfiguration der Welch-$H_1(f)$-Spektralschätzung.
+/// Configuration of the Welch $H_1(f)$ spectral estimation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WelchConfig {
-    /// Segmentlänge in Samples (Zweierpotenz empfohlen).
+    /// Segment length in samples (power of two recommended).
     pub segment_size: usize,
-    /// Überlappungsfaktor in `[0.0, 0.9]` (typ. `0.5`).
+    /// Overlap ratio in `[0.0, 0.9]` (typically `0.5`).
     pub overlap_ratio: f64,
-    /// Richtet `reference` und `recorded` vorab auf die geschätzte Gruppenlaufzeit aus,
-    /// um Fenster-Kohärenzverlust bei Laufzeitversatz zu vermeiden.
+    /// Pre-aligns `reference` and `recorded` to the estimated group delay to avoid
+    /// window coherence loss caused by a delay offset.
     pub auto_align_delay: bool,
 }
 
@@ -743,23 +973,43 @@ impl Default for WelchConfig {
     }
 }
 
-/// Ergebnis der Welch-$H_1(f)$- und Kohärenz-Schätzung.
+/// Result of the Welch $H_1(f)$ and coherence estimation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct H1Spectrum {
-    /// Frequenzbins in $\text{Hz}$ (`0 ..= f_s / 2`).
+    /// Frequency bins in $\text{Hz}$ (`0 ..= f_s / 2`).
     pub freqs_hz: Vec<f64>,
-    /// Komplexe Übertragungsfunktion $H_1(f) = S_{xy} / S_{xx}$ inkl. Gesamtlaufzeit.
+    /// Complex transfer function $H_1(f) = S_{xy} / S_{xx}$ including the bulk delay.
     pub h1: Vec<Complex64>,
-    /// Laufzeitbereinigte komplexe Übertragungsfunktion.
+    /// Delay-compensated complex transfer function.
     pub h1_aligned: Vec<Complex64>,
-    /// Betragsquadrat-Kohärenz $\gamma^2(f) = |S_{xy}|^2 / (S_{xx} S_{yy}) \in [0, 1]$.
+    /// Magnitude-squared coherence $\gamma^2(f) = |S_{xy}|^2 / (S_{xx} S_{yy}) \in [0, 1]$.
     pub coherence: Vec<f64>,
-    /// Geschätzte und zur Ausrichtung verwendete ganzzahlige Verzögerung in Samples.
+    /// Estimated integer delay in samples that was used for the alignment.
     pub aligned_delay_samples: isize,
 }
 
 impl H1Spectrum {
-    /// Exportiert das $H_1$-Spektrum im Bereich `[f_min_hz, f_max_hz]` als `.frd`-Kurve.
+    /// Exports the $H_1$ spectrum within `[f_min_hz, f_max_hz]` as an `.frd` curve.
+    ///
+    /// # Arguments
+    /// * `f_min_hz`, `f_max_hz` – exported frequency range (DC is always skipped).
+    /// * `include_bulk_delay_phase` – if `true`, the raw `h1` (including the bulk delay phase)
+    ///   is exported, otherwise the delay-compensated `h1_aligned`.
+    ///
+    /// # Errors
+    /// An error if fewer than two bins fall within the range.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::{NoiseConfig, WelchConfig, estimate_h1_welch, generate_white_noise};
+    ///
+    /// let x = generate_white_noise(NoiseConfig::new(48_000.0, 16_384, 5))?;
+    /// let y: Vec<f64> = x.iter().map(|v| 0.5 * v).collect();
+    /// let h1 = estimate_h1_welch(&x, &y, 48_000.0, WelchConfig::default())?;
+    /// let frd = h1.to_frd(100.0, 10_000.0, false)?;
+    /// assert!((frd.spl_db_at_hz(1000.0) + 6.0206).abs() < 0.01);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn to_frd(
         &self,
         f_min_hz: f64,
@@ -786,8 +1036,32 @@ impl H1Spectrum {
     }
 }
 
-/// Schätzt Übertragungsfunktion $H_1(f) = S_{xy} / S_{xx}$ und Kohärenz $\gamma^2(f)$
-/// nach dem Welch-Verfahren (Hann-Fenster, Überlappung, optionale Laufzeitausrichtung).
+/// Estimates the transfer function $H_1(f) = S_{xy} / S_{xx}$ and the coherence $\gamma^2(f)$
+/// with Welch's method (Hann window, overlap, optional delay alignment).
+///
+/// # Arguments
+/// * `reference` – excitation signal $x$.
+/// * `recorded` – response signal $y$ (same length as `reference`).
+/// * `sample_rate_hz` – sample rate in Hz.
+/// * `config` – segment size, overlap and delay alignment.
+///
+/// # Errors
+/// An error for mismatched lengths, signals shorter than one segment or invalid settings.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{NoiseConfig, WelchConfig, estimate_h1_welch, generate_white_noise};
+///
+/// let x = generate_white_noise(NoiseConfig::new(48_000.0, 16_384, 9))?;
+/// let y: Vec<f64> = x.iter().map(|v| 0.25 * v).collect();
+/// let h1 = estimate_h1_welch(&x, &y, 48_000.0, WelchConfig::default())?;
+/// assert_eq!(h1.freqs_hz.len(), h1.coherence.len());
+/// let k = 50;
+/// assert!((h1.h1_aligned[k].norm() - 0.25).abs() < 1e-6);
+/// assert!(h1.coherence[k] > 0.999);
+/// assert!(estimate_h1_welch(&x, &y[..100], 48_000.0, WelchConfig::default()).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn estimate_h1_welch(
     reference: &[f64],
     recorded: &[f64],
@@ -916,37 +1190,73 @@ pub fn estimate_h1_welch(
     })
 }
 
-/// Verdrahtungsart für Zweikanal-Impedanzmessungen über einen Mess-/Shunt-Widerstand.
+/// Wiring scheme for two-channel impedance measurements using a sense / shunt resistor.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ImpedanceWiring {
-    /// Kanal 1 = Verstärkerspannung $V_{\text{amp}}$, Kanal 2 = Spannung am Prüfling $V_{\text{dut}}$
-    /// hinter einem Serienwiderstand `r_sense_ohm` ($Z = R_s \frac{H_{21}}{1 - H_{21}}$).
+    /// Channel 1 = amplifier voltage $V_{\text{amp}}$, channel 2 = voltage across the device
+    /// under test $V_{\text{dut}}$ behind a series resistor `r_sense_ohm`
+    /// ($Z = R_s \frac{H_{21}}{1 - H_{21}}$).
     AmplifierAndLoadNode {
-        /// Serien-Messwiderstand $R_s > 0$ in $\Omega$.
+        /// Series sense resistor $R_s > 0$ in $\Omega$.
         r_sense_ohm: f64,
     },
-    /// Kanal 1 = Spannung am Prüfling $V_{\text{dut}}$, Kanal 2 = Shunt-Spannung $I \cdot R_{\text{shunt}}$
-    /// ($Z = R_{\text{shunt}} / H_{21}$).
+    /// Channel 1 = voltage across the device under test $V_{\text{dut}}$, channel 2 = shunt
+    /// voltage $I \cdot R_{\text{shunt}}$ ($Z = R_{\text{shunt}} / H_{21}$).
     VoltageAndShuntCurrent {
-        /// Shunt-Widerstand $R_{\text{shunt}} > 0$ in $\Omega$.
+        /// Shunt resistor $R_{\text{shunt}} > 0$ in $\Omega$.
         r_shunt_ohm: f64,
     },
 }
 
-/// Konfiguration einer Zweikanal-Impedanzmessung.
+/// Configuration of a two-channel impedance measurement.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImpedanceRigConfig {
-    /// Messbrücke / Kanalzuordnung.
+    /// Measurement bridge / channel assignment.
     pub wiring: ImpedanceWiring,
-    /// Bekannter Zuleitungswiderstand in $\Omega$ (wird von $\operatorname{Re}\{Z\}$ abgezogen).
+    /// Known lead resistance in $\Omega$ (subtracted from $\operatorname{Re}\{Z\}$).
     pub lead_resistance_ohm: f64,
-    /// Relativer Kanal-2-Verstärkungsabgleich (`1.0` = ideal abgeglichen).
+    /// Relative channel-2 gain trim (`1.0` = perfectly matched).
     pub channel2_gain_trim: f64,
 }
 
-/// Bestimmt aus synchron aufgezeichneten Zweikanal-Signalen eine `.zma`-Impedanzkurve
-/// inklusive Welch-Kohärenz je Frequenzbin.
+/// Determines an `.zma` impedance curve from synchronously recorded two-channel signals,
+/// including the Welch coherence per frequency bin.
+///
+/// # Arguments
+/// * `ch1_voltage`, `ch2_sense` – the two recorded channels (see [`ImpedanceWiring`]).
+/// * `sample_rate_hz` – sample rate in Hz.
+/// * `rig` – wiring, lead resistance and channel-2 gain trim.
+/// * `welch` – spectral estimation settings.
+/// * `f_min_hz`, `f_max_hz` – exported frequency range.
+///
+/// # Returns
+/// The impedance curve and the coherence values of the exported bins.
+///
+/// # Errors
+/// An error for non-positive sense / shunt resistors, mismatched signals or an invalid range.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{
+///     ImpedanceRigConfig, ImpedanceWiring, NoiseConfig, WelchConfig, estimate_impedance_zma,
+///     generate_white_noise,
+/// };
+///
+/// // Simulated 8 Ohm resistive load measured with a 0.5 Ohm shunt.
+/// let v = generate_white_noise(NoiseConfig::new(48_000.0, 32_768, 21))?;
+/// let i_r: Vec<f64> = v.iter().map(|x| x * 0.5 / 8.0).collect();
+/// let rig = ImpedanceRigConfig {
+///     wiring: ImpedanceWiring::VoltageAndShuntCurrent { r_shunt_ohm: 0.5 },
+///     lead_resistance_ohm: 0.0,
+///     channel2_gain_trim: 1.0,
+/// };
+/// let welch = WelchConfig { auto_align_delay: false, ..Default::default() };
+/// let (zma, coh) = estimate_impedance_zma(&v, &i_r, 48_000.0, rig, welch, 100.0, 10_000.0)?;
+/// assert!((zma.z_mag_ohm_at_hz(1000.0) - 8.0).abs() < 0.05);
+/// assert_eq!(coh.len(), zma.len());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn estimate_impedance_zma(
     ch1_voltage: &[f64],
     ch2_sense: &[f64],
@@ -991,7 +1301,7 @@ pub fn estimate_impedance_zma(
         });
     }
 
-    // Beide Kanäle laufen auf derselben ADC-Clock -> kein automatischer Verzögerungsshift.
+    // Both channels share the same ADC clock -> no automatic delay shift.
     let mut cfg = welch;
     cfg.auto_align_delay = false;
     let spec = estimate_h1_welch(ch1_voltage, ch2_sense, sample_rate_hz, cfg)?;
@@ -1104,14 +1414,14 @@ mod tests {
         let direct_delay = 137usize;
         let gate = GateConfig::quasi_anechoic(fs, 0.017);
 
-        // 1) Farina Log-Sweep.
+        // 1) Farina log sweep.
         let sweep = generate_log_sweep(LogSweepConfig::new(fs, 1.0)).unwrap();
         let sweep_stim = sweep.with_post_silence(0.1).unwrap();
         let sweep_rec = apply_sos_with_echo_and_noise(&sweep_stim, &sos, fs, direct_delay, -55.0, 101);
         let sweep_res = deconvolve_sweep(&sweep, &sweep_rec, SweepDeconvConfig::default()).unwrap();
         let sweep_frd = ir_to_frd(&sweep_res.impulse_response, gate, 200.0, 10_000.0, false).unwrap();
 
-        // 2) MLS (1 Aufwärm- + 3 Mittelungsperioden bei Ordnung 13 -> ~0,17 s/Periode).
+        // 2) MLS (1 warm-up + 3 averaging periods at order 13 -> ~0.17 s/period).
         let mls = generate_mls(13, -6.0).unwrap();
         let mls_stim = mls.repeated_samples(4).unwrap();
         let mut st = sos.streaming();
@@ -1158,7 +1468,7 @@ mod tests {
             );
         }
 
-        // 3) Rausch-H1 mit Kohärenz ≈ 1 (ohne Echo, damit Welch-Segmentlänge 4096 voll kohärent bleibt).
+        // 3) Noise H1 with coherence ≈ 1 (without echo so that Welch segment length 4096 remains fully coherent).
         let x = generate_white_noise(NoiseConfig::new(fs, 131_072, 303)).unwrap();
         let mut st = sos.streaming();
         let y_raw: Vec<f64> = x.iter().map(|&v| st.process_sample(v)).collect();
@@ -1173,7 +1483,7 @@ mod tests {
             y[i] = sig + n_scale * h1_noise[i];
         }
         let h1 = estimate_h1_welch(&x, &y, fs, WelchConfig::default()).unwrap();
-        // Gesamtlaufzeit = externe Verzögerung (137 Samples) + interne Filter-Gruppenlaufzeit (~3 Samples).
+        // Total delay = external delay (137 samples) + internal filter group delay (~3 samples).
         assert!(
             h1.aligned_delay_samples >= direct_delay as isize
                 && h1.aligned_delay_samples <= (direct_delay + 8) as isize,
@@ -1219,7 +1529,7 @@ mod tests {
         let res = deconvolve_sweep(&sweep, &rec, SweepDeconvConfig::default()).unwrap();
         let hd = res.harmonics.expect("Harmonics müssen berechnet sein");
 
-        // Erwartet bei A = 1.0:
+        // Expected at A = 1.0:
         // fundamental ≈ 1 + 0.75 * a3 = 1.01125
         // k2 ≈ 0.5 * a2 / fundamental ≈ 1.483 %
         // k3 ≈ 0.25 * a3 / fundamental ≈ 0.371 %
@@ -1249,7 +1559,7 @@ mod tests {
     fn fractional_octave_smoothing_flattens_narrow_notch() {
         let freqs = filter_design::log_freq_grid(20.0, 20_000.0, 300).unwrap();
         let mut db = vec![85.0; freqs.len()];
-        db[150] = 65.0; // schmaler -20-dB-Einbruch
+        db[150] = 65.0; // narrow -20 dB notch
         let sm = smooth_fractional_octave_db(&freqs, &db, 6.0).unwrap();
         assert!(sm[150] > db[150] + 10.0);
         assert!((sm[0] - 85.0).abs() < 1e-9);

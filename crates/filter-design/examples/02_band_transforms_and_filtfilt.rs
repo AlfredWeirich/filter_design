@@ -26,6 +26,21 @@
 //! - Interactive window: `cargo run -p filter_design --example 02_band_transforms_and_filtfilt`
 //! - Open in browser:    `cargo run -p filter_design --example 02_band_transforms_and_filtfilt -- --browser`
 //! - Save static HTML:   `cargo run -p filter_design --example 02_band_transforms_and_filtfilt -- --save-html <path>`
+//!
+//! No extra Cargo features are required (the `cartesius` plotting crate is a dev-dependency).
+//!
+//! # Expected Console Output
+//! ```text
+//! === Automatically Estimated Minimum Orders (fs = 48000 Hz) ===
+//! LP Elliptic     (1.2/1.8 kHz, 0.5/50 dB): N = 5
+//! HP Chebyshev II (2.2/3.2 kHz, 0.5/45 dB): N = 8
+//! BP Chebyshev I  (0.3..3.4 kHz, 1/45 dB):  N_proto = 7 (total order 14)
+//! BS Butterworth  (50 Hz notch, 1/30 dB):   N_proto = 3 (total order 6)
+//!
+//! R-peak position (center): reference = 150.00 ms | StreamingSos = 153.50 ms (Δ = +3.50 ms) | filtfilt = 150.00 ms (Δ = +0.00 ms)
+//! ```
+//! Afterwards the 2x2 dashboard opens (or `Saved HTML: <path>` / `Opened in browser: <path>`
+//! is printed when a flag is used).
 
 use core::f64::consts::TAU;
 use std::error::Error;

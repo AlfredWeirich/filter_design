@@ -1,7 +1,10 @@
-//! Schnelle Fourier-Transformation (FFT/IFFT) für beliebige Signallängen:
-//! * Iterativer Radix-2 Cooley-Tukey-Kern für Zweierpotenzen (mit periodischer Twiddle-Nachführung).
-//! * Exakte Bluestein-Chirp-Z-Transformation für beliebige Nicht-Zweierpotenzen.
-//! * Vorberechneter [`Radix2FftPlan`] für allokations- und trigonometriefreie Batch-/Overlap-Save-Faltung.
+//! Fast Fourier transform (FFT/IFFT) for arbitrary signal lengths:
+//! * iterative radix-2 Cooley–Tukey kernel for powers of two (with periodic twiddle refresh),
+//! * exact Bluestein chirp-z transform for non-power-of-two lengths,
+//! * a precomputed radix-2 plan for allocation- and trigonometry-free batch / overlap-save
+//!   convolution (crate-internal).
+//!
+//! The public entry point is [`fft_in_place`].
 
 use core::f64::consts::{PI, TAU};
 use num_complex::Complex64;
@@ -10,11 +13,39 @@ use crate::error::{FilterError, FilterResult};
 #[allow(unused_imports)]
 use crate::prelude::*;
 
-/// Berechnet die komplexe Vorwärts- oder Rückwärts-FFT beliebiger Länge *in-place*.
+/// Computes the complex forward or inverse FFT of arbitrary length *in place*.
 ///
-/// * Für Zweierpotenzen (`n.is_power_of_two()`) wird der iterative Radix-2-Cooley-Tukey-Algorithmus verwendet.
-/// * Für alle übrigen Längen kommt die exakte Bluestein-Chirp-Z-Transformation ohne implizites Zero-Padding zum Einsatz.
-/// * Bei `inverse == true` wird das Ergebnis mit `1 / n` skaliert.
+/// * Power-of-two lengths (`n.is_power_of_two()`) use the iterative radix-2 Cooley–Tukey algorithm.
+/// * All other lengths use the exact Bluestein chirp-z transform without implicit zero padding.
+/// * With `inverse == true` the result is scaled by `1 / n`, so a forward transform followed by an
+///   inverse transform restores the input.
+///
+/// Buffers of length 0 or 1 are returned unchanged.
+///
+/// # Arguments
+/// * `buf` - Samples to transform; overwritten with the spectrum (or the time signal).
+/// * `inverse` - `false` for the forward DFT, `true` for the scaled inverse DFT.
+///
+/// # Examples
+/// ```
+/// use filter_design::math::fft::fft_in_place;
+/// use num_complex::Complex64;
+///
+/// // The DFT of a unit impulse is flat.
+/// let mut buf = vec![Complex64::new(0.0, 0.0); 8];
+/// buf[0] = Complex64::new(1.0, 0.0);
+/// fft_in_place(&mut buf, false);
+/// assert!(buf.iter().all(|c| (c - Complex64::new(1.0, 0.0)).norm() < 1e-12));
+///
+/// // Round trip for a non-power-of-two length (Bluestein path).
+/// let original: Vec<Complex64> = (0..6).map(|i| Complex64::new(i as f64, -(i as f64) * 0.5)).collect();
+/// let mut x = original.clone();
+/// fft_in_place(&mut x, false);
+/// // DC bin is the sum of all samples.
+/// assert!((x[0] - Complex64::new(15.0, -7.5)).norm() < 1e-9);
+/// fft_in_place(&mut x, true);
+/// assert!(x.iter().zip(&original).all(|(a, b)| (a - b).norm() < 1e-9));
+/// ```
 pub fn fft_in_place(buf: &mut [Complex64], inverse: bool) {
     let n = buf.len();
     if n <= 1 {
@@ -27,10 +58,10 @@ pub fn fft_in_place(buf: &mut [Complex64], inverse: bool) {
     }
 }
 
-/// Vorberechneter Radix-2-FFT-Plan mit Bit-Reversal-Paaren und Stage-Twiddle-Tabelle.
+/// Precomputed radix-2 FFT plan with bit-reversal pairs and a stage twiddle table.
 ///
-/// Ausgelegt für wiederholte allokations- und trigonometriefreie Transformationen
-/// gleicher Zweierpotenz-Länge (z. B. in Overlap-Save-Faltung).
+/// Designed for repeated allocation-free and trigonometry-free transforms
+/// of the same power-of-two length (e.g. in overlap-save convolution).
 #[derive(Debug, Clone)]
 pub(crate) struct Radix2FftPlan {
     n: usize,
@@ -39,7 +70,7 @@ pub(crate) struct Radix2FftPlan {
 }
 
 impl Radix2FftPlan {
-    /// Erzeugt einen Plan für die Zweierpotenz-Länge `n >= 2`.
+    /// Creates a plan for the power-of-two length `n >= 2`.
     pub(crate) fn new(n: usize) -> FilterResult<Self> {
         if n < 2 || !n.is_power_of_two() {
             return Err(FilterError::InvalidGridSize { count: n, min: 2 });
@@ -59,7 +90,7 @@ impl Radix2FftPlan {
             }
         }
 
-        // Verkettete Vorwärts-Twiddles für len = 2, 4, ..., n (Gesamtlänge n - 1).
+        // Concatenated forward twiddles for len = 2, 4, ..., n (total length n - 1).
         let mut twiddles = Vec::with_capacity(n - 1);
         let mut len = 2usize;
         while len <= n {
@@ -75,18 +106,18 @@ impl Radix2FftPlan {
         Ok(Self { n, swaps, twiddles })
     }
 
-    /// Transformierte Länge des Plans.
+    /// Transform length of the plan.
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.n
     }
 
-    /// Führt die Vorwärts-FFT *in-place* ohne Allokation und ohne `sin`/`cos` aus.
+    /// Runs the forward FFT *in place* without allocation and without `sin`/`cos`.
     pub(crate) fn fft_in_place(&self, buf: &mut [Complex64]) {
         self.transform(buf, false);
     }
 
-    /// Führt die skalierte Rückwärts-FFT *in-place* ohne Allokation und ohne `sin`/`cos` aus.
+    /// Runs the scaled inverse FFT *in place* without allocation and without `sin`/`cos`.
     pub(crate) fn ifft_in_place(&self, buf: &mut [Complex64]) {
         self.transform(buf, true);
     }
@@ -128,7 +159,7 @@ impl Radix2FftPlan {
     }
 }
 
-/// Exakte Bluestein-Chirp-Z-Transformation für beliebige Nicht-Zweierpotenz-Längen `n`.
+/// Exact Bluestein chirp-z transform for arbitrary non-power-of-two lengths `n`.
 fn fft_bluestein_in_place(buf: &mut [Complex64], inverse: bool) {
     let n = buf.len();
     let m = (2 * n - 1).next_power_of_two();
@@ -167,7 +198,7 @@ fn fft_bluestein_in_place(buf: &mut [Complex64], inverse: bool) {
     }
 }
 
-/// Iterativer Radix-2 Cooley-Tukey FFT-/IFFT-Kern mit periodischer Twiddle-Nachführung.
+/// Iterative radix-2 Cooley-Tukey FFT/IFFT kernel with periodic twiddle re-synchronisation.
 fn fft_radix2_in_place(buf: &mut [Complex64], inverse: bool) {
     let n = buf.len();
     debug_assert!(n >= 2 && n.is_power_of_two());

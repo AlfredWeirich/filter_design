@@ -1,4 +1,13 @@
-//! Parser und Kompensation für Mikrofon-Kalibrierdateien (`.cal`, REW / ARTA / UMIK-1).
+//! Parser and compensation for microphone calibration files (`.cal`, REW / ARTA / UMIK-1).
+//!
+//! ```
+//! use filter_design_measure::MicCalibration;
+//!
+//! let cal = MicCalibration::parse_str("100 0.5\n1000 0.0\n10000 -1.0\n")?;
+//! assert_eq!(cal.len(), 3);
+//! assert!((cal.offset_db_at_hz(1000.0)).abs() < 1e-12);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use std::fs;
 use std::path::Path;
@@ -8,7 +17,7 @@ use filter_design_lsp::FrdCurve;
 
 use crate::error::{MeasureError, MeasureResult};
 
-/// Mikrofon-Kalibrierkurve (Frequenz, Pegelabweichung in dB, optionale Phase in Grad).
+/// Microphone calibration curve (frequency, level deviation in dB, optional phase in degrees).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MicCalibration {
     freqs_hz: Vec<f64>,
@@ -21,7 +30,29 @@ pub struct MicCalibration {
 }
 
 impl MicCalibration {
-    /// Parst eine `.cal`-Datei im REW-/ARTA-/UMIK-1-Format (2 oder 3+ Spalten).
+    /// Parses a `.cal` file in REW / ARTA / UMIK-1 format (2 or 3+ columns).
+    ///
+    /// Comment lines (`*`, `#`, `;`, `"`, `//`) and a leading non-numeric header are skipped;
+    /// columns may be separated by whitespace, commas or semicolons. Rows are sorted by
+    /// frequency and duplicate frequencies are averaged.
+    ///
+    /// # Arguments
+    /// * `input` – full text of the calibration file.
+    ///
+    /// # Errors
+    /// [`MeasureError::CalibrationParseError`] for malformed, inconsistent (2 vs. 3 columns)
+    /// or non-finite rows; an error if fewer than two distinct points remain.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::MicCalibration;
+    ///
+    /// let cal = MicCalibration::parse_str("* my mic\n100 1.0 10\n1000 2.0 20\n")?;
+    /// assert_eq!(cal.len(), 2);
+    /// assert!(cal.has_phase());
+    /// assert!(MicCalibration::parse_str("100 1.0\n").is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn parse_str(input: &str) -> MeasureResult<Self> {
         let content = input.strip_prefix('\u{feff}').unwrap_or(input);
         let mut raw: Vec<(f64, f64, f64)> = Vec::new();
@@ -173,72 +204,211 @@ impl MicCalibration {
         })
     }
 
-    /// Liest eine `.cal`-Datei vom Dateisystem ein.
+    /// Reads a `.cal` file from the file system.
+    ///
+    /// # Arguments
+    /// * `path` – path of the calibration file.
+    ///
+    /// # Errors
+    /// [`MeasureError::IoError`] if the file cannot be read, otherwise the errors of
+    /// [`MicCalibration::parse_str`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::MicCalibration;
+    ///
+    /// let path = std::env::temp_dir().join("fdm_doc_mic.cal");
+    /// std::fs::write(&path, "100 0.0\n1000 1.0\n")?;
+    /// let cal = MicCalibration::read_file(&path)?;
+    /// assert_eq!(cal.freqs_hz(), &[100.0, 1000.0]);
+    /// # std::fs::remove_file(&path).ok();
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn read_file(path: impl AsRef<Path>) -> MeasureResult<Self> {
         let content = fs::read_to_string(path).map_err(|e| MeasureError::IoError(e.to_string()))?;
         Self::parse_str(&content)
     }
 
-    /// Anzahl der Stützstellen.
+    /// Number of calibration points.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::MicCalibration;
+    ///
+    /// let cal = MicCalibration::parse_str("100 0\n200 1\n300 2\n")?;
+    /// assert_eq!(cal.len(), 3);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn len(&self) -> usize {
         self.freqs_hz.len()
     }
 
-    /// Gibt `true` zurück, falls keine Stützstellen enthalten sind.
+    /// Returns `true` if the calibration holds no points.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::MicCalibration;
+    ///
+    /// let cal = MicCalibration::parse_str("100 0\n200 1\n")?;
+    /// assert!(!cal.is_empty());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.freqs_hz.is_empty()
     }
 
-    /// Frequenzen in $\text{Hz}$.
+    /// Frequencies in $\text{Hz}$ (ascending).
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::MicCalibration;
+    ///
+    /// let cal = MicCalibration::parse_str("1000 1\n100 0\n")?;
+    /// assert_eq!(cal.freqs_hz(), &[100.0, 1000.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn freqs_hz(&self) -> &[f64] {
         &self.freqs_hz
     }
 
-    /// Pegelabweichungen des Mikrofons in $\text{dB}$.
+    /// Microphone level deviations in $\text{dB}$.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::MicCalibration;
+    ///
+    /// let cal = MicCalibration::parse_str("100 0.5\n1000 -0.5\n")?;
+    /// assert_eq!(cal.offsets_db(), &[0.5, -0.5]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn offsets_db(&self) -> &[f64] {
         &self.offsets_db
     }
 
-    /// Gespeicherte Phasenabweichungen in Grad ($^\circ$).
+    /// Stored phase deviations in degrees ($^\circ$); zeros if the file had no phase column.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::MicCalibration;
+    ///
+    /// let cal = MicCalibration::parse_str("100 0 5\n1000 0 15\n")?;
+    /// assert_eq!(cal.phases_deg(), &[5.0, 15.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn phases_deg(&self) -> &[f64] {
         &self.phases_deg
     }
 
-    /// Gibt `true` zurück, wenn die Kalibrierdatei eine Phasenspalte enthielt.
+    /// Returns `true` if the calibration file contained a phase column.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::MicCalibration;
+    ///
+    /// assert!(!MicCalibration::parse_str("100 0\n200 1\n")?.has_phase());
+    /// assert!(MicCalibration::parse_str("100 0 1\n200 1 2\n")?.has_phase());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn has_phase(&self) -> bool {
         self.has_phase
     }
 
-    /// Optionaler Empfindlichkeitsfaktor aus dem Kopf einer UMIK-1-`.cal`-Datei in $\text{dB}$.
+    /// Optional sensitivity factor from the header of a UMIK-1 `.cal` file in $\text{dB}$.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::MicCalibration;
+    ///
+    /// let cal = MicCalibration::parse_str("100 0\n200 1\n")?;
+    /// assert_eq!(cal.sensitivity_factor_db(), None);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn sensitivity_factor_db(&self) -> Option<f64> {
         self.sensitivity_factor_db
     }
 
-    /// Abgedeckter Frequenzbereich `(f_min_hz, f_max_hz)`.
+    /// Covered frequency range `(f_min_hz, f_max_hz)`.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::MicCalibration;
+    ///
+    /// let cal = MicCalibration::parse_str("20 0\n20000 1\n")?;
+    /// assert_eq!(cal.freq_range_hz(), (20.0, 20000.0));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn freq_range_hz(&self) -> (f64, f64) {
         (self.freqs_hz[0], self.freqs_hz[self.freqs_hz.len() - 1])
     }
 
-    /// Logarithmisch interpolierter Pegel-Offset in $\text{dB}$ (Randwerte geklemmt).
+    /// Log-frequency interpolated level offset in $\text{dB}$ (clamped at the edges).
+    ///
+    /// # Arguments
+    /// * `freq_hz` – query frequency in Hz.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::MicCalibration;
+    ///
+    /// let cal = MicCalibration::parse_str("100 0\n10000 4\n")?;
+    /// // 1 kHz is the geometric mean of 100 Hz and 10 kHz.
+    /// assert!((cal.offset_db_at_hz(1000.0) - 2.0).abs() < 1e-9);
+    /// assert_eq!(cal.offset_db_at_hz(1.0), 0.0); // clamped
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn offset_db_at_hz(&self, freq_hz: f64) -> f64 {
         interpolate_log(&self.ln_freqs, &self.offsets_db, freq_hz)
     }
 
-    /// Logarithmisch interpolierte Phasenabweichung in Grad ($^\circ$, Randwerte geklemmt).
+    /// Log-frequency interpolated phase deviation in degrees ($^\circ$, clamped at the edges).
+    ///
+    /// # Arguments
+    /// * `freq_hz` – query frequency in Hz.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::MicCalibration;
+    ///
+    /// let cal = MicCalibration::parse_str("100 0 0\n10000 0 20\n")?;
+    /// assert!((cal.phase_deg_at_hz(1000.0) - 10.0).abs() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn phase_deg_at_hz(&self, freq_hz: f64) -> f64 {
         interpolate_log(&self.ln_freqs, &self.unwrapped_phase_deg, freq_hz)
     }
 
-    /// Kompensiert eine rohe `.frd`-Messkurve durch Subtraktion des Mikrofon-Offsets
+    /// Compensates a raw `.frd` measurement by subtracting the microphone offset
     /// (`spl_true = spl_raw - cal_db`, `phase_true = phase_raw - cal_phase`).
+    ///
+    /// # Arguments
+    /// * `raw` – uncalibrated measured response.
+    ///
+    /// # Returns
+    /// A new [`FrdCurve`] on the same frequency grid.
+    ///
+    /// # Errors
+    /// Propagates curve-construction errors as [`MeasureError`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    /// use filter_design_measure::MicCalibration;
+    ///
+    /// let cal = MicCalibration::parse_str("100 1.0\n1000 1.0\n")?;
+    /// let raw = FrdCurve::new(vec![100.0, 1000.0], vec![90.0, 91.0], None)?;
+    /// let fixed = cal.compensate_frd(&raw)?;
+    /// assert!((fixed.spl_db()[0] - 89.0).abs() < 1e-9);
+    /// assert!((fixed.spl_db()[1] - 90.0).abs() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn compensate_frd(&self, raw: &FrdCurve) -> MeasureResult<FrdCurve> {
         let freqs = raw.freqs_hz().to_vec();
         let spl_db: Vec<f64> = freqs
@@ -326,7 +496,7 @@ mod tests {
         assert!((comp.phase_deg_at_hz(20.0) - 10.0).abs() < 1e-9);
         assert!((comp.phase_deg_at_hz(10_000.0) - (-15.0)).abs() < 1e-9);
 
-        // 2-Spalten-Datei + Fehlerfall.
+        // 2-column file + error case.
         let cal_2 = MicCalibration::parse_str("100 0.5\n1000 -0.5\n").unwrap();
         assert!(!cal_2.has_phase());
         assert!(matches!(

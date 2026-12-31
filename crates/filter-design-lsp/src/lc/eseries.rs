@@ -1,29 +1,29 @@
-//! IEC-60063-Normwertreihen (`E6` bis `E96`) zur Bauteil-Quantisierung realer LC-Filter.
+//! IEC 60063 preferred-number series (`E6` to `E96`) for quantizing components of real LC filters.
 
 use crate::error::{LspError, LspResult};
 
-/// Offizielle IEC-60063-E6-Mantissen (Toleranz $\pm 20\,\%$).
+/// Official IEC 60063 E6 mantissas (tolerance $\pm 20\,\%$).
 const E6_MANTISSAS: [f64; 6] = [1.0, 1.5, 2.2, 3.3, 4.7, 6.8];
 
-/// Offizielle IEC-60063-E12-Mantissen (Toleranz $\pm 10\,\%$).
+/// Official IEC 60063 E12 mantissas (tolerance $\pm 10\,\%$).
 const E12_MANTISSAS: [f64; 12] = [
     1.0, 1.2, 1.5, 1.8, 2.2, 2.7, 3.3, 3.9, 4.7, 5.6, 6.8, 8.2,
 ];
 
-/// Offizielle IEC-60063-E24-Mantissen (Toleranz $\pm 5\,\%$).
+/// Official IEC 60063 E24 mantissas (tolerance $\pm 5\,\%$).
 const E24_MANTISSAS: [f64; 24] = [
     1.0, 1.1, 1.2, 1.3, 1.5, 1.6, 1.8, 2.0, 2.2, 2.4, 2.7, 3.0, 3.3, 3.6, 3.9, 4.3, 4.7, 5.1, 5.6,
     6.2, 6.8, 7.5, 8.2, 9.1,
 ];
 
-/// Offizielle IEC-60063-E48-Mantissen (Toleranz $\pm 2\,\%$).
+/// Official IEC 60063 E48 mantissas (tolerance $\pm 2\,\%$).
 const E48_MANTISSAS: [f64; 48] = [
     1.00, 1.05, 1.10, 1.15, 1.21, 1.27, 1.33, 1.40, 1.47, 1.54, 1.62, 1.69, 1.78, 1.87, 1.96, 2.05,
     2.15, 2.26, 2.37, 2.49, 2.61, 2.74, 2.87, 3.01, 3.16, 3.32, 3.48, 3.65, 3.83, 4.02, 4.22, 4.42,
     4.64, 4.87, 5.11, 5.36, 5.62, 5.90, 6.19, 6.49, 6.81, 7.15, 7.50, 7.87, 8.25, 8.66, 9.09, 9.53,
 ];
 
-/// Offizielle IEC-60063-E96-Mantissen (Toleranz $\pm 1\,\%$).
+/// Official IEC 60063 E96 mantissas (tolerance $\pm 1\,\%$).
 const E96_MANTISSAS: [f64; 96] = [
     1.00, 1.02, 1.05, 1.07, 1.10, 1.13, 1.15, 1.18, 1.21, 1.24, 1.27, 1.30, 1.33, 1.37, 1.40, 1.43,
     1.47, 1.50, 1.54, 1.58, 1.62, 1.65, 1.69, 1.74, 1.78, 1.82, 1.87, 1.91, 1.96, 2.00, 2.05, 2.10,
@@ -33,38 +33,72 @@ const E96_MANTISSAS: [f64; 96] = [
     6.81, 6.98, 7.15, 7.32, 7.50, 7.68, 7.87, 8.06, 8.25, 8.45, 8.66, 8.87, 9.09, 9.31, 9.53, 9.76,
 ];
 
-/// Standardisierte IEC-60063-Bauteilreihe.
+/// Standardized IEC 60063 preferred-number series for component values.
+///
+/// # Examples
+/// ```
+/// use filter_design_lsp::ESeries;
+///
+/// let q = ESeries::E24.quantize(1.04e-6)?;
+/// assert!((q - 1.0e-6).abs() < 1e-18);
+/// assert_eq!(ESeries::E96.mantissas().len(), 96);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ESeries {
-    /// 6 Werte pro Dekade ($\pm 20\,\%$ Toleranz).
+    /// 6 values per decade ($\pm 20\,\%$ tolerance).
     E6,
-    /// 12 Werte pro Dekade ($\pm 10\,\%$ Toleranz).
+    /// 12 values per decade ($\pm 10\,\%$ tolerance).
     E12,
-    /// 24 Werte pro Dekade ($\pm 5\,\%$ Toleranz).
+    /// 24 values per decade ($\pm 5\,\%$ tolerance).
     E24,
-    /// 48 Werte pro Dekade ($\pm 2\,\%$ Toleranz).
+    /// 48 values per decade ($\pm 2\,\%$ tolerance).
     E48,
-    /// 96 Werte pro Dekade ($\pm 1\,\%$ Toleranz).
+    /// 96 values per decade ($\pm 1\,\%$ tolerance).
     E96,
 }
 
-/// Parallelschaltung zweier Kondensatoren derselben E-Reihe ($C_{\text{ges}} = C_1 + C_2$)
-/// zur präziseren Annäherung an einen Zielwert.
+/// Parallel connection of two capacitors from the same E-series
+/// ($C_{\text{tot}} = C_1 + C_2$) for a more precise approximation of a target value.
+///
+/// # Examples
+/// ```
+/// use filter_design_lsp::ESeries;
+///
+/// let pair = ESeries::E12.best_parallel_pair(10.0e-6, 10.0)?;
+/// assert!(pair.c1_farad >= pair.c2_farad);
+/// assert!((pair.c1_farad + pair.c2_farad - pair.total_farad).abs() < 1e-18);
+/// assert!(pair.rel_error < 1e-6);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ParallelCapPair {
-    /// Größerer Kondensatorwert $C_1 \ge C_2$ in Farad (exakter Wert der E-Reihe).
+    /// Larger capacitor value $C_1 \ge C_2$ in farad (exact E-series value).
     pub c1_farad: f64,
-    /// Kleinerer Kondensatorwert $C_2$ in Farad (exakter Wert der E-Reihe).
+    /// Smaller capacitor value $C_2$ in farad (exact E-series value).
     pub c2_farad: f64,
-    /// Exakte Gesamtkapazität $C_1 + C_2$ in Farad.
+    /// Exact total capacitance $C_1 + C_2$ in farad.
     pub total_farad: f64,
-    /// Absoluter relativer Fehler $|C_{\text{ges}} - C_{\text{ziel}}| / C_{\text{ziel}}$.
+    /// Relative error $|C_{\text{tot}} - C_{\text{target}}| / C_{\text{target}}$ (non-negative).
     pub rel_error: f64,
 }
 
 impl ESeries {
-    /// Liefert die normierten Mantissen im Intervall `[1.0, 10.0)`.
+    /// Returns the normalized mantissas in the interval `[1.0, 10.0)`.
+    ///
+    /// # Returns
+    /// A static, ascending slice with 6, 12, 24, 48 or 96 entries depending on the series.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ESeries;
+    ///
+    /// let m = ESeries::E12.mantissas();
+    /// assert_eq!(m.len(), 12);
+    /// assert_eq!(m[0], 1.0);
+    /// assert_eq!(m[11], 8.2);
+    /// ```
     pub fn mantissas(&self) -> &'static [f64] {
         match self {
             Self::E6 => &E6_MANTISSAS,
@@ -75,7 +109,15 @@ impl ESeries {
         }
     }
 
-    /// Nenn-Toleranz der Reihe als relativer Anteil (z. B. `0.05` für $\pm 5\,\%$).
+    /// Nominal tolerance of the series as a relative fraction (e.g. `0.05` for $\pm 5\,\%$).
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ESeries;
+    ///
+    /// assert_eq!(ESeries::E24.nominal_tolerance(), 0.05);
+    /// assert_eq!(ESeries::E96.nominal_tolerance(), 0.01);
+    /// ```
     pub fn nominal_tolerance(&self) -> f64 {
         match self {
             Self::E6 => 0.20,
@@ -86,14 +128,35 @@ impl ESeries {
         }
     }
 
-    /// Rundet einen positiven Bauteilwert geometrisch (im Log-Raum) auf den
-    /// nächstgelegenen Normwert dieser E-Reihe.
+    /// Rounds a positive component value geometrically (in log space) to the nearest standard
+    /// value of this series, across decade boundaries.
+    ///
+    /// # Arguments
+    /// * `value` – the component value to round; must be finite and $> 0$.
+    ///
+    /// # Returns
+    /// The nearest exact E-series value.
+    ///
+    /// # Errors
+    /// [`LspError::InvalidComponentValue`] if `value`
+    /// is not finite or not strictly positive.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ESeries;
+    ///
+    /// assert!((ESeries::E12.quantize(4.6e-3)? - 4.7e-3).abs() < 1e-15);
+    /// // Decade wrap: 9.9 µF → 10 µF.
+    /// assert!((ESeries::E24.quantize(9.9e-6)? - 10.0e-6).abs() < 1e-15);
+    /// assert!(ESeries::E12.quantize(-1.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn quantize(&self, value: f64) -> LspResult<f64> {
         let g_idx = self.nearest_global_index(value)?;
         Ok(self.value_at_global_index(g_idx))
     }
 
-    /// Liefert den globalen Gitterindex des nächstgelegenen E-Reihen-Werts zu `value`.
+    /// Returns the global grid index of the E-series value nearest to `value`.
     fn nearest_global_index(&self, value: f64) -> LspResult<i32> {
         if !value.is_finite() || value <= 0.0 {
             return Err(LspError::InvalidComponentValue {
@@ -108,7 +171,7 @@ impl ESeries {
         let base = 10.0_f64.powi(exp10);
         let ln_norm = (value / base).ln();
 
-        // Startkandidat ist 1.0 der nächsten Dekade (Mantisse 10.0).
+        // The starting candidate is 1.0 of the next decade (mantissa 10.0).
         let mut best_g = (exp10 + 1) * m_len;
         let mut best_dist = (ln_norm - 10.0_f64.ln()).abs();
 
@@ -123,7 +186,7 @@ impl ESeries {
         Ok(best_g)
     }
 
-    /// Berechnet den exakten Normwert zum globalen Gitterindex `g_idx` (dekadenübergreifend).
+    /// Computes the exact standard value for the global grid index `g_idx` (across decades).
     fn value_at_global_index(&self, g_idx: i32) -> f64 {
         let mantissas = self.mantissas();
         let m_len = mantissas.len() as i32;
@@ -132,8 +195,31 @@ impl ESeries {
         mantissas[m_idx] * 10.0_f64.powi(exp10)
     }
 
-    /// Liefert die sortierten Nachbarwerte rund um den nächstgelegenen Normwert zu `value`
-    /// (insgesamt `2 * radius + 1` Einträge inklusive Dekadenübergängen).
+    /// Returns the sorted neighbouring standard values around the one nearest to `value`
+    /// (`2 * radius + 1` entries in total, including decade transitions).
+    ///
+    /// # Arguments
+    /// * `value` – the reference component value; must be finite and $> 0$.
+    /// * `radius` – number of series values to include on each side of the nearest one.
+    ///
+    /// # Returns
+    /// An ascending vector centred on the nearest standard value.
+    ///
+    /// # Errors
+    /// [`LspError::InvalidComponentValue`] if `value`
+    /// is not finite or not strictly positive.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ESeries;
+    ///
+    /// let nb = ESeries::E12.neighbors(10.0e-6, 2)?;
+    /// assert_eq!(nb.len(), 5);
+    /// assert!((nb[0] - 6.8e-6).abs() < 1e-15);
+    /// assert!((nb[2] - 10.0e-6).abs() < 1e-15);
+    /// assert!((nb[4] - 15.0e-6).abs() < 1e-15);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn neighbors(&self, value: f64, radius: usize) -> LspResult<Vec<f64>> {
         let center = self.nearest_global_index(value)?;
         let r = i32::try_from(radius).unwrap_or(i32::MAX / 4);
@@ -147,8 +233,32 @@ impl ESeries {
         Ok(out)
     }
 
-    /// Sucht die besten parallelen E-Reihen-Kondensatorpaare ($C_1 \parallel C_2$, $C_1 \ge C_2$)
-    /// zur Approximation von `target` mit höchstens `max_ratio` für $C_1 / C_2$.
+    /// Searches the best parallel E-series capacitor pairs ($C_1 \parallel C_2$, $C_1 \ge C_2$)
+    /// approximating `target`, with a ratio $C_1 / C_2$ of at most `max_ratio`.
+    ///
+    /// # Arguments
+    /// * `target` – desired total capacitance in farad; must be finite and $> 0$.
+    /// * `max_candidates` – maximum number of pairs to return; must be $\ge 1$.
+    /// * `max_ratio` – maximum allowed $C_1 / C_2$; must be finite and $\ge 1$.
+    ///
+    /// # Returns
+    /// Up to `max_candidates` pairs sorted by ascending relative error (ties broken by the
+    /// smaller ratio), with duplicate totals removed.
+    ///
+    /// # Errors
+    /// [`LspError::InvalidComponentValue`] if `target`,
+    /// `max_ratio` or `max_candidates` is out of range.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ESeries;
+    ///
+    /// let pairs = ESeries::E12.parallel_pair_candidates(10.0e-6, 3, 10.0)?;
+    /// assert!(!pairs.is_empty() && pairs.len() <= 3);
+    /// assert!(pairs.windows(2).all(|w| w[0].rel_error <= w[1].rel_error));
+    /// assert!(ESeries::E12.parallel_pair_candidates(10.0e-6, 0, 10.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn parallel_pair_candidates(
         &self,
         target: f64,
@@ -224,7 +334,29 @@ impl ESeries {
         Ok(deduped)
     }
 
-    /// Liefert das beste parallele E-Reihen-Kondensatorpaar ($C_1 \parallel C_2$) für `target`.
+    /// Returns the best parallel E-series capacitor pair ($C_1 \parallel C_2$) for `target`.
+    ///
+    /// # Arguments
+    /// * `target` – desired total capacitance in farad; must be finite and $> 0$.
+    /// * `max_ratio` – maximum allowed $C_1 / C_2$; must be finite and $\ge 1$.
+    ///
+    /// # Returns
+    /// The pair with the smallest relative error.
+    ///
+    /// # Errors
+    /// [`LspError::InvalidComponentValue`] for invalid
+    /// arguments, or [`LspError::SynthesisFailed`] if no
+    /// pair could be found.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ESeries;
+    ///
+    /// let pair = ESeries::E12.best_parallel_pair(10.0e-6, 10.0)?;
+    /// assert!(pair.c1_farad / pair.c2_farad <= 10.0 + 1e-12);
+    /// assert!(ESeries::E12.best_parallel_pair(-1.0, 10.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn best_parallel_pair(&self, target: f64, max_ratio: f64) -> LspResult<ParallelCapPair> {
         let mut cands = self.parallel_pair_candidates(target, 1, max_ratio)?;
         cands.pop().ok_or_else(|| {
@@ -260,11 +392,11 @@ mod tests {
                 }
             }
 
-            // Dekadenübergang: 9.9 uF -> 10.0 uF
+            // Decade transition: 9.9 uF -> 10.0 uF
             assert_relative_eq!(series.quantize(9.9e-6).unwrap(), 10.0e-6, max_relative = 1e-12);
         }
 
-        // Maximaler relativer Rundungsfehler für E12 <= ~11 %, E96 <= ~1.3 %.
+        // Maximum relative rounding error for E12 <= ~11 %, E96 <= ~1.3 %.
         for i in 0..200 {
             let v = 1e-6 * 100.0_f64.powf(i as f64 / 199.0);
             let q12 = ESeries::E12.quantize(v).unwrap();

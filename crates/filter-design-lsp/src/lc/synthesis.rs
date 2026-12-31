@@ -1,12 +1,17 @@
-//! Normierte passive LC-Abzweigsynthese ($R_{\text{ref}} = 1\,\Omega, \Omega_c = 1\,\text{rad/s}$).
+//! Normalized passive LC ladder synthesis ($R_{\text{ref}} = 1\,\Omega$,
+//! $\Omega_c = 1\,\text{rad/s}$).
 //!
-//! Unterstützt sowohl:
-//! * **Einseitig abgeschlossene Spannungsquellen-Filter** (`VoltageSource`, $R_S = 0$) über
-//!   Port-2-Kurzschluss-Reaktanzsynthese $Z_2(s) = O(s) / E(s)$, als auch
-//! * **Beidseitig abgeschlossene Filter** (`DoublyTerminated`, $R_S, R_L > 0$) über
-//!   geschlossene $g_k$-Formeln (Butterworth, Chebyshev I) sowie allgemeine
-//!   **Darlington- & Fujisawa-Zero-Shifting-Synthese** (Bessel, Linkwitz-Riley,
-//!   Chebyshev II, ungeradzahlige Elliptische/Cauer-Filter und ungleiche $R_L / R_S$).
+//! Supports both:
+//!
+//! * **singly terminated voltage-source filters** ([`TerminationSpec::VoltageSource`],
+//!   $R_S = 0$) via port-2 short-circuit reactance synthesis $Z_2(s) = O(s) / E(s)$, and
+//! * **doubly terminated filters** ([`TerminationSpec::DoublyTerminated`], $R_S, R_L > 0$) via
+//!   closed-form $g_k$ formulas (Butterworth, Chebyshev I) and general
+//!   **Darlington and Fujisawa zero-shifting synthesis** (Bessel, Linkwitz-Riley,
+//!   Chebyshev II, odd-order elliptic/Cauer filters and unequal $R_L / R_S$).
+//!
+//! The output of the synthesis functions is a list of [`NormLadderStage`]s that can be scaled
+//! to real component values with [`crate::lc::scaling::scale_normalized_ladder`].
 
 use core::f64::consts::{LN_10, PI};
 use num_complex::Complex64;
@@ -19,61 +24,111 @@ use crate::math::elliptic_fn::{ellipk, jacobi_elliptic};
 use crate::math::poly::Poly;
 use crate::prototypes::{FilterFamily, elliptic_selectivity_k, prototype_zpk};
 
-/// Maximal unterstützte Ordnung für die passive LC-Netzwerksynthese.
+/// Maximum filter order supported by the passive LC network synthesis.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design_lsp::lc::MAX_LC_ORDER;
+///
+/// assert_eq!(MAX_LC_ORDER, 12);
+/// ```
 pub const MAX_LC_ORDER: usize = 12;
 
-/// Modus zur Behandlung geradzahliger Chebyshev-II- und Cauer-(Elliptic-)Prototypen.
+/// Mode for handling even-order Chebyshev II and Cauer (elliptic) prototypes.
+///
+/// Even-order prototypes of these families have a non-zero transmission at infinity
+/// ($H(\infty) \neq 0$) and therefore cannot be realized as a doubly terminated ladder without
+/// a transformer. The Möbius transformations of type B and C remove this limitation.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvenOrderPrototypeMode {
-    /// Unveränderter Standard-Prototyp (Typ A); besitzt bei gerader Ordnung $H(\infty) \neq 0$.
+    /// Unmodified standard prototype (type A); for even order it has $H(\infty) \neq 0$.
     ExactTypeA,
-    /// Wählt für beidseitig abgeschlossene geradzahlige Filter automatisch die übertragerlose
-    /// Realisierung: `TypeB` für Chebyshev II, `TypeC` für Elliptic mit $R_S = R_L$, sonst `TypeB`.
+    /// Automatically selects the transformerless realization for doubly terminated even-order
+    /// filters: `TypeB` for Chebyshev II, `TypeC` for elliptic with $R_S = R_L$, otherwise
+    /// `TypeB`. Odd orders and other families keep the unmodified prototype.
     AutoTransformerless,
-    /// Möbius-Transformation Typ B: bildet die höchste endliche Übertragungsnullstelle
-    /// $\omega_{z,m}$ nach $\infty$ ab ($\Omega = 0 \mapsto 0$, $\Omega = 1 \mapsto 1$, $H(\infty) = 0$).
+    /// Möbius transformation type B: maps the highest finite transmission zero
+    /// $\omega_{z,m}$ to $\infty$ ($\Omega = 0 \mapsto 0$, $\Omega = 1 \mapsto 1$,
+    /// $H(\infty) = 0$).
     TypeB,
-    /// Möbius-Transformation Typ C (nur geradzahlige Elliptic-Filter): bildet zusätzlich die
-    /// niedrigste positive Reflexionsnullstelle $\omega_0$ nach $0$ ab ($|H(0)| = 1$, $H(\infty) = 0$,
-    /// somit exakt $R_S = R_L$ ohne Übertrager).
+    /// Möbius transformation type C (even-order elliptic filters only): additionally maps the
+    /// lowest positive reflection zero $\omega_0$ to $0$ ($|H(0)| = 1$, $H(\infty) = 0$, hence
+    /// exactly $R_S = R_L$ without a transformer).
     TypeC,
 }
 
-/// Normierter passiver Zweipol ($R_{\text{ref}} = 1\,\Omega, \Omega_c = 1\,\text{rad/s}$).
+/// Normalized passive two-terminal branch ($R_{\text{ref}} = 1\,\Omega$,
+/// $\Omega_c = 1\,\text{rad/s}$).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum NormBranch {
-    /// Einzelne Induktivität $g_L$.
+    /// Single inductor $g_L$.
     Inductor(f64),
-    /// Einzelne Kapazität $g_C$.
+    /// Single capacitor $g_C$.
     Capacitor(f64),
-    /// Serienschwingkreis ($L_t + C_t$), typischerweise als Querzweig-Sperrkreis (Trap).
+    /// Series resonant circuit ($L_t + C_t$), typically used as a shunt-arm trap.
     SeriesLc {
-        /// Normierte Induktivität $L_t$.
+        /// Normalized inductance $L_t$.
         l: f64,
-        /// Normierte Kapazität $C_t$.
+        /// Normalized capacitance $C_t$.
         c: f64,
     },
-    /// Parallelschwingkreis ($L_t \parallel C_t$), typischerweise als Längszweig-Sperrkreis.
+    /// Parallel resonant circuit ($L_t \parallel C_t$), typically used as a series-arm trap.
     ParallelLc {
-        /// Normierte Induktivität $L_t$.
+        /// Normalized inductance $L_t$.
         l: f64,
-        /// Normierte Kapazität $C_t$.
+        /// Normalized capacitance $C_t$.
         c: f64,
     },
 }
 
-/// Einzelne Stufe eines normierten LC-Prototyp-Leiternetzwerks (in Reihenfolge Quelle → Last).
+/// A single stage of a normalized LC prototype ladder network (ordered source → load).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NormLadderStage {
-    /// Einbaulage (Serie oder Shunt gegen Masse).
+    /// Placement (series or shunt to ground).
     pub placement: StagePlacement,
-    /// Normiertes Bauteil bzw. Schwingkreis.
+    /// Normalized component or resonant circuit.
     pub branch: NormBranch,
 }
 
-/// Berechnet die (ggf. per Typ-B-/Typ-C-Möbius-Transformation umgeformte) normierte
-/// Tiefpass-Übertragungsfunktion [`AnalogZpk`] als exakte analytische Referenz.
+/// Computes the normalized low-pass transfer function [`AnalogZpk`] (optionally reshaped by
+/// the type B / type C Möbius transformation) as an exact analytical reference.
+///
+/// # Arguments
+///
+/// * `family` - Filter family of the prototype.
+/// * `order` - Filter order, `1..=`[`MAX_LC_ORDER`].
+/// * `mode` - Transformation mode. For [`EvenOrderPrototypeMode::AutoTransformerless`] the
+///   transformation is applied only to even-order Chebyshev II (type B) and elliptic (type C)
+///   prototypes.
+///
+/// # Returns
+///
+/// The (possibly transformed) zeros, poles and gain.
+///
+/// # Errors
+///
+/// Returns an error if `order` is `0` or exceeds [`MAX_LC_ORDER`], if the prototype cannot be
+/// built, or if an explicit type B/C transformation is requested for an unsupported family or an
+/// odd order.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design_lsp::lc::{transformed_prototype_zpk, EvenOrderPrototypeMode};
+/// use filter_design_lsp::prototypes::FilterFamily;
+///
+/// let family = FilterFamily::Chebyshev2 { stopband_atten_db: 40.0 };
+/// let type_a = transformed_prototype_zpk(family, 4, EvenOrderPrototypeMode::ExactTypeA)?;
+/// let type_b = transformed_prototype_zpk(family, 4, EvenOrderPrototypeMode::TypeB)?;
+/// // Type B maps the highest finite zero pair to infinity, so H(∞) = 0.
+/// assert_eq!(type_a.zeros().len(), 4);
+/// assert_eq!(type_b.zeros().len(), 2);
+/// assert_eq!(type_b.poles().len(), 4);
+/// assert!(transformed_prototype_zpk(family, 0, EvenOrderPrototypeMode::TypeB).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn transformed_prototype_zpk(
     family: FilterFamily,
     order: usize,
@@ -113,7 +168,8 @@ pub fn transformed_prototype_zpk(
     }
 }
 
-/// Ergebnis der Typ-B-/Typ-C-Transformation inkl. analytisch transformierter Reflexions-Nullstellen.
+/// Result of the type B / type C transformation including analytically transformed reflection
+/// zeros.
 struct TransformedPrototypeInfo {
     effective_mode: EvenOrderPrototypeMode,
     transformed_refl_zeros: Option<Vec<f64>>,
@@ -170,7 +226,7 @@ fn transform_prototype_internal(
     };
     let w_inf_sq = w_inf * w_inf;
 
-    // Optional: bei Elliptic die analytischen Durchlassbereichs-Reflexionsnullstellen bestimmen.
+    // Optional: for elliptic filters, determine the analytic passband reflection zeros.
     let (ellip_refl_zeros, w0, dc_gain) = match family {
         FilterFamily::Elliptic {
             ripple_db,
@@ -198,7 +254,7 @@ fn transform_prototype_internal(
     let w0_sq = w0 * w0;
     let alpha = (w_inf_sq - 1.0) / (1.0 - w0_sq);
 
-    // Pole abbilden: s_hat^2 = alpha * (s^2 + w0^2) / (w_inf^2 + s^2), LHP-Wurzel wählen.
+    // Map poles: s_hat^2 = alpha * (s^2 + w0^2) / (w_inf^2 + s^2), choosing the LHP root.
     let mut new_poles = Vec::with_capacity(order);
     let mut prod_poles_sq = 1.0_f64;
     for &p in proto.poles() {
@@ -222,7 +278,7 @@ fn transform_prototype_internal(
         }
     }
 
-    // Verbleibende (order/2 - 1) endliche Nullstellenpaare abbilden.
+    // Map the remaining (order/2 - 1) finite zero pairs.
     let mut new_zeros = Vec::with_capacity(2 * (wzs.len() - 1));
     let mut prod_zeros_sq = 1.0_f64;
     for &wz in &wzs[..wzs.len() - 1] {
@@ -271,11 +327,53 @@ fn transform_prototype_internal(
     ))
 }
 
-/// Synthetisiert eine normierte passive Tiefpass-Abzweigschaltung für beliebige
-/// [`FilterFamily`], Ordnung `order`, [`TerminationSpec`] und [`LcTopology`]
-/// (verwendet [`EvenOrderPrototypeMode::AutoTransformerless`]).
+/// Synthesizes a normalized passive low-pass ladder for an arbitrary [`FilterFamily`], order
+/// `order`, [`TerminationSpec`] and [`LcTopology`] (uses
+/// [`EvenOrderPrototypeMode::AutoTransformerless`]).
 ///
-/// Die zurückgegebenen Stufen sind von der **Quelle (Port 1) zur Last (Port 2)** geordnet.
+/// The returned stages are ordered from the **source (port 1) to the load (port 2)**.
+///
+/// # Arguments
+///
+/// * `family` - Filter family of the prototype.
+/// * `order` - Filter order, `1..=`[`MAX_LC_ORDER`].
+/// * `termination` - Source/load termination; the normalization uses $R_{\text{ref}} = 1\,\Omega$
+///   regardless of the absolute resistances (only their ratio matters).
+/// * `topology` - Start topology; a voltage source requires [`LcTopology::TSeriesFirst`].
+///
+/// # Returns
+///
+/// The normalized ladder stages.
+///
+/// # Errors
+///
+/// Returns an error if the order is `0` or too high, the termination is invalid, the topology is
+/// incompatible with the termination, the combination is not realizable without a transformer
+/// or violates passivity, or the synthesis yields negative element values.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design_lsp::lc::{
+///     synthesize_normalized_lowpass, LcTopology, NormBranch, StagePlacement, TerminationSpec,
+/// };
+/// use filter_design_lsp::prototypes::FilterFamily;
+///
+/// // Butterworth, doubly terminated with R_S = R_L: g = [1, 2, 1] (Pi start).
+/// let stages = synthesize_normalized_lowpass(
+///     FilterFamily::Butterworth,
+///     3,
+///     TerminationSpec::DoublyTerminated { source_ohm: 50.0, load_ohm: 50.0 },
+///     LcTopology::PiShuntFirst,
+/// )?;
+/// assert_eq!(stages.len(), 3);
+/// assert_eq!(stages[0].placement, StagePlacement::Shunt);
+/// match stages[1].branch {
+///     NormBranch::Inductor(l) => assert!((l - 2.0).abs() < 1e-9),
+///     other => panic!("unexpected branch {other:?}"),
+/// }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn synthesize_normalized_lowpass(
     family: FilterFamily,
     order: usize,
@@ -291,8 +389,54 @@ pub fn synthesize_normalized_lowpass(
     )
 }
 
-/// Synthetisiert eine normierte passive Tiefpass-Abzweigschaltung mit expliziter Wahl des
-/// [`EvenOrderPrototypeMode`] (z. B. übertragerlose Cauer-/Chebyshev-II-Synthese Typ B/C).
+/// Synthesizes a normalized passive low-pass ladder with an explicit choice of
+/// [`EvenOrderPrototypeMode`] (e.g. transformerless Cauer / Chebyshev II synthesis of type B/C).
+///
+/// See [`synthesize_normalized_lowpass`] for the meaning of the arguments and the ordering of
+/// the result.
+///
+/// # Arguments
+///
+/// * `family` - Filter family of the prototype.
+/// * `order` - Filter order, `1..=`[`MAX_LC_ORDER`].
+/// * `termination` - Source/load termination.
+/// * `topology` - Start topology.
+/// * `mode` - Even-order prototype handling.
+///
+/// # Returns
+///
+/// The normalized ladder stages ordered from source to load.
+///
+/// # Errors
+///
+/// Same as [`synthesize_normalized_lowpass`]; additionally, an explicit type B/C `mode` fails for
+/// unsupported families or odd orders, and a doubly terminated even-order Chebyshev II or
+/// elliptic filter fails with [`EvenOrderPrototypeMode::ExactTypeA`].
+///
+/// # Examples
+///
+/// ```
+/// use filter_design_lsp::lc::{
+///     synthesize_normalized_lowpass_with_mode, EvenOrderPrototypeMode, LcTopology,
+///     TerminationSpec,
+/// };
+/// use filter_design_lsp::prototypes::FilterFamily;
+///
+/// let family = FilterFamily::Chebyshev2 { stopband_atten_db: 40.0 };
+/// let term = TerminationSpec::DoublyTerminated { source_ohm: 1.0, load_ohm: 1.0 };
+///
+/// // Type A has H(∞) != 0 for even order and needs a transformer.
+/// assert!(synthesize_normalized_lowpass_with_mode(
+///     family, 4, term, LcTopology::TSeriesFirst, EvenOrderPrototypeMode::ExactTypeA,
+/// ).is_err());
+///
+/// // Type B is transformerless.
+/// let stages = synthesize_normalized_lowpass_with_mode(
+///     family, 4, term, LcTopology::TSeriesFirst, EvenOrderPrototypeMode::TypeB,
+/// )?;
+/// assert!(!stages.is_empty());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn synthesize_normalized_lowpass_with_mode(
     family: FilterFamily,
     order: usize,
@@ -375,7 +519,7 @@ pub fn synthesize_normalized_lowpass_with_mode(
                     "VoltageSource (R_s = 0) erfordert LcTopology::TSeriesFirst".into(),
                 ));
             }
-            // Blick von der Last (Port 2) in den quellseitig kurzgeschlossenen Zweipol: Z2(s) = O(s) / E(s).
+            // Looking from the load (port 2) into the one-port with the source side shorted: Z2(s) = O(s) / E(s).
             let (e_poly, o_poly) = d_poly.even_odd_parts();
             let mut stages = extract_foster_zero_shifted_ladder(&o_poly, &e_poly, &wzs)?;
             stages.reverse();
@@ -423,12 +567,12 @@ fn synthesize_doubly_terminated(
     let r_l = load_ohm / source_ohm;
     let s21_dc_sq = 4.0 * r_l / ((1.0 + r_l) * (1.0 + r_l));
 
-    // Schneller geschlossener Pfad für beidseitig angepasste Butterworth-Filter (r_L == 1).
+    // Fast closed-form path for doubly matched Butterworth filters (r_L == 1).
     if matches!(family, FilterFamily::Butterworth) && (r_l - 1.0).abs() <= 1e-11 {
         return Ok(closed_form_butterworth(order, topology));
     }
 
-    // Passivitätsprüfung und geschlossener Zverev-Pfad für Chebyshev Typ I.
+    // Passivity check and closed-form Zverev path for Chebyshev type I.
     if let FilterFamily::Chebyshev1 { ripple_db } = family {
         let eps_sq = (0.1 * ripple_db * LN_10).exp_m1();
         if order.is_multiple_of(2) && s21_dc_sq > 1.0 / (1.0 + eps_sq) + 1e-10 {
@@ -448,7 +592,7 @@ fn synthesize_doubly_terminated(
         }
     }
 
-    // Passivitätsprüfung für geradzahlige Elliptic-Filter vom Typ B.
+    // Passivity check for even-order type B elliptic filters.
     if info.effective_mode == EvenOrderPrototypeMode::TypeB
         && let FilterFamily::Elliptic { ripple_db, .. } = family
     {
@@ -460,8 +604,8 @@ fn synthesize_doubly_terminated(
         }
     }
 
-    // Allgemeiner Darlington-Ansatz über den Eingangsreflexionsfaktor rho(s) = N_rho(s) / D(s)
-    // mit unabhängiger Vorzeichenwahl für rho(∞) (Topologie) und rho(0) = (r_L - 1)/(r_L + 1).
+    // General Darlington approach via the input reflection coefficient rho(s) = N_rho(s) / D(s)
+    // with independent sign choice for rho(∞) (topology) and rho(0) = (r_L - 1)/(r_L + 1).
     let n_rho = build_reflection_numerator(
         family, order, r_l, s21_dc_sq, topology, d_poly, wzs, info,
     )?;
@@ -553,7 +697,7 @@ fn build_reflection_numerator(
     };
     let equal_loads = (r_l - 1.0).abs() <= 1e-11;
 
-    // Exakte analytische Reflexions-Nullstellen für geradzahlige Elliptic-Filter vom Typ B / Typ C.
+    // Exact analytic reflection zeros for even-order type B / type C elliptic filters.
     if let FilterFamily::Elliptic { ripple_db, .. } = family
         && let Some(ref mapped_rzs) = info.transformed_refl_zeros
     {
@@ -583,8 +727,8 @@ fn build_reflection_numerator(
         }
     }
 
-    // Exakte analytische Reflexions-Nullstellen für ungeradzahliges angepasstes Elliptic-Filter
-    // vermeiden numerische Verluste durch doppelte Wurzeln auf den Durchlass-Maxima.
+    // Exact analytic reflection zeros for odd-order matched elliptic filters
+    // avoid numerical losses due to double roots at the passband maxima.
     if !order.is_multiple_of(2)
         && equal_loads
         && let FilterFamily::Elliptic {
@@ -638,8 +782,8 @@ fn build_reflection_numerator(
     }
     let lead_mag = g_lead.abs().sqrt();
 
-    // Wenn R_S == R_L und alle niedrigeren Terme verschwinden (Butterworth, Chebyshev II),
-    // liegen alle N Reflexions-Nullstellen exakt im Ursprung s = 0.
+    // If R_S == R_L and all lower-order terms vanish (Butterworth, Chebyshev II),
+    // all N reflection zeros lie exactly at the origin s = 0.
     let lower_zero = equal_loads
         && g_coeffs[..order]
             .iter()
@@ -665,21 +809,21 @@ fn build_reflection_numerator(
         return Ok(lhp_poly.scale(desired_lead_sign));
     }
 
-    // Für R_L != R_S muss Z_1(0) = (1 + N_rho(0)) / (1 - N_rho(0)) == r_L gelten,
-    // also sign(N_rho(0)) == sign(r_L - 1), während sign(lead(N_rho)) durch die Topologie festgelegt ist.
+    // For R_L != R_S, Z_1(0) = (1 + N_rho(0)) / (1 - N_rho(0)) == r_L must hold,
+    // hence sign(N_rho(0)) == sign(r_L - 1), while sign(lead(N_rho)) is fixed by the topology.
     let desired_dc_sign = if r_l > 1.0 { 1.0 } else { -1.0 };
     if desired_lead_sign * desired_dc_sign > 0.0 {
         return Ok(lhp_poly.scale(desired_lead_sign));
     }
 
     if !order.is_multiple_of(2) {
-        // Bei ungerader Ordnung kehrt N_rho(-s) das Vorzeichen des Leitkoeffizienten s^N um,
-        // lässt den DC-Term N_rho(0) jedoch unverändert (entspricht dem portgespiegelten Dualnetzwerk).
+        // For odd order, N_rho(-s) flips the sign of the leading coefficient s^N while leaving
+        // the DC term N_rho(0) unchanged (corresponds to the port-mirrored dual network).
         return Ok(negate_odd_coeffs(&lhp_poly).scale(desired_dc_sign));
     }
 
-    // Bei gerader Ordnung erfordert ein Vorzeichenwechsel zwischen s = 0 und s -> +∞ zwingend
-    // mindestens eine reelle Nullstelle von N_rho(s), die in die rechte Halbebene gespiegelt werden kann.
+    // For even order, a sign change between s = 0 and s -> +∞ necessarily requires at
+    // least one real zero of N_rho(s) that can be mirrored into the right half-plane.
     if let Some(real_idx) = rho_roots
         .iter()
         .position(|r| r.re < -1e-12 && r.im.abs() <= 1e-10 * r.re.abs())
@@ -699,8 +843,8 @@ fn build_reflection_numerator(
     )))
 }
 
-/// Fujisawa-Zero-Shifting + Cauer-Kettenbruchsynthese aus einer Reaktanzfunktion
-/// $Z(s) = \text{num}(s) / \text{den}(s)$ und den positiven Übertragungsnullstellen `wzs`.
+/// Fujisawa zero-shifting plus Cauer continued-fraction synthesis from a reactance function
+/// $Z(s) = \text{num}(s) / \text{den}(s)$ and the positive transmission zeros `wzs`.
 fn extract_foster_zero_shifted_ladder(
     num_init: &Poly,
     den_init: &Poly,
@@ -998,7 +1142,7 @@ mod tests {
             }
         }
 
-        // 2. Geradzahliges Elliptic (N = 4, 6), Typ C, übertragerlos R_S = R_L = 50 Ohm.
+        // 2. Even-order elliptic (N = 4, 6), type C, transformerless R_S = R_L = 50 Ohm.
         for order in [4usize, 6] {
             let fam = FilterFamily::Elliptic {
                 ripple_db: 0.5,
@@ -1062,7 +1206,7 @@ mod tests {
             }
         }
 
-        // 4. Explizites ExactTypeA wird für geradzahlige DT-Cauer weiterhin abgelehnt.
+        // 4. Explicit ExactTypeA is still rejected for even-order DT-Cauer.
         assert!(
             LcFilter::design_with_even_mode(
                 fam_e4,

@@ -1,9 +1,9 @@
-//! Frequenztransformationen im $s$-Bereich (`LP`, `HP`, `BP`, `BS`) sowie
-//! Allpass-Phasenkorrekturglieder 1. und 2. Ordnung.
+//! Frequency transformations in the $s$-domain (`LP`, `HP`, `BP`, `BS`) as well as
+//! first- and second-order all-pass phase-correction sections.
 //!
-//! Sämtliche Transformationen arbeiten exakt auf der [`AnalogZpk`]-Darstellung
-//! (einschließlich endlicher Sperrbereichs-Nullstellen bei Chebyshev II und Elliptisch)
-//! und erhalten die exakte konjugiert-komplexe Pol-/Nullstellensymmetrie.
+//! All transformations operate exactly on the [`AnalogZpk`] representation
+//! (including finite stopband zeros of Chebyshev II and elliptic filters)
+//! and preserve the exact complex-conjugate pole/zero symmetry.
 
 use core::f64::consts::TAU;
 use num_complex::Complex64;
@@ -14,39 +14,64 @@ use crate::prelude::*;
 use crate::prototypes::{FilterFamily, prototype_zpk};
 use crate::zpk::AnalogZpk;
 
-/// Ziel-Frequenzband und Eckfrequenzen in $\text{Hz}$.
+/// Target frequency band and corner frequencies in $\text{Hz}$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::FilterBand;
+///
+/// let band = FilterBand::Bandpass { low_hz: 100.0, high_hz: 400.0 };
+/// assert_eq!(band, FilterBand::Bandpass { low_hz: 100.0, high_hz: 400.0 });
+/// assert_ne!(band, FilterBand::Lowpass { cutoff_hz: 100.0 });
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FilterBand {
-    /// Tiefpass: lässt Frequenzen unterhalb `cutoff_hz` passieren.
+    /// Lowpass: passes frequencies below `cutoff_hz`.
     Lowpass {
-        /// Grenzfrequenz in $\text{Hz}$ ($> 0$).
+        /// Cutoff frequency in $\text{Hz}$ ($> 0$).
         cutoff_hz: f64,
     },
-    /// Hochpass: lässt Frequenzen oberhalb `cutoff_hz` passieren.
+    /// Highpass: passes frequencies above `cutoff_hz`.
     Highpass {
-        /// Grenzfrequenz in $\text{Hz}$ ($> 0$).
+        /// Cutoff frequency in $\text{Hz}$ ($> 0$).
         cutoff_hz: f64,
     },
-    /// Bandpass: lässt Frequenzen im Intervall `[low_hz, high_hz]` passieren.
+    /// Bandpass: passes frequencies in the interval `[low_hz, high_hz]`.
     Bandpass {
-        /// Untere Grenzfrequenz in $\text{Hz}$ ($> 0$).
+        /// Lower cutoff frequency in $\text{Hz}$ ($> 0$).
         low_hz: f64,
-        /// Obere Grenzfrequenz in $\text{Hz}$ ($> \text{low\_hz}$).
+        /// Upper cutoff frequency in $\text{Hz}$ ($> \text{low\_hz}$).
         high_hz: f64,
     },
-    /// Bandsperre (Notch): unterdrückt Frequenzen im Intervall `[low_hz, high_hz]`.
+    /// Bandstop (notch): rejects frequencies in the interval `[low_hz, high_hz]`.
     Bandstop {
-        /// Untere Grenzfrequenz in $\text{Hz}$ ($> 0$).
+        /// Lower cutoff frequency in $\text{Hz}$ ($> 0$).
         low_hz: f64,
-        /// Obere Grenzfrequenz in $\text{Hz}$ ($> \text{low\_hz}$).
+        /// Upper cutoff frequency in $\text{Hz}$ ($> \text{low\_hz}$).
         high_hz: f64,
     },
 }
 
-/// Transformiert einen normierten Tiefpass-Prototyp in einen Tiefpass mit
-/// Grenz-Kreisfrequenz `wc_rad_s` ($S = s / \omega_c$).
+/// Transforms a normalised lowpass prototype into a lowpass with
+/// cutoff angular frequency `wc_rad_s` ($S = s / \omega_c$).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{buttap, lp2lp_zpk};
+/// use std::f64::consts::TAU;
+///
+/// let wc = TAU * 1_000.0;
+/// let lp = lp2lp_zpk(&buttap(2)?, wc)?;
+/// assert!((lp.magnitude_omega(0.0) - 1.0).abs() < 1e-12);
+/// // -3 dB at the new cutoff
+/// assert!((lp.magnitude_omega(wc) - 0.5_f64.sqrt()).abs() < 1e-9);
+/// assert!(lp2lp_zpk(&buttap(2)?, -1.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn lp2lp_zpk(proto: &AnalogZpk, wc_rad_s: f64) -> FilterResult<AnalogZpk> {
     validate_omega(wc_rad_s)?;
     if proto.zeros().len() > proto.poles().len() {
@@ -64,8 +89,22 @@ pub fn lp2lp_zpk(proto: &AnalogZpk, wc_rad_s: f64) -> FilterResult<AnalogZpk> {
     AnalogZpk::new(zeros, poles, gain)
 }
 
-/// Transformiert einen normierten Tiefpass-Prototyp in einen Hochpass mit
-/// Grenz-Kreisfrequenz `wc_rad_s` ($S = \omega_c / s$).
+/// Transforms a normalised lowpass prototype into a highpass with
+/// cutoff angular frequency `wc_rad_s` ($S = \omega_c / s$).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{buttap, lp2hp_zpk};
+/// use std::f64::consts::TAU;
+///
+/// let wc = TAU * 1_000.0;
+/// let hp = lp2hp_zpk(&buttap(2)?, wc)?;
+/// assert!(hp.magnitude_omega(wc * 1e-3) < 1e-5);
+/// assert!((hp.magnitude_omega(wc) - 0.5_f64.sqrt()).abs() < 1e-9);
+/// assert!((hp.magnitude_omega(wc * 1e3) - 1.0).abs() < 1e-5);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn lp2hp_zpk(proto: &AnalogZpk, wc_rad_s: f64) -> FilterResult<AnalogZpk> {
     validate_omega(wc_rad_s)?;
     if proto.zeros().len() > proto.poles().len() {
@@ -99,11 +138,25 @@ pub fn lp2hp_zpk(proto: &AnalogZpk, wc_rad_s: f64) -> FilterResult<AnalogZpk> {
     AnalogZpk::new(zeros, poles, gain)
 }
 
-/// Transformiert einen normierten Tiefpass-Prototyp in einen Bandpass mit
-/// geometrischer Mitten-Kreisfrequenz `w0_rad_s` und Bandbreite `bw_rad_s`
+/// Transforms a normalised lowpass prototype into a bandpass with
+/// geometric centre angular frequency `w0_rad_s` and bandwidth `bw_rad_s`
 /// ($S = (s^2 + \omega_0^2) / (B s)$).
 ///
-/// Die Filterordnung verdoppelt sich von $N$ auf $2N$.
+/// The filter order doubles from $N$ to $2N$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{buttap, lp2bp_zpk};
+/// use std::f64::consts::TAU;
+///
+/// let (w0, bw) = (TAU * 1_000.0, TAU * 200.0);
+/// let bp = lp2bp_zpk(&buttap(2)?, w0, bw)?;
+/// assert_eq!(bp.poles().len(), 4); // order doubles
+/// assert!((bp.magnitude_omega(w0) - 1.0).abs() < 1e-9);
+/// assert!(bp.magnitude_omega(w0 * 0.1) < 0.01);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn lp2bp_zpk(proto: &AnalogZpk, w0_rad_s: f64, bw_rad_s: f64) -> FilterResult<AnalogZpk> {
     validate_omega(w0_rad_s)?;
     validate_omega(bw_rad_s)?;
@@ -136,12 +189,26 @@ pub fn lp2bp_zpk(proto: &AnalogZpk, w0_rad_s: f64, bw_rad_s: f64) -> FilterResul
     AnalogZpk::new(zeros, poles, gain)
 }
 
-/// Transformiert einen normierten Tiefpass-Prototyp in eine Bandsperre (Notch) mit
-/// geometrischer Mitten-Kreisfrequenz `w0_rad_s` und Bandbreite `bw_rad_s`
+/// Transforms a normalised lowpass prototype into a bandstop (notch) filter with
+/// geometric centre angular frequency `w0_rad_s` and bandwidth `bw_rad_s`
 /// ($S = (B s) / (s^2 + \omega_0^2)$).
 ///
-/// Die Filterordnung verdoppelt sich von $N$ auf $2N$; jede Polüberschuss-Stelle
-/// erzeugt ein Nullstellenpaar bei $s = \pm j\omega_0$.
+/// The filter order doubles from $N$ to $2N$; each excess pole
+/// (pole-zero difference) creates a zero pair at $s = \pm j\omega_0$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{buttap, lp2bs_zpk};
+/// use std::f64::consts::TAU;
+///
+/// let (w0, bw) = (TAU * 1_000.0, TAU * 200.0);
+/// let bs = lp2bs_zpk(&buttap(2)?, w0, bw)?;
+/// assert_eq!(bs.poles().len(), 4);
+/// assert!(bs.magnitude_omega(w0) < 1e-9); // notch at the centre
+/// assert!((bs.magnitude_omega(w0 * 1e-3) - 1.0).abs() < 1e-3);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn lp2bs_zpk(proto: &AnalogZpk, w0_rad_s: f64, bw_rad_s: f64) -> FilterResult<AnalogZpk> {
     validate_omega(w0_rad_s)?;
     validate_omega(bw_rad_s)?;
@@ -187,10 +254,22 @@ pub fn lp2bs_zpk(proto: &AnalogZpk, w0_rad_s: f64, bw_rad_s: f64) -> FilterResul
     AnalogZpk::new(zeros, poles, gain)
 }
 
-/// Erzeugt ein analoges Allpass-Phasenkorrekturglied 1. Ordnung ($|H(j\omega)| \equiv 1$):
+/// Creates an analogue first-order all-pass phase-correction section ($|H(j\omega)| \equiv 1$):
 /// $$H(s) = -\frac{s - \omega_0}{s + \omega_0}, \quad \omega_0 = 2\pi f_0.$$
 ///
-/// Bei DC gilt $H(0) = +1$ ($0^\circ$), bei `break_hz` beträgt die Phase exakt $-90^\circ$.
+/// At DC, $H(0) = +1$ ($0^\circ$); at `break_hz` the phase is exactly $-90^\circ$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::allpass_1st_order_zpk;
+///
+/// let ap = allpass_1st_order_zpk(500.0)?;
+/// assert!((ap.magnitude_hz(100.0) - 1.0).abs() < 1e-12);
+/// assert!((ap.phase_deg_hz(500.0) + 90.0).abs() < 1e-6);
+/// assert!(allpass_1st_order_zpk(0.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn allpass_1st_order_zpk(break_hz: f64) -> FilterResult<AnalogZpk> {
     validate_hz(break_hz)?;
     let w0 = TAU * break_hz;
@@ -201,10 +280,24 @@ pub fn allpass_1st_order_zpk(break_hz: f64) -> FilterResult<AnalogZpk> {
     )
 }
 
-/// Erzeugt ein analoges Allpass-Phasenkorrekturglied 2. Ordnung ($|H(j\omega)| \equiv 1$):
+/// Creates an analogue second-order all-pass phase-correction section ($|H(j\omega)| \equiv 1$):
 /// $$H(s) = \frac{s^2 - (\omega_0 / Q) s + \omega_0^2}{s^2 + (\omega_0 / Q) s + \omega_0^2}, \quad \omega_0 = 2\pi f_0.$$
 ///
-/// Bei DC gilt $H(0) = +1$ ($0^\circ$), bei `center_hz` beträgt die Phase exakt $-180^\circ$.
+/// At DC, $H(0) = +1$ ($0^\circ$); at `center_hz` the phase is exactly $-180^\circ$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::allpass_2nd_order_zpk;
+///
+/// let ap = allpass_2nd_order_zpk(1_000.0, 0.7)?;
+/// for f in [10.0, 500.0, 1_000.0, 4_000.0] {
+///     assert!((ap.magnitude_hz(f) - 1.0).abs() < 1e-9);
+/// }
+/// // The quality factor must be positive.
+/// assert!(allpass_2nd_order_zpk(1_000.0, 0.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn allpass_2nd_order_zpk(center_hz: f64, q: f64) -> FilterResult<AnalogZpk> {
     validate_hz(center_hz)?;
     if !q.is_finite() || q <= 0.0 {
@@ -219,7 +312,20 @@ pub fn allpass_2nd_order_zpk(center_hz: f64, q: f64) -> FilterResult<AnalogZpk> 
     AnalogZpk::new(vec![z1, z2], vec![p1, p2], 1.0)
 }
 
-/// Transformiert einen normierten Tiefpass-Prototyp gemäß [`FilterBand`].
+/// Transforms a normalised lowpass prototype according to [`FilterBand`].
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{FilterBand, buttap, transform_analog_zpk};
+///
+/// let proto = buttap(3)?;
+/// let hp = transform_analog_zpk(&proto, FilterBand::Highpass { cutoff_hz: 200.0 })?;
+/// assert!((hp.magnitude_hz(200.0) - 0.5_f64.sqrt()).abs() < 1e-9);
+/// let bp = transform_analog_zpk(&proto, FilterBand::Bandpass { low_hz: 100.0, high_hz: 400.0 })?;
+/// assert_eq!(bp.poles().len(), 6);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn transform_analog_zpk(proto: &AnalogZpk, band: FilterBand) -> FilterResult<AnalogZpk> {
     match band {
         FilterBand::Lowpass { cutoff_hz } => {
@@ -241,8 +347,22 @@ pub fn transform_analog_zpk(proto: &AnalogZpk, band: FilterBand) -> FilterResult
     }
 }
 
-/// Entwirft direkt ein analoges Filter in ZPK-Form für gegebene [`FilterFamily`],
-/// Ordnung `order` und Zielband [`FilterBand`].
+/// Directly designs an analogue filter in ZPK form for the given [`FilterFamily`],
+/// order `order` and target band [`FilterBand`].
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{FilterBand, FilterFamily, design_analog_zpk};
+///
+/// let lp = design_analog_zpk(FilterFamily::Butterworth, 4, FilterBand::Lowpass { cutoff_hz: 1_000.0 })?;
+/// assert!((lp.magnitude_hz(1_000.0) - 0.5_f64.sqrt()).abs() < 1e-9);
+/// assert!(lp.is_stable());
+/// // Chebyshev I: the passband edge is -ripple dB.
+/// let c1 = design_analog_zpk(FilterFamily::Chebyshev1 { ripple_db: 1.0 }, 4, FilterBand::Lowpass { cutoff_hz: 1_000.0 })?;
+/// assert!((c1.magnitude_db_hz(1_000.0) + 1.0).abs() < 1e-6);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn design_analog_zpk(
     family: FilterFamily,
     order: usize,
@@ -252,11 +372,25 @@ pub fn design_analog_zpk(
     transform_analog_zpk(&proto, band)
 }
 
-/// Wandelt Bandgrenzen `(low_hz, high_hz)` in $\text{Hz}$ validiert in
-/// Mittenkreisfrequenz und Bandbreite `(w0_rad_s, bw_rad_s)` in $\text{rad/s}$ um.
+/// Converts band edges `(low_hz, high_hz)` in $\text{Hz}$, with validation, into
+/// the centre angular frequency and bandwidth `(w0_rad_s, bw_rad_s)` in $\text{rad/s}$.
 ///
-/// Gibt [`FilterError::InvalidBandEdges`] zurück, falls nicht `0 < low_hz < high_hz`
-/// gilt oder ein Wert nicht endlich ist.
+/// Returns [`FilterError::InvalidBandEdges`] if `0 < low_hz < high_hz`
+/// does not hold or a value is not finite.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::band_edges_to_w0_bw_rad;
+/// use std::f64::consts::TAU;
+///
+/// let (w0, bw) = band_edges_to_w0_bw_rad(100.0, 400.0)?;
+/// // geometric centre frequency 200 Hz, bandwidth 300 Hz
+/// assert!((w0 - TAU * 200.0).abs() < 1e-9);
+/// assert!((bw - TAU * 300.0).abs() < 1e-9);
+/// assert!(band_edges_to_w0_bw_rad(400.0, 100.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn band_edges_to_w0_bw_rad(low_hz: f64, high_hz: f64) -> FilterResult<(f64, f64)> {
     if !low_hz.is_finite() || !high_hz.is_finite() || low_hz <= 0.0 || low_hz >= high_hz {
         return Err(FilterError::InvalidBandEdges { low_hz, high_hz });
@@ -266,8 +400,8 @@ pub fn band_edges_to_w0_bw_rad(low_hz: f64, high_hz: f64) -> FilterResult<(f64, 
     Ok((w0, bw))
 }
 
-/// Löst $s^2 - r_{\text{eff}} B s + \omega_0^2 = 0$ auslöschungsfrei unter exakter
-/// Erhaltung der konjugiert-komplexen Symmetrie.
+/// Solves $s^2 - r_{\text{eff}} B s + \omega_0^2 = 0$ without cancellation while
+/// exactly preserving the complex-conjugate symmetry.
 fn map_quadratic_roots(r_eff: Complex64, bw: f64, w0: f64) -> (Complex64, Complex64) {
     if r_eff.im < 0.0 {
         let (s1, s2) = map_quadratic_roots(r_eff.conj(), bw, w0);

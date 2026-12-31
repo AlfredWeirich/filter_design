@@ -1,8 +1,17 @@
-//! Ein-/Ausgabe von Lautsprecher- und Impedanz-Messdaten (`.frd`, `.zma`).
+//! Input / output of loudspeaker and impedance measurement data (`.frd`, `.zma`).
 //!
-//! * [`frd_zma`]: REW-/ARTA-/VituixCAD-kompatible Parser & Writer für Frequenzgang- (`.frd`)
-//!   und Impedanzkurven (`.zma`) inklusive logarithmischer Interpolation, Phasen-Unwrapping
-//!   und minimalphasiger Phasenrekonstruktion über das Bode-Hilbert-Integral.
+//! * [`frd_zma`]: REW / ARTA / VituixCAD compatible parsers & writers for frequency response
+//!   (`.frd`) and impedance curves (`.zma`), including logarithmic interpolation, phase
+//!   unwrapping and minimum-phase reconstruction via the Bode-Hilbert integral.
+//!
+//! ```
+//! use filter_design_lsp::io::{FrdCurve, ZmaCurve};
+//!
+//! let frd = FrdCurve::parse_str("100 80\n1000 90\n")?;
+//! let zma = ZmaCurve::parse_str("100 6.0\n1000 8.0\n")?;
+//! assert_eq!((frd.len(), zma.len()), (2, 2));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 pub mod frd_zma;
 

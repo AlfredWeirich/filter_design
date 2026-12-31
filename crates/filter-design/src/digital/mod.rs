@@ -1,10 +1,24 @@
-//! Digitale IIR- und FIR-Filterpipeline:
-//! * **IIR:** Bilineare Transformation, optimale Biquad-Faktorisierung (`zpk2sos`),
-//!   Echtzeit-Streaming (*Direct Form II Transposed*) und nullphasiges `filtfilt`.
-//! * **FIR:** Linearphasige Windowed-Sinc- und optimale FIR-Synthese ([`FirFilter`], [`FirWindow`],
-//!   [`kaiserord`], [`firls`], [`remez`], [`remezord`], [`minimum_phase`]), Echtzeit-[`StreamingFir`],
-//! * **Multirate:** Allokationsfreie Polyphasen-Engine ([`PolyphaseFir`]) sowie [`upfirdn`],
-//!   [`resample_poly`], [`decimate_fir`] und [`decimate_zero_phase_iir`].
+//! Digital IIR and FIR filter pipeline.
+//!
+//! * **IIR:** bilinear transform ([`bilinear`]), optimal biquad factorization ([`zpk2sos`](mod@zpk2sos)),
+//!   real-time streaming (*Direct Form II Transposed*, [`sos`]) and zero-phase `filtfilt`
+//!   ([`filtfilt`]).
+//! * **FIR:** linear-phase windowed-sinc and optimal FIR synthesis ([`FirFilter`], [`FirWindow`],
+//!   [`kaiserord`], [`firls`], [`remez`], [`remezord`], [`minimum_phase`]) and real-time
+//!   [`StreamingFir`].
+//! * **Multirate:** allocation-free polyphase engine ([`PolyphaseFir`]) plus [`upfirdn`],
+//!   [`resample_poly`], [`decimate_fir`] and [`decimate_zero_phase_iir`].
+//!
+//! # Examples
+//! ```
+//! use filter_design::{design_digital_zpk, zpk2sos, FilterBand, FilterFamily};
+//!
+//! let zpk = design_digital_zpk(
+//!     FilterFamily::Butterworth, 4, FilterBand::Lowpass { cutoff_hz: 1_000.0 }, 48_000.0)?;
+//! let sos = zpk2sos(&zpk)?;
+//! assert_eq!(sos.len(), 2);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 pub mod bilinear;
 pub mod biquad;
@@ -103,7 +117,7 @@ mod tests {
             }
         }
 
-        // Allpass 1. Ordnung exakt bei fs / 4 -> reines Verzögerungsglied -z^-1.
+        // 1st-order all-pass exactly at fs / 4 -> pure delay -z^-1.
         let ap1_sos = SosFilter::allpass_1st(fs * 0.25, fs).unwrap();
         assert!(ap1_sos.is_stable());
         for i in 1..20 {
@@ -116,7 +130,7 @@ mod tests {
             );
         }
 
-        // Allpass 2. Ordnung über eigenen Konstruktor.
+        // 2nd-order all-pass via dedicated constructor.
         let ap2_zpk = design_digital_allpass_2nd_zpk(1_500.0, 1.2, fs).unwrap();
         let ap2_sos = SosFilter::allpass_2nd(1_500.0, 1.2, fs).unwrap();
         assert!(ap2_zpk.is_stable() && ap2_sos.is_stable());
@@ -160,7 +174,7 @@ mod tests {
             );
         }
 
-        // Sehr schmaler Bandpass: 45..55 Hz bei fs = 48 kHz (f0 / fs ≈ 0.001)
+        // Very narrow bandpass: 45..55 Hz at fs = 48 kHz (f0 / fs ≈ 0.001)
         let narrow_bp = SosFilter::design(
             FilterFamily::Elliptic {
                 ripple_db: 0.5,
@@ -301,7 +315,7 @@ mod tests {
             }
         }
         let count = (n_total - start) as f64;
-        // Projektion auf sin/cos: Re = A * cos(phi), Im = A * sin(phi)
+        // Projection onto sin/cos: Re = A * cos(phi), Im = A * sin(phi)
         let re = 2.0 * s_sin / count;
         let im = 2.0 * s_cos / count;
         let measured_mag = re.hypot(im);
@@ -326,7 +340,7 @@ mod tests {
                 .unwrap_or(0)
         };
 
-        // 1. Tiefpass: Nullphase auf Gauß-Puls + DC erhalten + Scratch-Wiederverwendung
+        // 1. Low-pass: zero phase on Gaussian pulse + DC preserved + scratch reuse
         let lp = SosFilter::butter_lowpass(4, 60.0, fs).unwrap();
         let pulse: Vec<f64> = (0..n)
             .map(|i| {
@@ -350,14 +364,14 @@ mod tests {
         assert_eq!(scratch.padded_capacity(), cap_after_first);
         assert_eq!(argmax(&out1), peak_idx);
 
-        // Konstanter DC-Wert durch LP unverändert
+        // Constant DC value unchanged through LP
         let dc = vec![3.5; n];
         let dc_lp = lp.filtfilt(&dc).unwrap();
         for &v in &dc_lp {
             assert_abs_diff_eq!(v, 3.5, epsilon = 1e-10);
         }
 
-        // Sinus exakt bei fc = 100 Hz: |H|^2 = 0.5 (-6 dB), 0° Phase
+        // Sine exactly at fc = 100 Hz: |H|^2 = 0.5 (-6 dB), 0° phase
         let lp100 = SosFilter::butter_lowpass(4, 100.0, fs).unwrap();
         let sine: Vec<f64> = (0..n)
             .map(|i| (2.0 * PI * 100.0 * i as f64 / fs).sin())
@@ -367,7 +381,7 @@ mod tests {
             assert_abs_diff_eq!(sine_out[i], 0.5 * sine[i], epsilon = 1e-3);
         }
 
-        // 2. Hochpass & Bandpass: konstanter DC-Wert wird überall (inkl. Ränder) auf 0 unterdrückt
+        // 2. High-pass & band-pass: constant DC value is suppressed to 0 everywhere (including edges)
         let hp = SosFilter::butter_highpass(4, 80.0, fs).unwrap();
         let dc_hp = hp.filtfilt(&dc).unwrap();
         for &v in &dc_hp {
@@ -380,7 +394,7 @@ mod tests {
             assert_abs_diff_eq!(v, 0.0, epsilon = 1e-10);
         }
 
-        // 3. Bandpass & Bandsperre: Nullphase auf moduliertem / gepulstem Signal
+        // 3. Band-pass & band-stop: zero phase on modulated / pulsed signal
         let bp_pulse: Vec<f64> = (0..n)
             .map(|i| {
                 let t = (i as f64 - peak_idx as f64) / 25.0;
@@ -444,7 +458,7 @@ mod tests {
 
     #[test]
     fn extreme_sample_rates_and_degenerate_biquads_are_handled_safely() {
-        // 1. Skalierungsinvarianz von design_digital_zpk / SosFilter::design über 18 Dekaden (Sub-µHz bis 100 GHz).
+        // 1. Scale invariance of design_digital_zpk / SosFilter::design across 18 decades (sub-µHz to 100 GHz).
         for &fs in &[1e-6_f64, 48_000.0, 1e11] {
             let fc = 0.1 * fs;
             let sos =
@@ -454,7 +468,7 @@ mod tests {
             assert_abs_diff_eq!(sos.magnitude_db_hz(fc, fs).unwrap(), -3.010_299_956_6, epsilon = 1e-6);
         }
 
-        // 2. Biquad mit Pol auf z = 1 (Integrator) liefert endliches steady_state_zi und wird von filtfilt abgelehnt.
+        // 2. Biquad with a pole at z = 1 (integrator) returns a finite steady_state_zi and is rejected by filtfilt.
         let integrator = Biquad::new([1.0, 0.0, 0.0], [1.0, -1.0, 0.0]).unwrap();
         assert!(!integrator.is_stable());
         assert_eq!(integrator.steady_state_zi(), [0.0, 0.0]);
@@ -464,7 +478,7 @@ mod tests {
             Err(crate::error::FilterError::UnstableFilter { .. })
         ));
 
-        // 3. Biquad::new normiert a[0] == 1.0 und weist entartete/nicht-endliche Koeffizienten ab.
+        // 3. Biquad::new normalizes a[0] == 1.0 and rejects degenerate/non-finite coefficients.
         let norm = Biquad::new([2.0, 0.0, 0.0], [2.0, -1.0, 0.0]).unwrap();
         assert_eq!(norm.b(), [1.0, 0.0, 0.0]);
         assert_eq!(norm.a(), [1.0, -0.5, 0.0]);
@@ -478,7 +492,7 @@ mod tests {
             Err(crate::error::FilterError::InvalidCoefficients { .. })
         ));
 
-        // 3b. Analytische Gruppenlaufzeit bei gemischter und verzögerter Einheitskreis-Nullstelle.
+        // 3b. Analytic group delay for mixed and delayed unit-circle zeros.
         let mixed = Biquad::new([1.0, 0.5, -0.5], [1.0, 0.0, 0.0]).unwrap();
         let mixed_zpk = crate::DigitalZpk::new(
             vec![
@@ -502,7 +516,7 @@ mod tests {
         let delayed = Biquad::new([0.0, 1.0, 1.0], [1.0, 0.0, 0.0]).unwrap();
         assert_abs_diff_eq!(delayed.group_delay_samples(PI), 1.5, epsilon = 1e-12);
 
-        // 4. Einheitliche Frequenz- und Maskenvalidierung über SosFilter & FirFilter.
+        // 4. Uniform frequency and mask validation across SosFilter & FirFilter.
         let fs = 48_000.0;
         let sos = SosFilter::butter_lowpass(4, 1_000.0, fs).unwrap();
         assert!(sos.freq_response_hz(0.0, fs).is_ok());

@@ -1,5 +1,5 @@
-//! AC- und transiente Netzwerk-Simulation realer passiver LC-Filter und paralleler
-//! Mehrwege-/3-Wege-Lautsprecher-Frequenzweichen.
+//! AC and transient network simulation of real passive LC filters and parallel
+//! multi-way / three-way loudspeaker crossovers.
 
 pub mod ac_branch;
 pub mod crossover;

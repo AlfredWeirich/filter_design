@@ -1,5 +1,5 @@
-//! Automatische Filterordnungsbestimmung (`buttord`, `cheb1ord`, `cheb2ord`, `ellipord`)
-//! für analoge und digitale (vorgewarpte) Frequenzspezifikationen.
+//! Automatic filter order estimation (`buttord`, `cheb1ord`, `cheb2ord`, `ellipord`)
+//! for analogue and digital (pre-warped) frequency specifications.
 
 use core::f64::consts::{LN_10, PI, TAU};
 
@@ -13,97 +13,177 @@ use crate::prototypes::{
 use crate::transform::{FilterBand, design_analog_zpk};
 use crate::zpk::AnalogZpk;
 
-/// Eckfrequenzen einer Durchlass-/Sperrbereichs-Toleranzmaske in $\text{Hz}$.
+/// Corner frequencies of a passband/stopband tolerance mask in $\text{Hz}$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::BandEdgesSpec;
+///
+/// let edges = BandEdgesSpec::Lowpass { pass_hz: 1_000.0, stop_hz: 2_000.0 };
+/// match edges {
+///     BandEdgesSpec::Lowpass { pass_hz, stop_hz } => assert!(pass_hz < stop_hz),
+///     _ => unreachable!(),
+/// }
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BandEdgesSpec {
-    /// Tiefpass: `0 < pass_hz < stop_hz`.
+    /// Lowpass: `0 < pass_hz < stop_hz`.
     Lowpass {
-        /// Durchlassbereichs-Eckfrequenz in $\text{Hz}$.
+        /// Passband corner frequency in $\text{Hz}$.
         pass_hz: f64,
-        /// Sperrbereichs-Eckfrequenz in $\text{Hz}$.
+        /// Stopband corner frequency in $\text{Hz}$.
         stop_hz: f64,
     },
-    /// Hochpass: `0 < stop_hz < pass_hz`.
+    /// Highpass: `0 < stop_hz < pass_hz`.
     Highpass {
-        /// Sperrbereichs-Eckfrequenz in $\text{Hz}$.
+        /// Stopband corner frequency in $\text{Hz}$.
         stop_hz: f64,
-        /// Durchlassbereichs-Eckfrequenz in $\text{Hz}$.
+        /// Passband corner frequency in $\text{Hz}$.
         pass_hz: f64,
     },
     /// Bandpass: `0 < stop_low_hz < pass_low_hz < pass_high_hz < stop_high_hz`.
     Bandpass {
-        /// Untere Durchlass-Eckfrequenz in $\text{Hz}$.
+        /// Lower passband corner frequency in $\text{Hz}$.
         pass_low_hz: f64,
-        /// Obere Durchlass-Eckfrequenz in $\text{Hz}$.
+        /// Upper passband corner frequency in $\text{Hz}$.
         pass_high_hz: f64,
-        /// Untere Sperr-Eckfrequenz in $\text{Hz}$.
+        /// Lower stopband corner frequency in $\text{Hz}$.
         stop_low_hz: f64,
-        /// Obere Sperr-Eckfrequenz in $\text{Hz}$.
+        /// Upper stopband corner frequency in $\text{Hz}$.
         stop_high_hz: f64,
     },
-    /// Bandsperre: `0 < pass_low_hz < stop_low_hz < stop_high_hz < pass_high_hz`.
+    /// Bandstop: `0 < pass_low_hz < stop_low_hz < stop_high_hz < pass_high_hz`.
     Bandstop {
-        /// Untere Durchlass-Eckfrequenz in $\text{Hz}$.
+        /// Lower passband corner frequency in $\text{Hz}$.
         pass_low_hz: f64,
-        /// Obere Durchlass-Eckfrequenz in $\text{Hz}$.
+        /// Upper passband corner frequency in $\text{Hz}$.
         pass_high_hz: f64,
-        /// Untere Sperr-Eckfrequenz in $\text{Hz}$.
+        /// Lower stopband corner frequency in $\text{Hz}$.
         stop_low_hz: f64,
-        /// Obere Sperr-Eckfrequenz in $\text{Hz}$.
+        /// Upper stopband corner frequency in $\text{Hz}$.
         stop_high_hz: f64,
     },
 }
 
-/// Vollständige Spezifikation einer Filter-Toleranzmaske.
+/// Complete specification of a filter tolerance mask.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{BandEdgesSpec, FilterMaskSpec};
+///
+/// let spec = FilterMaskSpec {
+///     edges: BandEdgesSpec::Lowpass { pass_hz: 1_000.0, stop_hz: 2_000.0 },
+///     gpass_db: 1.0,
+///     gstop_db: 40.0,
+///     sample_rate_hz: Some(48_000.0),
+/// };
+/// assert!(spec.gstop_db > spec.gpass_db);
+/// assert_eq!(spec.sample_rate_hz, Some(48_000.0));
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FilterMaskSpec {
-    /// Eckfrequenzen von Durchlass- und Sperrbereich in $\text{Hz}$.
+    /// Corner frequencies of the passband and stopband in $\text{Hz}$.
     pub edges: BandEdgesSpec,
-    /// Maximal erlaubte Dämpfung im Durchlassbereich in $\text{dB}$ ($> 0$).
+    /// Maximum permitted attenuation in the passband in $\text{dB}$ ($> 0$).
     pub gpass_db: f64,
-    /// Minimal geforderte Dämpfung im Sperrbereich in $\text{dB}$ ($> g_{\text{pass}}$).
+    /// Minimum required attenuation in the stopband in $\text{dB}$ ($> g_{\text{pass}}$).
     pub gstop_db: f64,
-    /// Optionale Abtastrate $f_s$ in $\text{Hz}$ (`Some(fs)` für digitales Pre-Warping,
-    /// `None` für rein analogen Entwurf).
+    /// Optional sample rate $f_s$ in $\text{Hz}$ (`Some(fs)` for digital pre-warping,
+    /// `None` for a purely analogue design).
     pub sample_rate_hz: Option<f64>,
 }
 
-/// Filterfamilien mit geschlossener analytischer Ordnungsabschätzung.
+/// Filter families with a closed-form analytical order estimate.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::OrderFamily;
+///
+/// let family = OrderFamily::Elliptic;
+/// assert_eq!(family, OrderFamily::Elliptic);
+/// assert_ne!(family, OrderFamily::Butterworth);
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum OrderFamily {
     /// Butterworth (`buttord`).
     Butterworth,
-    /// Chebyshev Typ I (`cheb1ord`).
+    /// Chebyshev type I (`cheb1ord`).
     Chebyshev1,
-    /// Chebyshev Typ II (`cheb2ord`).
+    /// Chebyshev type II (`cheb2ord`).
     Chebyshev2,
-    /// Elliptisch / Cauer (`ellipord`).
+    /// Elliptic / Cauer (`ellipord`).
     Elliptic,
-    /// Bessel-Thomson (`besselord`, Suche über `1..=MAX_BESSEL_ORDER`).
+    /// Bessel-Thomson (`besselord`, search over `1..=MAX_BESSEL_ORDER`).
     Bessel,
 }
 
-/// Ergebnis der automatischen Ordnungsbestimmung.
+/// Result of the automatic order estimation.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{BandEdgesSpec, FilterBand, FilterMaskSpec, OrderFamily, estimate_filter_order};
+///
+/// let spec = FilterMaskSpec {
+///     edges: BandEdgesSpec::Lowpass { pass_hz: 1_000.0, stop_hz: 2_000.0 },
+///     gpass_db: 1.0,
+///     gstop_db: 40.0,
+///     sample_rate_hz: None,
+/// };
+/// let est = estimate_filter_order(OrderFamily::Butterworth, &spec)?;
+/// assert_eq!(est.order, 8);
+/// assert!(matches!(est.band, FilterBand::Lowpass { .. }));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct OrderEstimate {
-    /// Minimale Prototyp-Ordnung $N \ge 1$, um die Toleranzmaske zu erfüllen.
+    /// Minimum prototype order $N \ge 1$ that satisfies the tolerance mask.
     ///
-    /// Hinweis: Bei Bandpass und Bandsperre beträgt die tatsächliche Gesamtordnung $2N$.
+    /// Note: for bandpass and bandstop the actual overall order is $2N$.
     pub order: usize,
-    /// Vollständig parametrisierte [`FilterFamily`] (inkl. `ripple_db` / `stopband_atten_db`).
+    /// Fully parametrised [`FilterFamily`] (including `ripple_db` / `stopband_atten_db`).
     pub family: FilterFamily,
-    /// Berechnete natürliche Eckfrequenz(en) in $\text{Hz}$ für die Prototyp-Transformation.
+    /// Computed natural corner frequency(ies) in $\text{Hz}$ for the prototype transformation.
     pub band: FilterBand,
 }
 
-/// Berechnet die minimale Prototyp-Ordnung und die natürlichen Eckfrequenzen für eine
-/// beliebige [`OrderFamily`] und [`FilterMaskSpec`].
+/// Computes the minimum prototype order and the natural corner frequencies for any
+/// [`OrderFamily`] and [`FilterMaskSpec`].
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{BandEdgesSpec, FilterMaskSpec};
+/// let spec = FilterMaskSpec {
+///     edges: BandEdgesSpec::Lowpass { pass_hz: 1_000.0, stop_hz: 2_000.0 },
+///     gpass_db: 1.0,
+///     gstop_db: 40.0,
+///     sample_rate_hz: None,
+/// };
+/// use filter_design::{OrderFamily, estimate_filter_order};
+///
+/// let butter = estimate_filter_order(OrderFamily::Butterworth, &spec)?;
+/// let ellip = estimate_filter_order(OrderFamily::Elliptic, &spec)?;
+/// assert!(butter.order >= 1);
+/// // Elliptic filters need the lowest order for the same mask.
+/// assert!(ellip.order < butter.order);
+/// // The same mask with a sampling rate is a digital (pre-warped) design.
+/// let digital = FilterMaskSpec { sample_rate_hz: Some(48_000.0), ..spec };
+/// assert!(estimate_filter_order(OrderFamily::Butterworth, &digital)?.order >= 1);
+/// // gstop must exceed gpass.
+/// let bad = FilterMaskSpec { gstop_db: 0.5, ..spec };
+/// assert!(estimate_filter_order(OrderFamily::Butterworth, &bad).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn estimate_filter_order(
     order_family: OrderFamily,
     spec: &FilterMaskSpec,
@@ -224,8 +304,8 @@ pub fn estimate_filter_order(
                     high_hz: pass_high_hz,
                 });
             }
-            // Optimalitätsbedingung (analog scipy.signal.*ord): losere äußere Durchlasskante
-            // nach innen ziehen, sodass die Sperre geometrisch um w0 = sqrt(ws1 * ws2) zentriert ist.
+            // Optimality condition (as in scipy.signal.*ord): pull the looser outer passband
+            // edge inwards so the stopband is geometrically centred about w0 = sqrt(ws1 * ws2).
             let w0_sq = ws1 * ws2;
             if wp1 * wp2 > w0_sq {
                 wp2 = w0_sq / wp1;
@@ -366,23 +446,74 @@ pub fn estimate_filter_order(
     })
 }
 
-/// Berechnet die minimale Butterworth-Ordnung und -3-dB-Eckfrequenz(en).
+/// Computes the minimum Butterworth order and the -3 dB corner frequency(ies).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{BandEdgesSpec, FilterMaskSpec};
+/// let spec = FilterMaskSpec {
+///     edges: BandEdgesSpec::Lowpass { pass_hz: 1_000.0, stop_hz: 2_000.0 },
+///     gpass_db: 1.0,
+///     gstop_db: 40.0,
+///     sample_rate_hz: None,
+/// };
+/// use filter_design::buttord;
+///
+/// let est = buttord(&spec)?;
+/// assert_eq!(est.order, 8);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn buttord(spec: &FilterMaskSpec) -> FilterResult<OrderEstimate> {
     estimate_filter_order(OrderFamily::Butterworth, spec)
 }
 
-/// Berechnet die minimale Chebyshev-Typ-I-Ordnung und Durchlass-Eckfrequenz(en).
+/// Computes the minimum Chebyshev type I order and the passband corner frequency(ies).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{BandEdgesSpec, FilterMaskSpec};
+/// let spec = FilterMaskSpec {
+///     edges: BandEdgesSpec::Lowpass { pass_hz: 1_000.0, stop_hz: 2_000.0 },
+///     gpass_db: 1.0,
+///     gstop_db: 40.0,
+///     sample_rate_hz: None,
+/// };
+/// use filter_design::{buttord, cheb1ord};
+///
+/// let est = cheb1ord(&spec)?;
+/// assert!(est.order < buttord(&spec)?.order);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn cheb1ord(spec: &FilterMaskSpec) -> FilterResult<OrderEstimate> {
     estimate_filter_order(OrderFamily::Chebyshev1, spec)
 }
 
-/// Berechnet die minimale Chebyshev-Typ-II-Ordnung und Sperrbereichs-Eckfrequenz(en).
+/// Computes the minimum Chebyshev type II order and the stopband corner frequency(ies).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{BandEdgesSpec, FilterMaskSpec};
+/// let spec = FilterMaskSpec {
+///     edges: BandEdgesSpec::Lowpass { pass_hz: 1_000.0, stop_hz: 2_000.0 },
+///     gpass_db: 1.0,
+///     gstop_db: 40.0,
+///     sample_rate_hz: None,
+/// };
+/// use filter_design::{buttord, cheb2ord};
+///
+/// let est = cheb2ord(&spec)?;
+/// assert!(est.order < buttord(&spec)?.order);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn cheb2ord(spec: &FilterMaskSpec) -> FilterResult<OrderEstimate> {
     estimate_filter_order(OrderFamily::Chebyshev2, spec)
 }
 
-/// Sucht die kleinste Bessel-Thomson-Ordnung `1..=MAX_BESSEL_ORDER`, deren `-3 dB`-normierter
-/// Prototyp die Toleranzmaske `(nat, gpass_db, gstop_db)` erfüllt, und gibt `(order, 1 / omega_p)` zurück.
+/// Finds the smallest Bessel-Thomson order in `1..=MAX_BESSEL_ORDER` whose `-3 dB`-normalised
+/// prototype satisfies the tolerance mask `(nat, gpass_db, gstop_db)`, and returns `(order, 1 / omega_p)`.
 fn estimate_bessel_order_and_gamma(
     nat: f64,
     gpass_db: f64,
@@ -422,20 +553,76 @@ fn estimate_bessel_order_and_gamma(
     })
 }
 
-/// Berechnet die minimale elliptische (Cauer-)Ordnung und Durchlass-Eckfrequenz(en).
+/// Computes the minimum elliptic (Cauer) order and the passband corner frequency(ies).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{BandEdgesSpec, FilterMaskSpec};
+/// let spec = FilterMaskSpec {
+///     edges: BandEdgesSpec::Lowpass { pass_hz: 1_000.0, stop_hz: 2_000.0 },
+///     gpass_db: 1.0,
+///     gstop_db: 40.0,
+///     sample_rate_hz: None,
+/// };
+/// use filter_design::{cheb1ord, ellipord};
+///
+/// let est = ellipord(&spec)?;
+/// assert!(est.order <= cheb1ord(&spec)?.order);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn ellipord(spec: &FilterMaskSpec) -> FilterResult<OrderEstimate> {
     estimate_filter_order(OrderFamily::Elliptic, spec)
 }
 
-/// Berechnet die minimale Bessel-Thomson-Ordnung (`1..=24`) und -3-dB-Eckfrequenz(en).
+/// Computes the minimum Bessel-Thomson order (`1..=24`) and the -3 dB corner frequency(ies).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{BandEdgesSpec, FilterMaskSpec, besselord};
+///
+/// let spec = FilterMaskSpec {
+///     edges: BandEdgesSpec::Lowpass { pass_hz: 1_000.0, stop_hz: 4_000.0 },
+///     gpass_db: 3.0,
+///     gstop_db: 20.0,
+///     sample_rate_hz: None,
+/// };
+/// let est = besselord(&spec)?;
+/// assert!(est.order >= 1 && est.order <= 24);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn besselord(spec: &FilterMaskSpec) -> FilterResult<OrderEstimate> {
     estimate_filter_order(OrderFamily::Bessel, spec)
 }
 
-/// Entwirft ein rein analoges Filter direkt aus einer Toleranzmaske (`sample_rate_hz == None`).
+/// Designs a purely analogue filter directly from a tolerance mask (`sample_rate_hz == None`).
 ///
-/// Für digitale Masken mit `sample_rate_hz == Some(fs)` verwende in Phase 4 die digitale
-/// SOS-Entwurfsfunktion.
+/// For digital masks with `sample_rate_hz == Some(fs)`, use the digital
+/// SOS design function in phase 4.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{BandEdgesSpec, FilterMaskSpec};
+/// let spec = FilterMaskSpec {
+///     edges: BandEdgesSpec::Lowpass { pass_hz: 1_000.0, stop_hz: 2_000.0 },
+///     gpass_db: 1.0,
+///     gstop_db: 40.0,
+///     sample_rate_hz: None,
+/// };
+/// use filter_design::{OrderFamily, design_analog_from_mask};
+///
+/// let (est, zpk) = design_analog_from_mask(OrderFamily::Butterworth, &spec)?;
+/// assert_eq!(zpk.poles().len(), est.order);
+/// // The mask is met: at most 1 dB loss at 1 kHz, at least 40 dB at 2 kHz.
+/// assert!(zpk.magnitude_db_hz(1_000.0) >= -1.0 - 1e-6);
+/// assert!(zpk.magnitude_db_hz(2_000.0) <= -40.0 + 1e-6);
+/// // Digital masks are not accepted by the analog designer.
+/// let digital = FilterMaskSpec { sample_rate_hz: Some(48_000.0), ..spec };
+/// assert!(design_analog_from_mask(OrderFamily::Butterworth, &digital).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn design_analog_from_mask(
     order_family: OrderFamily,
     spec: &FilterMaskSpec,
@@ -480,7 +667,7 @@ mod tests {
                 gstop_db: 40.0,
                 sample_rate_hz,
             },
-            // Asymmetrischer Bandpass
+            // Asymmetric bandpass
             FilterMaskSpec {
                 edges: BandEdgesSpec::Bandpass {
                     stop_low_hz: 300.0,
@@ -492,7 +679,7 @@ mod tests {
                 gstop_db: 45.0,
                 sample_rate_hz,
             },
-            // Asymmetrische Bandsperre
+            // Asymmetric bandstop
             FilterMaskSpec {
                 edges: BandEdgesSpec::Bandstop {
                     pass_low_hz: 250.0,
@@ -605,7 +792,7 @@ mod tests {
                     let atten = -zpk.magnitude_db_hz(fp);
                     assert!(
                         atten <= spec.gpass_db + 1e-9 && atten >= -1e-9,
-                        "Durchlassfehler ({family:?}, {:?}, fp={fp}): {atten} dB",
+                        "Passband error ({family:?}, {:?}, fp={fp}): {atten} dB",
                         spec.edges
                     );
                 }
@@ -613,12 +800,12 @@ mod tests {
                     let atten = -zpk.magnitude_db_hz(fs);
                     assert!(
                         atten >= spec.gstop_db - 1e-9,
-                        "Sperrbereichfehler ({family:?}, {:?}, fs={fs}): {atten} dB",
+                        "Stopband error ({family:?}, {:?}, fs={fs}): {atten} dB",
                         spec.edges
                     );
                 }
 
-                // Minimalitätsbeweis: Ordnung N - 1 verletzt mindestens eine Sperrkante.
+                // Minimality proof: order N - 1 violates at least one stopband edge.
                 if est.order >= 2 {
                     let sub_band = band_for_order(family, &spec, est.order - 1);
                     let sub_zpk = design_analog_zpk(est.family, est.order - 1, sub_band).unwrap();
@@ -628,13 +815,13 @@ mod tests {
                         .fold(f64::INFINITY, f64::min);
                     assert!(
                         min_stop_atten < spec.gstop_db - 1e-6,
-                        "Ordnung {} hätte Maske nicht erfüllen dürfen ({family:?}, min_stop={min_stop_atten})",
+                        "Order {} should not have satisfied the mask ({family:?}, min_stop={min_stop_atten})",
                         est.order - 1
                     );
                 }
             }
 
-            // Ordnungshierarchie: Elliptisch <= Cheb1 == Cheb2 <= Butterworth
+            // Order hierarchy: elliptic <= Cheb1 == Cheb2 <= Butterworth
             assert!(orders[3] <= orders[1]);
             assert_eq!(orders[1], orders[2]);
             assert!(orders[1] <= orders[0]);
@@ -703,7 +890,7 @@ mod tests {
             let res = estimate_filter_order(family, &razor_thin);
             assert!(
                 matches!(res, Err(FilterError::OrderTooHigh { .. })),
-                "Erwartete OrderTooHigh für {family:?}, erhalten: {res:?}"
+                "Expected OrderTooHigh for {family:?}, got: {res:?}"
             );
         }
     }
@@ -784,7 +971,7 @@ mod tests {
             assert!(est.order >= 2);
         }
 
-        // Digital vorgewarpte Bessel-Ordnung + Minimalitätsnachweis.
+        // Digital pre-warped Bessel order + minimality check.
         let fs = 48_000.0;
         let dig = FilterMaskSpec {
             edges: BandEdgesSpec::Lowpass {

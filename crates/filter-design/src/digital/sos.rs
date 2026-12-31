@@ -1,5 +1,22 @@
-//! Kaskadierter digitaler IIR-Filter ([`SosFilter`]) und zustandsbehaftete
-//! Echtzeit-Ausführung ([`StreamingSos`]) in *Direct Form II Transposed*.
+//! Cascaded digital IIR filters ([`SosFilter`]) and their stateful real-time
+//! execution ([`StreamingSos`]) in *Direct Form II Transposed*.
+//!
+//! A filter is stored as a cascade of second-order sections ([`Biquad`]), which is
+//! numerically far more robust than a single high-order polynomial transfer function.
+//! The module also provides IIR comb filters ([`iircomb`], [`iircomb_tf`]).
+//!
+//! ```
+//! use filter_design::SosFilter;
+//!
+//! let sos = SosFilter::butter_lowpass(4, 1_000.0, 48_000.0)?;
+//! assert!(sos.is_stable());
+//!
+//! let mut stream = sos.streaming();
+//! let mut buf = [1.0_f64; 64];
+//! stream.process_chunk_in_place(&mut buf);
+//! assert!(buf[63] > 0.9); // step response settles towards the DC gain 1
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use core::f64::consts::PI;
 use num_complex::Complex64;
@@ -18,17 +35,27 @@ use crate::tf::{DigitalTf, sos2tf, sos2zpk};
 use crate::transform::FilterBand;
 use crate::zpk::{DigitalZpk, digital_freq_to_omega, mag_to_db};
 
-/// Maximale unterstützte Kammfilter-Verzögerungsordnung $N = f_s / f_0$.
+/// Maximum supported comb-filter delay order $N = f_s / f_0$.
 const MAX_COMB_ORDER: usize = 2048;
 
-/// Art eines digitalen IIR-Kammfilters ([`iircomb`], [`SosFilter::comb`]).
+/// Kind of a digital IIR comb filter ([`iircomb`], [`SosFilter::comb`]).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{CombKind, iircomb};
+///
+/// let notch = iircomb(50.0, 20.0, CombKind::Notch, false, 200.0)?;
+/// assert!(notch.magnitude_hz(50.0, 200.0)? < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CombKind {
-    /// Sperr-Kammfilter mit Nullstellen bei Vielfachen von `f0_hz` (bzw. `(k + 0.5) * f0_hz`).
+    /// Notch comb filter with zeros at multiples of `f0_hz` (or `(k + 0.5) * f0_hz`).
     Notch,
-    /// Resonanz-Kammfilter mit Maxima bei Vielfachen von `f0_hz` (bzw. `(k + 0.5) * f0_hz`).
+    /// Peak comb filter with maxima at multiples of `f0_hz` (or `(k + 0.5) * f0_hz`).
     Peak,
 }
 
@@ -56,7 +83,18 @@ impl TryFrom<SosFilterSerde> for SosFilter {
     }
 }
 
-/// Digitaler IIR-Filter als Kaskade von Second-Order Sections ([`Biquad`]).
+/// Digital IIR filter as a cascade of second-order sections ([`Biquad`]).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::SosFilter;
+///
+/// let sos = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?;
+/// assert_eq!(sos.sections().len(), 1);
+/// assert!((sos.magnitude_hz(0.0, 48_000.0)? - 1.0).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "SosFilterSerde", into = "SosFilterSerde"))]
@@ -65,7 +103,31 @@ pub struct SosFilter {
 }
 
 impl SosFilter {
-    /// Erzeugt ein `SosFilter` aus einer nicht-leeren Liste von Biquad-Sektionen.
+    /// Creates an `SosFilter` from a non-empty list of biquad sections.
+    ///
+    /// Every section is re-normalised via [`Biquad::new`].
+    ///
+    /// # Arguments
+    /// * `sections` – the cascaded sections, in processing order.
+    ///
+    /// # Returns
+    /// The cascade as an `SosFilter`.
+    ///
+    /// # Errors
+    /// Returns [`FilterError::InvalidOrder`] if `sections` is empty, or a coefficient
+    /// error if a section is invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{Biquad, SosFilter};
+    ///
+    /// let bq = Biquad::new([0.2, 0.1, 0.05], [1.0, -0.5, 0.1])?;
+    /// let sos = SosFilter::from_sections(vec![bq, bq])?;
+    /// assert_eq!(sos.sections().len(), 2);
+    /// assert!(SosFilter::from_sections(vec![]).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn from_sections(sections: Vec<Biquad>) -> FilterResult<Self> {
         if sections.is_empty() {
             return Err(FilterError::InvalidOrder(0));
@@ -79,14 +141,69 @@ impl SosFilter {
         })
     }
 
-    /// Faktorisiert eine digitale ZPK-Übertragungsfunktion in eine stabile SOS-Kaskade.
+    /// Factorises a digital ZPK transfer function into a stable SOS cascade.
+    ///
+    /// # Arguments
+    /// * `zpk` – zeros, poles and gain of the digital filter.
+    ///
+    /// # Returns
+    /// The equivalent cascade of second-order sections.
+    ///
+    /// # Errors
+    /// Returns an error if the ZPK representation cannot be factorised (see `zpk2sos`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{DigitalZpk, SosFilter};
+    ///
+    /// use num_complex::Complex64;
+    /// let zpk = DigitalZpk::new(
+    ///     vec![Complex64::new(-1.0, 0.0)],
+    ///     vec![Complex64::new(0.5, 0.0)],
+    ///     0.25,
+    /// )?;
+    /// let sos = SosFilter::from_digital_zpk(&zpk)?;
+    /// assert!(sos.is_stable());
+    /// // DC gain: 0.25 * (1 + 1) / (1 - 0.5) = 1
+    /// assert!((sos.freq_response(0.0).re - 1.0).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn from_digital_zpk(zpk: &DigitalZpk) -> FilterResult<Self> {
         Ok(Self {
             sections: zpk2sos(zpk)?,
         })
     }
 
-    /// Faktorisiert eine digitale ZPK-Übertragungsfunktion gemäß `pairing` in eine stabile SOS-Kaskade.
+    /// Factorises a digital ZPK transfer function into a stable SOS cascade according to `pairing`.
+    ///
+    /// # Arguments
+    /// * `zpk` – zeros, poles and gain of the digital filter.
+    /// * `pairing` – pole/zero pairing strategy ([`SosPairing`]).
+    ///
+    /// # Returns
+    /// The equivalent cascade of second-order sections.
+    ///
+    /// # Errors
+    /// Returns an error if the ZPK representation cannot be factorised.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{DigitalZpk, SosFilter, SosPairing};
+    ///
+    /// use num_complex::Complex64;
+    /// let zpk = DigitalZpk::new(
+    ///     vec![Complex64::new(-1.0, 0.0)],
+    ///     vec![Complex64::new(0.5, 0.0)],
+    ///     0.25,
+    /// )?;
+    /// let a = SosFilter::from_digital_zpk_with_pairing(&zpk, SosPairing::KeepOdd)?;
+    /// let b = SosFilter::from_digital_zpk(&zpk)?;
+    /// let h = |f: &SosFilter| f.freq_response(0.7);
+    /// assert!((h(&a) - h(&b)).norm() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn from_digital_zpk_with_pairing(
         zpk: &DigitalZpk,
         pairing: SosPairing,
@@ -96,8 +213,36 @@ impl SosFilter {
         })
     }
 
-    /// Entwirft ein digitales IIR-Filter direkt als SOS-Kaskade für gegebene
-    /// [`FilterFamily`], Ordnung `order`, [`FilterBand`] und Abtastrate `sample_rate_hz`.
+    /// Designs a digital IIR filter directly as an SOS cascade for the given
+    /// [`FilterFamily`], order `order`, [`FilterBand`] and sample rate `sample_rate_hz`.
+    ///
+    /// # Arguments
+    /// * `family` – prototype family (Butterworth, Chebyshev, …).
+    /// * `order` – prototype filter order.
+    /// * `band` – band type and edge frequencies in Hz.
+    /// * `sample_rate_hz` – sample rate in Hz.
+    ///
+    /// # Returns
+    /// The designed filter.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid order, sample rate or band edges.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FilterBand, FilterFamily, SosFilter};
+    ///
+    /// let sos = SosFilter::design(
+    ///     FilterFamily::Butterworth,
+    ///     4,
+    ///     FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    ///     48_000.0,
+    /// )?;
+    /// assert!(sos.is_stable());
+    /// assert!((sos.magnitude_hz(1_000.0, 48_000.0)? - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn design(
         family: FilterFamily,
         order: usize,
@@ -108,8 +253,39 @@ impl SosFilter {
         Self::from_digital_zpk(&zpk)
     }
 
-    /// Entwirft ein digitales SOS-Filter minimaler Ordnung aus einer digitalen Toleranzmaske
-    /// (`spec.sample_rate_hz` muss `Some(fs)` sein).
+    /// Designs a minimum-order digital SOS filter from a digital tolerance mask
+    /// (`spec.sample_rate_hz` must be `Some(fs)`).
+    ///
+    /// # Arguments
+    /// * `order_family` – filter family used for the order estimation.
+    /// * `spec` – tolerance mask (pass/stop edges and attenuations).
+    ///
+    /// # Returns
+    /// The order estimate together with the designed filter.
+    ///
+    /// # Errors
+    /// Returns [`FilterError::MissingSampleRate`] if `spec.sample_rate_hz` is `None`, or
+    /// an error if the order estimation or the design fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{BandEdgesSpec, FilterMaskSpec, OrderFamily, SosFilter};
+    ///
+    /// let spec = FilterMaskSpec {
+    ///     edges: BandEdgesSpec::Lowpass { pass_hz: 1_200.0, stop_hz: 1_800.0 },
+    ///     gpass_db: 0.5,
+    ///     gstop_db: 45.0,
+    ///     sample_rate_hz: Some(48_000.0),
+    /// };
+    /// let (est, sos) = SosFilter::design_from_mask(OrderFamily::Elliptic, &spec)?;
+    /// assert!(est.order >= 1);
+    /// assert!(sos.magnitude_db_hz(1_800.0, 48_000.0)? < -44.0);
+    ///
+    /// let no_fs = FilterMaskSpec { sample_rate_hz: None, ..spec };
+    /// assert!(SosFilter::design_from_mask(OrderFamily::Elliptic, &no_fs).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn design_from_mask(
         order_family: OrderFamily,
         spec: &FilterMaskSpec,
@@ -122,7 +298,30 @@ impl SosFilter {
         Ok((estimate, sos))
     }
 
-    /// Komfort-Konstruktor für einen digitalen Butterworth-Tiefpassfilter.
+    /// Convenience constructor for a digital Butterworth low-pass filter.
+    ///
+    /// # Arguments
+    /// * `order` – filter order.
+    /// * `cutoff_hz` – −3 dB cutoff frequency in Hz.
+    /// * `sample_rate_hz` – sample rate in Hz.
+    ///
+    /// # Returns
+    /// The designed Butterworth filter.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid order, sample rate or cutoff frequency.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, 48_000.0)?;
+    /// assert!((sos.magnitude_hz(0.0, 48_000.0)? - 1.0).abs() < 1e-12);
+    /// assert!((sos.magnitude_hz(1_000.0, 48_000.0)? - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9);
+    /// assert!(SosFilter::butter_lowpass(4, 30_000.0, 48_000.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn butter_lowpass(
         order: usize,
         cutoff_hz: f64,
@@ -136,7 +335,29 @@ impl SosFilter {
         )
     }
 
-    /// Komfort-Konstruktor für einen digitalen Butterworth-Hochpassfilter.
+    /// Convenience constructor for a digital Butterworth high-pass filter.
+    ///
+    /// # Arguments
+    /// * `order` – filter order.
+    /// * `cutoff_hz` – −3 dB cutoff frequency in Hz.
+    /// * `sample_rate_hz` – sample rate in Hz.
+    ///
+    /// # Returns
+    /// The designed Butterworth filter.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid order, sample rate or cutoff frequency.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let sos = SosFilter::butter_highpass(4, 1_000.0, 48_000.0)?;
+    /// assert!(sos.magnitude_hz(0.0, 48_000.0)? < 1e-12);
+    /// assert!((sos.magnitude_hz(1_000.0, 48_000.0)? - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn butter_highpass(
         order: usize,
         cutoff_hz: f64,
@@ -150,7 +371,31 @@ impl SosFilter {
         )
     }
 
-    /// Komfort-Konstruktor für einen digitalen Butterworth-Bandpassfilter.
+    /// Convenience constructor for a digital Butterworth band-pass filter.
+    ///
+    /// # Arguments
+    /// * `order` – prototype filter order.
+    /// * `low_hz` – lower −3 dB edge in Hz.
+    /// * `high_hz` – upper −3 dB edge in Hz.
+    /// * `sample_rate_hz` – sample rate in Hz.
+    ///
+    /// # Returns
+    /// The designed Butterworth filter.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid order, sample rate or cutoff frequency.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let sos = SosFilter::butter_bandpass(2, 800.0, 1_200.0, 48_000.0)?;
+    /// assert!(sos.magnitude_hz(0.0, 48_000.0)? < 1e-12);
+    /// assert!((sos.magnitude_hz(800.0, 48_000.0)? - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+    /// assert!((sos.magnitude_hz(1_200.0, 48_000.0)? - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn butter_bandpass(
         order: usize,
         low_hz: f64,
@@ -165,7 +410,31 @@ impl SosFilter {
         )
     }
 
-    /// Komfort-Konstruktor für einen digitalen Butterworth-Bandsperrenfilter (Notch).
+    /// Convenience constructor for a digital Butterworth band-stop (notch) filter.
+    ///
+    /// # Arguments
+    /// * `order` – prototype filter order.
+    /// * `low_hz` – lower −3 dB edge in Hz.
+    /// * `high_hz` – upper −3 dB edge in Hz.
+    /// * `sample_rate_hz` – sample rate in Hz.
+    ///
+    /// # Returns
+    /// The designed Butterworth filter.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid order, sample rate or cutoff frequency.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let sos = SosFilter::butter_bandstop(2, 800.0, 1_200.0, 48_000.0)?;
+    /// assert!((sos.magnitude_hz(0.0, 48_000.0)? - 1.0).abs() < 1e-9);
+    /// assert!((sos.magnitude_hz(800.0, 48_000.0)? - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+    /// assert!(sos.magnitude_hz(980.0, 48_000.0)? < 0.1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn butter_bandstop(
         order: usize,
         low_hz: f64,
@@ -180,19 +449,93 @@ impl SosFilter {
         )
     }
 
-    /// Entwirft ein digitales Allpass-Phasenkorrekturglied 1. Ordnung als SOS-Filter.
+    /// Designs a first-order digital all-pass phase corrector as an SOS filter.
+    ///
+    /// # Arguments
+    /// * `break_hz` – break frequency in Hz.
+    /// * `sample_rate_hz` – sample rate in Hz.
+    ///
+    /// # Returns
+    /// The all-pass filter (unity magnitude at all frequencies).
+    ///
+    /// # Errors
+    /// Returns an error for an invalid break frequency or sample rate.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let ap = SosFilter::allpass_1st(1_000.0, 48_000.0)?;
+    /// for f in [10.0, 1_000.0, 10_000.0] {
+    ///     assert!((ap.magnitude_hz(f, 48_000.0)? - 1.0).abs() < 1e-9);
+    /// }
+    /// assert!(SosFilter::allpass_1st(-1.0, 48_000.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn allpass_1st(break_hz: f64, sample_rate_hz: f64) -> FilterResult<Self> {
         let zpk = design_digital_allpass_1st_zpk(break_hz, sample_rate_hz)?;
         Self::from_digital_zpk(&zpk)
     }
 
-    /// Entwirft ein digitales Allpass-Phasenkorrekturglied 2. Ordnung als SOS-Filter.
+    /// Designs a second-order digital all-pass phase corrector as an SOS filter.
+    ///
+    /// # Arguments
+    /// * `center_hz` – centre frequency in Hz.
+    /// * `q` – quality factor.
+    /// * `sample_rate_hz` – sample rate in Hz.
+    ///
+    /// # Returns
+    /// The all-pass filter (unity magnitude at all frequencies).
+    ///
+    /// # Errors
+    /// Returns an error for an invalid centre frequency, quality factor or sample rate.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let ap = SosFilter::allpass_2nd(1_000.0, 0.7, 48_000.0)?;
+    /// for f in [10.0, 1_000.0, 10_000.0] {
+    ///     assert!((ap.magnitude_hz(f, 48_000.0)? - 1.0).abs() < 1e-9);
+    /// }
+    /// assert!(ap.is_stable());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn allpass_2nd(center_hz: f64, q: f64, sample_rate_hz: f64) -> FilterResult<Self> {
         let zpk = design_digital_allpass_2nd_zpk(center_hz, q, sample_rate_hz)?;
         Self::from_digital_zpk(&zpk)
     }
 
-    /// Entwirft ein digitales IIR-Kammfilter (`Notch` oder `Peak`) als stabile SOS-Kaskade.
+    /// Designs a digital IIR comb filter (`Notch` or `Peak`) as a stable SOS cascade.
+    ///
+    /// # Arguments
+    /// * `f0_hz` – comb spacing in Hz; `sample_rate_hz / f0_hz` must be an integer ≥ 2.
+    /// * `q` – quality factor (> 1); the −3 dB bandwidth of each tooth is `f0_hz / q`.
+    /// * `kind` – [`CombKind::Notch`] or [`CombKind::Peak`].
+    /// * `pass_zero` – if `true`, the teeth are centred at `(k + 0.5) * f0_hz` instead of `k * f0_hz`.
+    /// * `sample_rate_hz` – sample rate in Hz.
+    ///
+    /// # Returns
+    /// The comb filter as an SOS cascade.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid sample rate, frequency, quality factor or a
+    /// delay order `sample_rate_hz / f0_hz` that is not an integer or exceeds the maximum (2048).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{CombKind, SosFilter};
+    ///
+    /// let comb = SosFilter::comb(50.0, 20.0, CombKind::Notch, true, 200.0)?;
+    /// // pass_zero = true: pass at 0 and 50 Hz, notch at 25 Hz.
+    /// assert!((comb.magnitude_hz(0.0, 200.0)? - 1.0).abs() < 1e-9);
+    /// assert!(comb.magnitude_hz(25.0, 200.0)? < 1e-9);
+    /// assert!(SosFilter::comb(70.0, 20.0, CombKind::Notch, false, 200.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn comb(
         f0_hz: f64,
         q: f64,
@@ -203,51 +546,193 @@ impl SosFilter {
         iircomb(f0_hz, q, kind, pass_zero, sample_rate_hz)
     }
 
-    /// Entwirft ein digitales Sperr-Kammfilter mit Nullstellen bei `k * f0_hz` (`pass_zero = false`).
+    /// Designs a digital notch comb filter with zeros at `k * f0_hz` (`pass_zero = false`).
+    ///
+    /// # Arguments
+    /// * `f0_hz` – comb spacing in Hz; `sample_rate_hz / f0_hz` must be an integer ≥ 2.
+    /// * `q` – quality factor (> 1).
+    /// * `sample_rate_hz` – sample rate in Hz.
+    ///
+    /// # Returns
+    /// The comb filter as an SOS cascade.
+    ///
+    /// # Errors
+    /// Returns an error for invalid parameters (see [`SosFilter::comb`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let comb = SosFilter::comb_notch(50.0, 20.0, 200.0)?;
+    /// assert!(comb.magnitude_hz(50.0, 200.0)? < 1e-9);
+    /// assert!((comb.magnitude_hz(25.0, 200.0)? - 1.0).abs() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn comb_notch(f0_hz: f64, q: f64, sample_rate_hz: f64) -> FilterResult<Self> {
         iircomb(f0_hz, q, CombKind::Notch, false, sample_rate_hz)
     }
 
-    /// Entwirft ein digitales Resonanz-Kammfilter mit Maxima bei `k * f0_hz` (`pass_zero = false`).
+    /// Designs a digital peak comb filter with maxima at `k * f0_hz` (`pass_zero = false`).
+    ///
+    /// # Arguments
+    /// * `f0_hz` – comb spacing in Hz; `sample_rate_hz / f0_hz` must be an integer ≥ 2.
+    /// * `q` – quality factor (> 1).
+    /// * `sample_rate_hz` – sample rate in Hz.
+    ///
+    /// # Returns
+    /// The comb filter as an SOS cascade.
+    ///
+    /// # Errors
+    /// Returns an error for invalid parameters (see [`SosFilter::comb`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let comb = SosFilter::comb_peak(50.0, 20.0, 200.0)?;
+    /// assert!((comb.magnitude_hz(50.0, 200.0)? - 1.0).abs() < 1e-9);
+    /// assert!(comb.magnitude_hz(25.0, 200.0)? < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn comb_peak(f0_hz: f64, q: f64, sample_rate_hz: f64) -> FilterResult<Self> {
         iircomb(f0_hz, q, CombKind::Peak, false, sample_rate_hz)
     }
 
-    /// Faktorisiert eine digitale [`DigitalTf`] in eine stabile SOS-Kaskade (`tf2sos`).
+    /// Factorises a digital [`DigitalTf`] into a stable SOS cascade (`tf2sos`).
+    ///
+    /// # Arguments
+    /// * `tf` – numerator/denominator polynomial representation.
+    ///
+    /// # Returns
+    /// The equivalent SOS cascade.
+    ///
+    /// # Errors
+    /// Returns an error if the root finding or factorisation fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{DigitalTf, SosFilter};
+    ///
+    /// let tf = DigitalTf::new(vec![0.2, 0.1, 0.05], vec![1.0, -0.5, 0.1])?;
+    /// let sos = SosFilter::from_tf(&tf)?;
+    /// let fs = 8_000.0;
+    /// let diff = sos.freq_response_hz(500.0, fs)? - tf.freq_response_hz(500.0, fs)?;
+    /// assert!(diff.norm() < 1e-10);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn from_tf(tf: &DigitalTf) -> FilterResult<Self> {
         tf.to_sos()
     }
 
-    /// Multipliziert alle Sektionen zu einer [`DigitalTf`] aus (`sos2tf`).
+    /// Multiplies all sections out into a single [`DigitalTf`] (`sos2tf`).
+    ///
+    /// # Returns
+    /// The overall transfer function as numerator/denominator polynomials.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, 48_000.0)?;
+    /// let tf = sos.to_tf();
+    /// let fs = 48_000.0;
+    /// let diff = sos.freq_response_hz(300.0, fs)? - tf.freq_response_hz(300.0, fs)?;
+    /// assert!(diff.norm() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn to_tf(&self) -> DigitalTf {
         sos2tf(self)
     }
 
-    /// Extrahiert Nullstellen, Pole und Gesamt-Gain exakt sektionsweise (`sos2zpk`).
+    /// Extracts zeros, poles and the overall gain exactly, section by section (`sos2zpk`).
+    ///
+    /// # Returns
+    /// The zero-pole-gain representation of the cascade.
+    ///
+    /// # Errors
+    /// Returns an error if a section cannot be converted.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, 48_000.0)?;
+    /// let zpk = sos.to_zpk()?;
+    /// assert_eq!(zpk.poles().len(), 4);
+    /// assert!(zpk.is_stable());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn to_zpk(&self) -> FilterResult<DigitalZpk> {
         sos2zpk(self)
     }
 
-    /// Schreibgeschützte Sicht auf alle kaskadierten Biquad-Sektionen.
+    /// Returns a read-only view of all cascaded biquad sections.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, 48_000.0)?;
+    /// assert_eq!(sos.sections().len(), 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn sections(&self) -> &[Biquad] {
         &self.sections
     }
 
-    /// Gibt `true` zurück, wenn jede Biquad-Sektion das Stabilitätskriterium erfüllt.
+    /// Returns `true` if every biquad section satisfies the stability criterion.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{Biquad, SosFilter};
+    ///
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, 48_000.0)?;
+    /// assert!(sos.is_stable());
+    /// let bad = SosFilter::from_sections(vec![Biquad::new([1.0, 0.0, 0.0], [1.0, 0.0, -1.5])?])?;
+    /// assert!(!bad.is_stable());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn is_stable(&self) -> bool {
         self.sections.iter().all(Biquad::is_stable)
     }
 
-    /// Berechnet die kumulativ skalierten Gleichgewichts-Anfangszustände aller Sektionen
-    /// für einen konstanten Eingangswert $x \equiv 1{,}0$ (analog `scipy.signal.sosfilt_zi`).
+    /// Computes the cumulatively scaled steady-state initial conditions of all sections
+    /// for a constant input $x \equiv 1.0$ (analogous to `scipy.signal.sosfilt_zi`).
+    ///
+    /// # Returns
+    /// One `[z1, z2]` state pair per section.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, 48_000.0)?;
+    /// let zi = sos.steady_state_zi();
+    /// assert_eq!(zi.len(), sos.sections().len());
+    ///
+    /// // Starting in steady state, a constant input yields a constant output.
+    /// let mut stream = sos.streaming();
+    /// stream.set_steady_state(1.0);
+    /// let y = stream.process_sample(1.0);
+    /// assert!((y - 1.0).abs() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn steady_state_zi(&self) -> Vec<[f64; 2]> {
         let mut zi = Vec::with_capacity(self.sections.len());
         self.write_steady_state_zi(&mut zi);
         zi
     }
 
-    /// Schreibt die normierten Gleichgewichts-Anfangszustände allokationsarm in `out`.
+    /// Writes the normalised steady-state initial conditions into `out`, reusing its allocation.
     pub(crate) fn write_steady_state_zi(&self, out: &mut Vec<[f64; 2]>) {
         out.clear();
         out.reserve(self.sections.len());
@@ -260,7 +745,24 @@ impl SosFilter {
         }
     }
 
-    /// Komplexer Frequenzgang $H(e^{j\omega})$ bei normierter Kreisfrequenz $\omega$ ($\text{rad/Sample}$).
+    /// Complex frequency response $H(e^{j\omega})$ at the normalised angular frequency $\omega$ ($\text{rad/sample}$).
+    ///
+    /// # Arguments
+    /// * `omega` – normalised angular frequency in rad/sample.
+    ///
+    /// # Returns
+    /// The product of all section responses.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, 48_000.0)?;
+    /// let h = sos.freq_response(0.0);
+    /// assert!((h.re - 1.0).abs() < 1e-12 && h.im.abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn freq_response(&self, omega: f64) -> Complex64 {
         self.sections
             .iter()
@@ -269,69 +771,264 @@ impl SosFilter {
             })
     }
 
-    /// Komplexer Frequenzgang $H(e^{j 2\pi f / f_s})$ bei Frequenz `freq_hz` in $\text{Hz}$.
+    /// Complex frequency response $H(e^{j 2\pi f / f_s})$ at the frequency `freq_hz` in $\text{Hz}$.
+    ///
+    /// # Arguments
+    /// * `freq_hz` – frequency in Hz.
+    /// * `sample_rate_hz` – sample rate in Hz.
+    ///
+    /// # Returns
+    /// The complex response.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid sample rate or a frequency outside `[0, fs/2]`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let fs = 48_000.0;
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, fs)?;
+    /// let h = sos.freq_response_hz(1_000.0, fs)?;
+    /// assert!((h.norm() - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-9);
+    /// assert!(sos.freq_response_hz(1_000.0, -1.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn freq_response_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<Complex64> {
         let omega = digital_freq_to_omega(freq_hz, sample_rate_hz)?;
         Ok(self.freq_response(omega))
     }
 
-    /// Linearer Betragsfrequenzgang $|H(f)|$ bei `freq_hz` in $\text{Hz}$.
+    /// Linear magnitude response $|H(f)|$ at `freq_hz` in $\text{Hz}$.
+    ///
+    /// # Arguments
+    /// * `freq_hz` – frequency in Hz.
+    /// * `sample_rate_hz` – sample rate in Hz.
+    ///
+    /// # Returns
+    /// The magnitude as a linear factor.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid sample rate or frequency.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let fs = 48_000.0;
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, fs)?;
+    /// assert!((sos.magnitude_hz(0.0, fs)? - 1.0).abs() < 1e-12);
+    /// assert!(sos.magnitude_hz(20_000.0, fs)? < 1e-6);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn magnitude_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         Ok(self.freq_response_hz(freq_hz, sample_rate_hz)?.norm())
     }
 
-    /// Linearer Betragsfrequenzgang $|H(f)|$ bei `freq_hz` in $\text{Hz}$.
+    /// Linear magnitude response $|H(f)|$ at `freq_hz` in $\text{Hz}$.
+    ///
+    /// # Deprecated
+    /// Use [`Self::magnitude_hz`] instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// #[allow(deprecated)]
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let fs = 48_000.0;
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, fs)?;
+    /// assert_eq!(sos.magnitude_at(1_000.0, fs)?, sos.magnitude_hz(1_000.0, fs)?);
+    /// # Ok(())
+    /// # }
+    /// ```
     #[deprecated(
         since = "0.4.0",
-        note = "Bitte die konsistenten `*_hz`-Methoden verwenden"
+        note = "Please use the consistent `*_hz` methods instead"
     )]
     pub fn magnitude_at(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         self.magnitude_hz(freq_hz, sample_rate_hz)
     }
 
-    /// Logarithmischer Betragsfrequenzgang $20\log_{10}|H(f)|$ in $\text{dB}$.
+    /// Logarithmic magnitude response $20\log_{10}|H(f)|$ in $\text{dB}$.
+    ///
+    /// # Arguments
+    /// * `freq_hz` – frequency in Hz.
+    /// * `sample_rate_hz` – sample rate in Hz.
+    ///
+    /// # Returns
+    /// The magnitude in dB.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid sample rate or frequency.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let fs = 48_000.0;
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, fs)?;
+    /// assert!((sos.magnitude_db_hz(1_000.0, fs)? + 3.0103).abs() < 1e-3);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn magnitude_db_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         Ok(mag_to_db(self.magnitude_hz(freq_hz, sample_rate_hz)?))
     }
 
-    /// Logarithmischer Betragsfrequenzgang $20\log_{10}|H(f)|$ in $\text{dB}$.
+    /// Logarithmic magnitude response $20\log_{10}|H(f)|$ in $\text{dB}$.
+    ///
+    /// # Deprecated
+    /// Use [`Self::magnitude_db_hz`] instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// #[allow(deprecated)]
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let fs = 48_000.0;
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, fs)?;
+    /// assert_eq!(sos.magnitude_db_at(1_000.0, fs)?, sos.magnitude_db_hz(1_000.0, fs)?);
+    /// # Ok(())
+    /// # }
+    /// ```
     #[deprecated(
         since = "0.4.0",
-        note = "Bitte die konsistenten `*_hz`-Methoden verwenden"
+        note = "Please use the consistent `*_hz` methods instead"
     )]
     pub fn magnitude_db_at(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         self.magnitude_db_hz(freq_hz, sample_rate_hz)
     }
 
-    /// Phasengang $\arg H(f)$ in Radiant.
+    /// Phase response $\arg H(f)$ in radians.
+    ///
+    /// # Arguments
+    /// * `freq_hz` – frequency in Hz.
+    /// * `sample_rate_hz` – sample rate in Hz.
+    ///
+    /// # Returns
+    /// The phase in radians, in `(-π, π]`.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid sample rate or frequency.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let fs = 48_000.0;
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, fs)?;
+    /// assert!(sos.phase_rad_hz(0.0, fs)?.abs() < 1e-12);
+    /// assert!(sos.phase_rad_hz(1_000.0, fs)? < 0.0); // low-pass lag
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn phase_rad_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         Ok(self.freq_response_hz(freq_hz, sample_rate_hz)?.arg())
     }
 
-    /// Phasengang $\arg H(f)$ in Radiant.
+    /// Phase response $\arg H(f)$ in radians.
+    ///
+    /// # Deprecated
+    /// Use [`Self::phase_rad_hz`] instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// #[allow(deprecated)]
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let fs = 48_000.0;
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, fs)?;
+    /// assert_eq!(sos.phase_rad_at(1_000.0, fs)?, sos.phase_rad_hz(1_000.0, fs)?);
+    /// # Ok(())
+    /// # }
+    /// ```
     #[deprecated(
         since = "0.4.0",
-        note = "Bitte die konsistenten `*_hz`-Methoden verwenden"
+        note = "Please use the consistent `*_hz` methods instead"
     )]
     pub fn phase_rad_at(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         self.phase_rad_hz(freq_hz, sample_rate_hz)
     }
 
-    /// Phasengang $\arg H(f)$ in Grad.
+    /// Phase response $\arg H(f)$ in degrees.
+    ///
+    /// # Arguments
+    /// * `freq_hz` – frequency in Hz.
+    /// * `sample_rate_hz` – sample rate in Hz.
+    ///
+    /// # Returns
+    /// The phase in degrees, in `(-180, 180]`.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid sample rate or frequency.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let fs = 48_000.0;
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, fs)?;
+    /// let rad = sos.phase_rad_hz(1_000.0, fs)?;
+    /// assert!((sos.phase_deg_hz(1_000.0, fs)? - rad.to_degrees()).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn phase_deg_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         Ok(self.phase_rad_hz(freq_hz, sample_rate_hz)?.to_degrees())
     }
 
-    /// Phasengang $\arg H(f)$ in Grad.
+    /// Phase response $\arg H(f)$ in degrees.
+    ///
+    /// # Deprecated
+    /// Use [`Self::phase_deg_hz`] instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// #[allow(deprecated)]
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let fs = 48_000.0;
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, fs)?;
+    /// assert_eq!(sos.phase_deg_at(1_000.0, fs)?, sos.phase_deg_hz(1_000.0, fs)?);
+    /// # Ok(())
+    /// # }
+    /// ```
     #[deprecated(
         since = "0.4.0",
-        note = "Bitte die konsistenten `*_hz`-Methoden verwenden"
+        note = "Please use the consistent `*_hz` methods instead"
     )]
     pub fn phase_deg_at(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         self.phase_deg_hz(freq_hz, sample_rate_hz)
     }
 
-    /// Analytische Gruppenlaufzeit $\tau_g(\omega)$ in Samples.
+    /// Analytic group delay $\tau_g(\omega)$ in samples (sum over all sections).
+    ///
+    /// # Arguments
+    /// * `omega` – normalised angular frequency in rad/sample.
+    ///
+    /// # Returns
+    /// The group delay in samples.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, 48_000.0)?;
+    /// // A causal low-pass has positive group delay in its passband.
+    /// assert!(sos.group_delay_samples(0.01) > 0.0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn group_delay_samples(&self, omega: f64) -> f64 {
         self.sections
             .iter()
@@ -339,18 +1036,84 @@ impl SosFilter {
             .sum()
     }
 
-    /// Analytische Gruppenlaufzeit $\tau_g(f)$ in Sekunden bei Frequenz `freq_hz` in $\text{Hz}$.
+    /// Analytic group delay $\tau_g(f)$ in seconds at frequency `freq_hz` in $\text{Hz}$.
+    ///
+    /// # Arguments
+    /// * `freq_hz` – frequency in Hz.
+    /// * `sample_rate_hz` – sample rate in Hz.
+    ///
+    /// # Returns
+    /// The group delay in seconds.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid sample rate or frequency.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let fs = 48_000.0;
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, fs)?;
+    /// let omega = 2.0 * std::f64::consts::PI * 100.0 / fs;
+    /// let tau = sos.group_delay_seconds(100.0, fs)?;
+    /// assert!((tau - sos.group_delay_samples(omega) / fs).abs() < 1e-15);
+    /// assert!(tau > 0.0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn group_delay_seconds(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         let omega = digital_freq_to_omega(freq_hz, sample_rate_hz)?;
         Ok(self.group_delay_samples(omega) / sample_rate_hz)
     }
 
-    /// Batch-Auswertung $H(e^{j\omega})$ für normierte Kreisfrequenzen ($\text{rad/Sample}$).
+    /// Batch evaluation of $H(e^{j\omega})$ for normalised angular frequencies ($\text{rad/sample}$).
+    ///
+    /// # Arguments
+    /// * `omegas` – normalised angular frequencies in rad/sample.
+    ///
+    /// # Returns
+    /// One complex response value per entry of `omegas`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let sos = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?;
+    /// let h = sos.freqz(&[0.0, 0.5, 1.0]);
+    /// assert_eq!(h.len(), 3);
+    /// assert_eq!(h[1], sos.freq_response(0.5));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn freqz(&self, omegas: &[f64]) -> Vec<Complex64> {
         omegas.iter().map(|&w| self.freq_response(w)).collect()
     }
 
-    /// Batch-Auswertung $H(e^{j 2\pi f / f_s})$ für Frequenzen in $\text{Hz}$.
+    /// Batch evaluation of $H(e^{j 2\pi f / f_s})$ for frequencies in $\text{Hz}$.
+    ///
+    /// # Arguments
+    /// * `freqs_hz` – frequencies in Hz.
+    /// * `sample_rate_hz` – sample rate in Hz.
+    ///
+    /// # Returns
+    /// One complex response value per entry of `freqs_hz`.
+    ///
+    /// # Errors
+    /// Returns an error if the sample rate or any frequency is invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let fs = 48_000.0;
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, fs)?;
+    /// let h = sos.freqz_hz(&[0.0, 1_000.0, 5_000.0], fs)?;
+    /// assert_eq!(h.len(), 3);
+    /// assert_eq!(h[1], sos.freq_response_hz(1_000.0, fs)?);
+    /// assert!(sos.freqz_hz(&[0.0, 1.0e9], fs).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn freqz_hz(&self, freqs_hz: &[f64], sample_rate_hz: f64) -> FilterResult<Vec<Complex64>> {
         freqs_hz
             .iter()
@@ -358,7 +1121,27 @@ impl SosFilter {
             .collect()
     }
 
-    /// Diskrete Impulsantwort $h[0..num\_samples]$ bei Einheitsimpuls $x = [1, 0, 0, \dots]$.
+    /// Discrete impulse response $h[0..num\_samples]$ for the unit impulse $x = [1, 0, 0, \dots]$.
+    ///
+    /// # Arguments
+    /// * `num_samples` – number of output samples.
+    ///
+    /// # Returns
+    /// The first `num_samples` samples of the impulse response.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let sos = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?;
+    /// let h = sos.impulse_response(2_000);
+    /// assert_eq!(h.len(), 2_000);
+    /// // The sum of the impulse response approaches the DC gain.
+    /// let sum: f64 = h.iter().sum();
+    /// assert!((sum - 1.0).abs() < 1e-6);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn impulse_response(&self, num_samples: usize) -> Vec<f64> {
         let mut s = self.streaming();
         let mut out = Vec::with_capacity(num_samples);
@@ -368,7 +1151,25 @@ impl SosFilter {
         out
     }
 
-    /// Diskrete Sprungantwort $s[0..num\_samples]$ bei Einheitssprung $x \equiv 1$.
+    /// Discrete step response $s[0..num\_samples]$ for the unit step $x \equiv 1$.
+    ///
+    /// # Arguments
+    /// * `num_samples` – number of output samples.
+    ///
+    /// # Returns
+    /// The first `num_samples` samples of the step response.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let sos = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?;
+    /// let s = sos.step_response(2_000);
+    /// assert_eq!(s.len(), 2_000);
+    /// assert!((s[1_999] - 1.0).abs() < 1e-6);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn step_response(&self, num_samples: usize) -> Vec<f64> {
         let mut s = self.streaming();
         let mut out = Vec::with_capacity(num_samples);
@@ -378,7 +1179,23 @@ impl SosFilter {
         out
     }
 
-    /// Überführt dieses Filter in eine zustandsbehaftete Streaming-Instanz.
+    /// Converts this filter into a stateful streaming instance (all states zero).
+    ///
+    /// # Returns
+    /// A [`StreamingSos`] taking ownership of the filter.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let sos = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?;
+    /// let expected = sos.impulse_response(4);
+    /// let mut stream = sos.into_streaming();
+    /// let got: Vec<f64> = [1.0, 0.0, 0.0, 0.0].iter().map(|&x| stream.process_sample(x)).collect();
+    /// assert_eq!(got, expected);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn into_streaming(self) -> StreamingSos {
         let states = vec![[0.0; 2]; self.sections.len()];
         StreamingSos {
@@ -387,14 +1204,40 @@ impl SosFilter {
         }
     }
 
-    /// Erzeugt eine neue zustandsbehaftete Streaming-Instanz als Klon dieses Filters.
+    /// Creates a new stateful streaming instance from a clone of this filter.
+    ///
+    /// # Returns
+    /// A fresh [`StreamingSos`] with zero state; the original filter is left untouched.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let sos = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?;
+    /// let mut a = sos.streaming();
+    /// let mut b = sos.streaming();
+    /// assert_eq!(a.process_sample(1.0), b.process_sample(1.0));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn streaming(&self) -> StreamingSos {
         self.clone().into_streaming()
     }
 }
 
-/// Zustandsbehaftete Streaming-Ausführung eines [`SosFilter`] in
-/// *Direct Form II Transposed* (numerisch robust, 2 Verzögerungsspeicher pro Biquad).
+/// Stateful streaming execution of an [`SosFilter`] in
+/// *Direct Form II Transposed* (numerically robust, two delay registers per biquad).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::SosFilter;
+///
+/// let mut stream = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?.into_streaming();
+/// let y = stream.process_sample(1.0);
+/// assert!(y > 0.0 && y < 1.0);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct StreamingSos {
     filter: SosFilter,
@@ -402,13 +1245,41 @@ pub struct StreamingSos {
 }
 
 impl StreamingSos {
-    /// Setzt alle internen Filterzustände auf `0.0` zurück.
+    /// Resets all internal filter states to `0.0`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let mut st = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?.into_streaming();
+    /// let first = st.process_sample(1.0);
+    /// st.process_sample(0.5);
+    /// st.reset();
+    /// assert_eq!(st.process_sample(1.0), first);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn reset(&mut self) {
         self.states.fill([0.0, 0.0]);
     }
 
-    /// Initialisiert die internen Filterzustände auf den eingeschwungenen Zustand
-    /// für einen konstanten Eingangswert `x0`.
+    /// Initialises the internal filter states to the steady state
+    /// for a constant input value `x0`.
+    ///
+    /// # Arguments
+    /// * `x0` – constant input level assumed to have been applied indefinitely.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let mut st = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?.into_streaming();
+    /// st.set_steady_state(2.0);
+    /// let y = st.process_sample(2.0);
+    /// assert!((y - 2.0).abs() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn set_steady_state(&mut self, x0: f64) {
         let unit_zi = self.filter.steady_state_zi();
         for (state, zi) in self.states.iter_mut().zip(unit_zi.iter()) {
@@ -416,7 +1287,24 @@ impl StreamingSos {
         }
     }
 
-    /// Verarbeitet ein einzelnes Sample und gibt das gefilterte Sample zurück.
+    /// Processes a single sample and returns the filtered sample.
+    ///
+    /// # Arguments
+    /// * `x` – input sample.
+    ///
+    /// # Returns
+    /// The filtered output sample.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let mut st = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?.into_streaming();
+    /// let first_b0 = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?.sections()[0].b()[0];
+    /// assert!((st.process_sample(1.0) - first_b0).abs() < 1e-15);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn process_sample(&mut self, mut x: f64) -> f64 {
         for (sec, state) in self.filter.sections.iter().zip(self.states.iter_mut()) {
@@ -429,14 +1317,52 @@ impl StreamingSos {
         x
     }
 
-    /// Filtert ein Slice *in-place*, ohne zusätzlichen Speicher zu allokieren.
+    /// Filters a slice *in place* without allocating additional memory.
+    ///
+    /// # Arguments
+    /// * `samples` – samples to filter; overwritten with the output.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let mut st = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?.into_streaming();
+    /// let mut buf = [1.0; 4];
+    /// st.process_chunk_in_place(&mut buf);
+    /// let expected = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?.step_response(4);
+    /// assert_eq!(buf.to_vec(), expected);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn process_chunk_in_place(&mut self, samples: &mut [f64]) {
         for s in samples {
             *s = self.process_sample(*s);
         }
     }
 
-    /// Filtert `input` in `out`, ohne zusätzlichen Speicher zu allokieren.
+    /// Filters `input` into `out` without allocating additional memory.
+    ///
+    /// # Arguments
+    /// * `input` – input samples.
+    /// * `out` – output buffer; must have the same length as `input`.
+    ///
+    /// # Errors
+    /// Returns [`FilterError::BufferLengthMismatch`] if `input.len() != out.len()`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let mut st = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?.into_streaming();
+    /// let input = [1.0; 4];
+    /// let mut out = [0.0; 4];
+    /// st.process_into(&input, &mut out)?;
+    /// assert_eq!(out.to_vec(), SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?.step_response(4));
+    /// let mut short = [0.0; 3];
+    /// assert!(st.process_into(&input, &mut short).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn process_into(&mut self, input: &[f64], out: &mut [f64]) -> FilterResult<()> {
         if input.len() != out.len() {
             return Err(FilterError::BufferLengthMismatch {
@@ -450,19 +1376,67 @@ impl StreamingSos {
         Ok(())
     }
 
-    /// Initialisiert die internen `f64`-Filterzustände auf den stationären `f32`-Gleichanteil `x0`.
+    /// Initialises the internal `f64` filter states to the stationary `f32` DC level `x0`.
+    ///
+    /// # Arguments
+    /// * `x0` – constant input level.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let mut st = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?.into_streaming();
+    /// st.set_steady_state_f32(1.0);
+    /// assert!((st.process_sample_f32(1.0) - 1.0).abs() < 1e-6);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn set_steady_state_f32(&mut self, x0: f32) {
         self.set_steady_state(f64::from(x0));
     }
 
-    /// Verarbeitet ein einzelnes `f32`-Sample mit interner `f64`-Zustandsarithmetik.
+    /// Processes a single `f32` sample using internal `f64` state arithmetic.
+    ///
+    /// # Arguments
+    /// * `x` – input sample.
+    ///
+    /// # Returns
+    /// The filtered output sample.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let mut st = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?.into_streaming();
+    /// let mut st64 = st.clone();
+    /// let y32 = st.process_sample_f32(1.0);
+    /// let y64 = st64.process_sample(1.0);
+    /// assert!((f64::from(y32) - y64).abs() < 1e-6);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn process_sample_f32(&mut self, x: f32) -> f32 {
         self.process_sample(f64::from(x)) as f32
     }
 
-    /// Filtert ein `f32`-Slice *in-place* (interne `f64`-Zustände, allokationsfrei).
+    /// Filters an `f32` slice *in place* (internal `f64` states, allocation-free).
+    ///
+    /// # Arguments
+    /// * `samples` – samples to filter; overwritten with the output.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let mut st = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?.into_streaming();
+    /// let mut buf = [1.0_f32; 4];
+    /// st.process_chunk_f32(&mut buf);
+    /// assert!(buf[3] > buf[0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn process_chunk_f32(&mut self, samples: &mut [f32]) {
         for s in samples {
@@ -470,13 +1444,52 @@ impl StreamingSos {
         }
     }
 
-    /// Filtert ein `f32`-Slice *in-place* (Alias zu [`Self::process_chunk_f32`]).
+    /// Filters an `f32` slice *in place* (alias for [`Self::process_chunk_f32`]).
+    ///
+    /// # Arguments
+    /// * `samples` – samples to filter; overwritten with the output.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let mut st = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?.into_streaming();
+    /// let mut a = [1.0_f32; 4];
+    /// let mut b = a;
+    /// st.clone().process_chunk_f32(&mut a);
+    /// st.process_chunk_in_place_f32(&mut b);
+    /// assert_eq!(a, b);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn process_chunk_in_place_f32(&mut self, samples: &mut [f32]) {
         self.process_chunk_f32(samples);
     }
 
-    /// Filtert `input` (`f32`) allokationsfrei in `out` (`f32`) mit internen `f64`-Zuständen.
+    /// Filters `input` (`f32`) into `out` (`f32`) without allocation, using internal `f64` states.
+    ///
+    /// # Arguments
+    /// * `input` – input samples.
+    /// * `out` – output buffer; must have the same length as `input`.
+    ///
+    /// # Errors
+    /// Returns [`FilterError::BufferLengthMismatch`] if `input.len() != out.len()`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{SosFilter};
+    ///
+    /// let mut st = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?.into_streaming();
+    /// let input = [1.0_f32; 4];
+    /// let mut out = [0.0_f32; 4];
+    /// st.process_into_f32(&input, &mut out)?;
+    /// assert!(out[3] > out[0]);
+    /// let mut short = [0.0_f32; 2];
+    /// assert!(st.process_into_f32(&input, &mut short).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn process_into_f32(&mut self, input: &[f32], out: &mut [f32]) -> FilterResult<()> {
         if input.len() != out.len() {
             return Err(FilterError::BufferLengthMismatch {
@@ -491,7 +1504,7 @@ impl StreamingSos {
     }
 }
 
-/// Validiert Kammfilter-Parameter und gibt `(n, b0, b_n, a_n)` zurück.
+/// Validates comb-filter parameters and returns `(n, b0, b_n, a_n)`.
 fn comb_params(
     f0_hz: f64,
     q: f64,
@@ -541,7 +1554,32 @@ fn comb_params(
     Ok((n, b0, b_n, a_n))
 }
 
-/// Erzeugt ein digitales IIR-Kammfilter in Übertragungsfunktionsform (`scipy.signal.iircomb`).
+/// Creates a digital IIR comb filter in transfer-function form (`scipy.signal.iircomb`).
+///
+/// # Arguments
+/// * `f0_hz` – comb spacing in Hz; `sample_rate_hz / f0_hz` must be an integer ≥ 2.
+/// * `q` – quality factor (> 1).
+/// * `kind` – [`CombKind::Notch`] or [`CombKind::Peak`].
+/// * `pass_zero` – if `true`, the teeth are centred at `(k + 0.5) * f0_hz`.
+/// * `sample_rate_hz` – sample rate in Hz.
+///
+/// # Returns
+/// The comb filter as a [`DigitalTf`] with `N + 1` coefficients, `N = fs / f0`.
+///
+/// # Errors
+/// Returns an error for an invalid sample rate, frequency, quality factor or an
+/// order `N` that is not an integer or exceeds 2048.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{CombKind, iircomb_tf};
+///
+/// let tf = iircomb_tf(50.0, 20.0, CombKind::Notch, false, 200.0)?;
+/// assert!(tf.freq_response_hz(50.0, 200.0)?.norm() < 1e-9);
+/// assert!(iircomb_tf(50.0, 0.5, CombKind::Notch, false, 200.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn iircomb_tf(
     f0_hz: f64,
     q: f64,
@@ -559,7 +1597,7 @@ pub fn iircomb_tf(
     DigitalTf::new(b, a)
 }
 
-/// Erzeugt die `n` exakten, exakt konjugiert-symmetrischen Wurzeln von $z^n = \text{rhs}$.
+/// Generates the `n` roots of $z^n = \text{rhs}$ with exact conjugate symmetry.
 fn nth_roots_symmetric(n: usize, radius: f64, positive_rhs: bool) -> Vec<Complex64> {
     if radius == 0.0 {
         return vec![Complex64::new(0.0, 0.0); n];
@@ -592,8 +1630,35 @@ fn nth_roots_symmetric(n: usize, radius: f64, positive_rhs: bool) -> Vec<Complex
     out
 }
 
-/// Erzeugt ein digitales IIR-Kammfilter als numerisch stabile [`SosFilter`]-Kaskade
-/// über analytische Pol-/Nullstellenfaktorisierung (`scipy.signal.iircomb`).
+/// Creates a digital IIR comb filter as a numerically stable [`SosFilter`] cascade
+/// via analytic pole/zero factorisation (`scipy.signal.iircomb`).
+///
+/// # Arguments
+/// * `f0_hz` – comb spacing in Hz; `sample_rate_hz / f0_hz` must be an integer ≥ 2.
+/// * `q` – quality factor (> 1).
+/// * `kind` – [`CombKind::Notch`] or [`CombKind::Peak`].
+/// * `pass_zero` – if `true`, the teeth are centred at `(k + 0.5) * f0_hz`.
+/// * `sample_rate_hz` – sample rate in Hz.
+///
+/// # Returns
+/// The comb filter as a stable SOS cascade.
+///
+/// # Errors
+/// Returns an error for an invalid sample rate, frequency, quality factor or an
+/// order `N = fs / f0` that is not an integer or exceeds 2048.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{CombKind, iircomb};
+///
+/// let peak = iircomb(50.0, 20.0, CombKind::Peak, false, 200.0)?;
+/// assert!(peak.is_stable());
+/// assert!((peak.magnitude_hz(50.0, 200.0)? - 1.0).abs() < 1e-9);
+/// assert!(peak.magnitude_hz(25.0, 200.0)? < 1e-9);
+/// assert!(iircomb(70.0, 20.0, CombKind::Peak, false, 200.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn iircomb(
     f0_hz: f64,
     q: f64,
@@ -640,13 +1705,13 @@ mod tests {
             }
 
             if !pass_zero {
-                // Kerben bei k * 50 Hz (0, 50, 100), Maxima bei 25, 75.
+                // Notches at k * 50 Hz (0, 50, 100), maxima at 25, 75.
                 assert!(notch_sos.magnitude_hz(0.0, fs).unwrap() < 1e-12);
                 assert!(notch_sos.magnitude_hz(50.0, fs).unwrap() < 1e-12);
                 assert_abs_diff_eq!(notch_sos.magnitude_hz(25.0, fs).unwrap(), 1.0, epsilon = 1e-12);
                 assert_abs_diff_eq!(peak_sos.magnitude_hz(50.0, fs).unwrap(), 1.0, epsilon = 1e-12);
             } else {
-                // Durchlass bei k * 50 Hz (0, 50, 100), Kerben bei 25, 75.
+                // Pass at k * 50 Hz (0, 50, 100), notches at 25, 75.
                 assert_abs_diff_eq!(notch_sos.magnitude_hz(0.0, fs).unwrap(), 1.0, epsilon = 1e-12);
                 assert_abs_diff_eq!(notch_sos.magnitude_hz(50.0, fs).unwrap(), 1.0, epsilon = 1e-12);
                 assert!(notch_sos.magnitude_hz(25.0, fs).unwrap() < 1e-12);
@@ -654,7 +1719,7 @@ mod tests {
             }
         }
 
-        // Komfort-Konstruktoren & Validierung.
+        // Convenience constructors & validation.
         assert_eq!(
             SosFilter::comb_notch(f0, q, fs).unwrap(),
             iircomb(f0, q, CombKind::Notch, false, fs).unwrap()

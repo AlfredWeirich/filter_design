@@ -1,8 +1,16 @@
-//! Deterministische Mess-Signale für Akustik- und Impedanzmessungen:
-//! * Exponentieller Sinus-Sweep nach Farina inkl. inversem `-6 dB/Okt.`-Filter.
-//! * Maximalfolgen (MLS) der Ordnungen `4..=20` inkl. Zustandstabelle für die schnelle
-//!   Walsh-Hadamard-Transformation (FHT).
-//! * Deterministisches weißes und rosa Rauschen (Paul-Kellet-Filter) per Seed.
+//! Deterministic test signals for acoustic and impedance measurements:
+//! * Farina exponential sine sweep including the inverse `-6 dB/oct` filter.
+//! * Maximum-length sequences (MLS) of order `4..=20` including the state tables needed for
+//!   the fast Walsh-Hadamard transform (FHT).
+//! * Seeded, deterministic white and pink noise (Paul Kellet filter).
+//!
+//! ```
+//! use filter_design_measure::{LogSweepConfig, generate_log_sweep};
+//!
+//! let sweep = generate_log_sweep(LogSweepConfig::new(48_000.0, 0.5))?;
+//! assert_eq!(sweep.samples.len(), 24_000);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use core::f64::consts::{PI, TAU};
 
@@ -11,7 +19,23 @@ use num_complex::Complex64;
 
 use crate::error::{MeasureError, MeasureResult};
 
-/// Wandelt einen Pegel in $\text{dBFS}$ ($\le 0$) in eine lineare Spitzenamplitude in `(0, 1]` um.
+/// Converts a level in $\text{dBFS}$ ($\le 0$) into a linear peak amplitude in `(0, 1]`.
+///
+/// # Arguments
+/// * `level_dbfs` – level in dBFS; must be finite and `<= 0`.
+///
+/// # Errors
+/// [`MeasureError::InvalidParameter`] if the level is positive or not finite.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::dbfs_to_amplitude;
+///
+/// assert!((dbfs_to_amplitude(0.0)? - 1.0).abs() < 1e-12);
+/// assert!((dbfs_to_amplitude(-20.0)? - 0.1).abs() < 1e-12);
+/// assert!(dbfs_to_amplitude(3.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn dbfs_to_amplitude(level_dbfs: f64) -> MeasureResult<f64> {
     if !level_dbfs.is_finite() || level_dbfs > 0.0 {
         return Err(MeasureError::InvalidParameter {
@@ -23,7 +47,18 @@ pub fn dbfs_to_amplitude(level_dbfs: f64) -> MeasureResult<f64> {
     Ok(10.0_f64.powf(level_dbfs / 20.0))
 }
 
-/// Wandelt eine lineare Amplitude in $\text{dBFS}$ um.
+/// Converts a linear amplitude into $\text{dBFS}$.
+///
+/// The absolute value is used; zero or non-finite input yields `-inf`.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::amplitude_to_dbfs;
+///
+/// assert!((amplitude_to_dbfs(0.1) + 20.0).abs() < 1e-12);
+/// assert!((amplitude_to_dbfs(-1.0)).abs() < 1e-12);
+/// assert_eq!(amplitude_to_dbfs(0.0), f64::NEG_INFINITY);
+/// ```
 #[inline]
 pub fn amplitude_to_dbfs(amp: f64) -> f64 {
     let a = amp.abs();
@@ -34,19 +69,39 @@ pub fn amplitude_to_dbfs(amp: f64) -> f64 {
     }
 }
 
-/// Fensterform für Ein- und Ausblendrampen an Stimulus-Rändern.
+/// Window shape of fade-in / fade-out ramps at the edges of a stimulus.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FadeWindow {
-    /// Keine Rampe.
+    /// No ramp.
     None,
-    /// Lineare Rampe.
+    /// Linear ramp.
     Linear,
-    /// Glatte Raised-Cosine-(Hann-)Rampe.
+    /// Smooth raised-cosine (Hann) ramp.
     RaisedCosine,
 }
 
-/// Wendet eine Ein- und Ausblendrampe *in-place* auf `samples` an.
+/// Applies a fade-in and fade-out ramp *in place* to `samples`.
+///
+/// # Arguments
+/// * `samples` – signal to modify.
+/// * `fade_in_samples` / `fade_out_samples` – ramp lengths in samples.
+/// * `window` – ramp shape; [`FadeWindow::None`] leaves the signal untouched.
+///
+/// # Errors
+/// [`MeasureError::InvalidParameter`] if the ramps together exceed the signal length.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{FadeWindow, apply_fade_in_out};
+///
+/// let mut x = vec![1.0; 10];
+/// apply_fade_in_out(&mut x, 4, 4, FadeWindow::Linear)?;
+/// assert_eq!(x[0], 0.0);
+/// assert_eq!(x[5], 1.0);
+/// assert!(apply_fade_in_out(&mut x, 8, 8, FadeWindow::Linear).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn apply_fade_in_out(
     samples: &mut [f64],
     fade_in_samples: usize,
@@ -89,27 +144,43 @@ pub fn apply_fade_in_out(
     Ok(())
 }
 
-/// Konfiguration eines exponentiellen Sinus-Sweeps nach Farina.
+/// Configuration of a Farina exponential sine sweep.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LogSweepConfig {
-    /// Abtastrate in $\text{Hz}$.
+    /// Sample rate in $\text{Hz}$.
     pub sample_rate_hz: f64,
-    /// Startfrequenz $f_1$ in $\text{Hz}$.
+    /// Start frequency $f_1$ in $\text{Hz}$.
     pub f_start_hz: f64,
-    /// Endfrequenz $f_2 < f_s / 2$ in $\text{Hz}$.
+    /// End frequency $f_2 < f_s / 2$ in $\text{Hz}$.
     pub f_end_hz: f64,
-    /// Sweep-Dauer $T$ in Sekunden.
+    /// Sweep duration $T$ in seconds.
     pub duration_seconds: f64,
-    /// Spitzenpegel in $\text{dBFS}$ ($\le 0$).
+    /// Peak level in $\text{dBFS}$ ($\le 0$).
     pub level_dbfs: f64,
-    /// Einblenddauer in Sekunden.
+    /// Fade-in duration in seconds.
     pub fade_in_seconds: f64,
-    /// Ausblenddauer in Sekunden.
+    /// Fade-out duration in seconds.
     pub fade_out_seconds: f64,
 }
 
 impl LogSweepConfig {
-    /// Praxisüblicher Standard-Sweep (`20 Hz .. 20 kHz`, `-12 dBFS`, `20 ms` / `5 ms` Rampen).
+    /// Typical default sweep (`20 Hz .. 20 kHz`, `-12 dBFS`, `20 ms` / `5 ms` ramps).
+    ///
+    /// The end frequency is limited to `0.45 * sample_rate_hz`.
+    ///
+    /// # Arguments
+    /// * `sample_rate_hz` – sample rate in Hz.
+    /// * `duration_seconds` – sweep duration in seconds.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::LogSweepConfig;
+    ///
+    /// let cfg = LogSweepConfig::new(48_000.0, 2.0);
+    /// assert_eq!(cfg.f_start_hz, 20.0);
+    /// assert_eq!(cfg.f_end_hz, 20_000.0);
+    /// assert_eq!(cfg.level_dbfs, -12.0);
+    /// ```
     pub fn new(sample_rate_hz: f64, duration_seconds: f64) -> Self {
         Self {
             sample_rate_hz,
@@ -123,28 +194,57 @@ impl LogSweepConfig {
     }
 }
 
-/// Erzeugter exponentieller Sinus-Sweep inklusive zeitumgekehrtem inversem Filter.
+/// Generated exponential sine sweep including its time-reversed inverse filter.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogSweep {
-    /// Verwendete Konfiguration.
+    /// Configuration used to generate the sweep.
     pub config: LogSweepConfig,
-    /// Vorwärts-Sweep-Samples $s[n]$.
+    /// Forward sweep samples $s\[n\]$.
     pub samples: Vec<f64>,
-    /// Zeitumgekehrtes, `-6 dB/Okt.`-gewichtetes inverses Filter $s_{\text{inv}}[n]$
-    /// (normiert auf Durchlassverstärkung `1.0`).
+    /// Time-reversed, `-6 dB/oct`-weighted inverse filter $s_{\text{inv}}\[n\]$
+    /// (normalised to unity pass-band gain).
     pub inverse_filter: Vec<f64>,
     rate_l: f64,
 }
 
 impl LogSweep {
-    /// Sweep-Zeitkonstante $L = T / \ln(f_2 / f_1)$ in Sekunden pro Neper.
+    /// Sweep time constant $L = T / \ln(f_2 / f_1)$ in seconds per neper.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::{LogSweepConfig, generate_log_sweep};
+    ///
+    /// let cfg = LogSweepConfig::new(48_000.0, 1.0);
+    /// let sweep = generate_log_sweep(cfg)?;
+    /// let expected = 1.0 / (cfg.f_end_hz / cfg.f_start_hz).ln();
+    /// assert!((sweep.rate_seconds_per_neper() - expected).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn rate_seconds_per_neper(&self) -> f64 {
         self.rate_l
     }
 
-    /// Position der `harmonic`-ten harmonischen Impulsantwort ($m \ge 2$) **vor** dem
-    /// linearen Hauptpeak in Samples: $\Delta n_m = f_s \cdot L \cdot \ln m$.
+    /// Position of the `harmonic`-th harmonic impulse response ($m \ge 2$) **before** the
+    /// linear main peak, in samples: $\Delta n_m = f_s \cdot L \cdot \ln m$.
+    ///
+    /// # Arguments
+    /// * `harmonic` – harmonic order, must be `>= 2`.
+    ///
+    /// # Errors
+    /// [`MeasureError::InvalidParameter`] if `harmonic < 2`.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::{LogSweepConfig, generate_log_sweep};
+    ///
+    /// let sweep = generate_log_sweep(LogSweepConfig::new(48_000.0, 1.0))?;
+    /// let d2 = sweep.harmonic_offset_samples(2)?;
+    /// let d3 = sweep.harmonic_offset_samples(3)?;
+    /// assert!(d2 > 0.0 && d3 > d2);
+    /// assert!(sweep.harmonic_offset_samples(1).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn harmonic_offset_samples(&self, harmonic: usize) -> MeasureResult<f64> {
         if harmonic < 2 {
             return Err(MeasureError::InvalidParameter {
@@ -156,7 +256,24 @@ impl LogSweep {
         Ok(self.config.sample_rate_hz * self.rate_l * (harmonic as f64).ln())
     }
 
-    /// Hängt `silence_seconds` Nullen an den Sweep an (für Raum-Nachhallzeit bei der Messung).
+    /// Appends `silence_seconds` of zeros to the sweep (to capture room decay during measurement).
+    ///
+    /// # Arguments
+    /// * `silence_seconds` – trailing silence in seconds, finite and `>= 0`.
+    ///
+    /// # Errors
+    /// [`MeasureError::InvalidParameter`] for a negative or non-finite duration.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::{LogSweepConfig, generate_log_sweep};
+    ///
+    /// let sweep = generate_log_sweep(LogSweepConfig::new(48_000.0, 0.5))?;
+    /// let padded = sweep.with_post_silence(0.25)?;
+    /// assert_eq!(padded.len(), sweep.samples.len() + 12_000);
+    /// assert_eq!(*padded.last().unwrap(), 0.0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn with_post_silence(&self, silence_seconds: f64) -> MeasureResult<Vec<f64>> {
         if !silence_seconds.is_finite() || silence_seconds < 0.0 {
             return Err(MeasureError::InvalidParameter {
@@ -173,7 +290,33 @@ impl LogSweep {
     }
 }
 
-/// Erzeugt einen exponentiellen Sinus-Sweep nach Farina inkl. normiertem inversem Filter.
+/// Generates a Farina exponential sine sweep including a normalised inverse filter.
+///
+/// # Arguments
+/// * `config` – sweep parameters; requires `0 < f_start_hz < f_end_hz < sample_rate_hz / 2`.
+///
+/// # Returns
+/// A [`LogSweep`] with the forward sweep and its inverse filter.
+///
+/// # Errors
+/// [`MeasureError::InvalidParameter`] for invalid sample rate, frequency range, duration,
+/// level or fade settings.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{LogSweepConfig, generate_log_sweep};
+///
+/// let sweep = generate_log_sweep(LogSweepConfig::new(48_000.0, 1.0))?;
+/// assert_eq!(sweep.samples.len(), 48_000);
+/// assert_eq!(sweep.inverse_filter.len(), sweep.samples.len());
+/// let peak = sweep.samples.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+/// assert!(peak <= 10f64.powf(-12.0 / 20.0) + 1e-9);
+///
+/// let mut bad = LogSweepConfig::new(48_000.0, 1.0);
+/// bad.f_end_hz = 30_000.0; // above Nyquist
+/// assert!(generate_log_sweep(bad).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn generate_log_sweep(config: LogSweepConfig) -> MeasureResult<LogSweep> {
     if !config.sample_rate_hz.is_finite() || config.sample_rate_hz <= 0.0 {
         return Err(MeasureError::InvalidParameter {
@@ -240,14 +383,14 @@ pub fn generate_log_sweep(config: LogSweepConfig) -> MeasureResult<LogSweep> {
     }
     apply_fade_in_out(&mut samples, fade_in, fade_out, FadeWindow::RaisedCosine)?;
 
-    // Farinas zeitumgekehrtes, exponentiell gewichtetes inverses Filter: s_inv[i] = s[N-1-i] * exp(-t_rev / L).
+    // Farina's time-reversed, exponentially weighted inverse filter: s_inv[i] = s[N-1-i] * exp(-t_rev / L).
     let mut inverse_filter = Vec::with_capacity(n);
     for i in 0..n {
         let t_rev = ((n - 1 - i) as f64) / config.sample_rate_hz;
         inverse_filter.push(samples[n - 1 - i] * (-t_rev / rate_l).exp());
     }
 
-    // Normierung über die lineare Faltung am geometrischen Bandmitten-Bin.
+    // Normalise via linear convolution at the geometric band-centre bin.
     let n_fft = (2 * n).next_power_of_two();
     let mut s_buf = vec![Complex64::new(0.0, 0.0); n_fft];
     let mut inv_buf = vec![Complex64::new(0.0, 0.0); n_fft];
@@ -276,8 +419,8 @@ pub fn generate_log_sweep(config: LogSweepConfig) -> MeasureResult<LogSweep> {
     })
 }
 
-/// Liefert die Feedback-Maske (ohne das führende $x^m$-Bit) eines primitiven Polynoms
-/// über $\text{GF}(2)$ für Ordnungen `4..=20`.
+/// Returns the feedback mask (without the leading $x^m$ bit) of a primitive polynomial
+/// over $\text{GF}(2)$ for orders `4..=20`.
 fn mls_feedback_mask(order: u8) -> MeasureResult<u32> {
     let mask = match order {
         4 => 0b0011,                   // x^4 + x + 1
@@ -308,38 +451,72 @@ fn mls_feedback_mask(order: u8) -> MeasureResult<u32> {
     Ok(mask)
 }
 
-/// Erzeugte Maximalfolge (MLS) der Länge $L = 2^m - 1$ inklusive Permutations- und Basistabelle
-/// für die schnelle Walsh-Hadamard-Entfaltung (FHT).
+/// Generated maximum-length sequence (MLS) of length $L = 2^m - 1$ including the permutation
+/// and basis tables for fast Walsh-Hadamard deconvolution (FHT).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MlsSequence {
-    /// Registerordnung $m \in 4..=20$.
+    /// Register order $m \in 4..=20$.
     pub order: u8,
-    /// Lineare Spitzenamplitude $A \in (0, 1]$.
+    /// Linear peak amplitude $A \in (0, 1]$.
     pub amplitude: f64,
-    /// Binärfolge $b_n \in \{0, 1\}$ der Länge $L = 2^m - 1$.
+    /// Binary sequence $b_n \in \{0, 1\}$ of length $L = 2^m - 1$.
     pub bits: Vec<u8>,
-    /// Bipolare Ausgangssamples $x[n] = A (1 - 2 b_n)$ der Länge $L$.
+    /// Bipolar output samples $x\[n\] = A (1 - 2 b_n)$ of length $L$.
     pub samples: Vec<f64>,
-    /// LFSR-Zustandspermutation $S[n] \in 1..=L$.
+    /// LFSR state permutation $S\[n\] \in 1..=L$.
     pub state_perm: Vec<u32>,
-    /// Indizes $n_r$, an denen $S[n_r] = 2^r$ gilt (für $r = 0..m$).
+    /// Indices $n_r$ at which $S\[n_r\] = 2^r$ holds (for $r = 0..m$).
     pub basis_times: [usize; 20],
 }
 
 impl MlsSequence {
-    /// Periodenlänge $L = 2^m - 1$.
+    /// Period length $L = 2^m - 1$.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::generate_mls;
+    ///
+    /// assert_eq!(generate_mls(10, -6.0)?.len(), 1023);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn len(&self) -> usize {
         self.samples.len()
     }
 
-    /// Gibt `true` zurück, falls die Folge leer ist.
+    /// Returns `true` if the sequence is empty (never the case for generated sequences).
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::generate_mls;
+    ///
+    /// assert!(!generate_mls(4, 0.0)?.is_empty());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.samples.is_empty()
     }
 
-    /// Wiederholt die MLS `repetitions`-mal (z. B. 1 Aufwärmperiode + $K$ Mittelungsperioden).
+    /// Repeats the MLS `repetitions` times (e.g. 1 warm-up period + $K$ averaging periods).
+    ///
+    /// # Arguments
+    /// * `repetitions` – number of periods, must be `>= 1`.
+    ///
+    /// # Errors
+    /// [`MeasureError::InvalidParameter`] if `repetitions == 0`.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::generate_mls;
+    ///
+    /// let mls = generate_mls(8, -6.0)?;
+    /// let x = mls.repeated_samples(3)?;
+    /// assert_eq!(x.len(), 3 * 255);
+    /// assert_eq!(&x[..255], &x[255..510]);
+    /// assert!(mls.repeated_samples(0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn repeated_samples(&self, repetitions: usize) -> MeasureResult<Vec<f64>> {
         if repetitions == 0 {
             return Err(MeasureError::InvalidParameter {
@@ -356,7 +533,27 @@ impl MlsSequence {
     }
 }
 
-/// Erzeugt eine Maximalfolge (MLS) der Ordnung `order` (`4..=20`) bei Pegel `level_dbfs`.
+/// Generates a maximum-length sequence (MLS) of order `order` (`4..=20`) at level `level_dbfs`.
+///
+/// # Arguments
+/// * `order` – register order $m$; the period is $2^m - 1$.
+/// * `level_dbfs` – peak level in dBFS (`<= 0`).
+///
+/// # Errors
+/// [`MeasureError::InvalidParameter`] for an unsupported order or a positive level.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::generate_mls;
+///
+/// let mls = generate_mls(12, -6.0)?;
+/// assert_eq!(mls.len(), 4095);
+/// // Balance property of an MLS: the counts of ones and zeros differ by exactly one.
+/// let ones = mls.bits.iter().filter(|&&b| b == 1).count() as i64;
+/// assert_eq!((mls.len() as i64 - 2 * ones).abs(), 1);
+/// assert!(generate_mls(3, -6.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn generate_mls(order: u8, level_dbfs: f64) -> MeasureResult<MlsSequence> {
     let feedback_mask = mls_feedback_mask(order)?;
     let amplitude = dbfs_to_amplitude(level_dbfs)?;
@@ -394,25 +591,39 @@ pub fn generate_mls(order: u8, level_dbfs: f64) -> MeasureResult<MlsSequence> {
     })
 }
 
-/// Konfiguration für deterministisches weißes oder rosa Rauschen.
+/// Configuration for deterministic white or pink noise.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NoiseConfig {
-    /// Abtastrate in $\text{Hz}$.
+    /// Sample rate in $\text{Hz}$.
     pub sample_rate_hz: f64,
-    /// Anzahl der zu erzeugenden Samples.
+    /// Number of samples to generate.
     pub num_samples: usize,
-    /// Spitzenpegel in $\text{dBFS}$ ($\le 0$).
+    /// Peak level in $\text{dBFS}$ ($\le 0$).
     pub level_dbfs: f64,
-    /// Deterministischer Startwert (Seed) für den SplitMix64-Zufallsgenerator.
+    /// Deterministic seed for the SplitMix64 random number generator.
     pub seed: u64,
-    /// Optionale Ein-/Ausblendrampe.
+    /// Optional fade-in/fade-out ramp shape.
     pub fade_window: FadeWindow,
-    /// Ein-/Ausblenddauer in Samples.
+    /// Fade-in/fade-out length in samples.
     pub fade_samples: usize,
 }
 
 impl NoiseConfig {
-    /// Standardkonfiguration (`-6 dBFS`, keine Rampe).
+    /// Default configuration (`-6 dBFS`, no fade ramps).
+    ///
+    /// # Arguments
+    /// * `sample_rate_hz` – sample rate in Hz.
+    /// * `num_samples` – number of samples to generate.
+    /// * `seed` – seed of the deterministic generator.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::{FadeWindow, NoiseConfig};
+    ///
+    /// let cfg = NoiseConfig::new(48_000.0, 1024, 7);
+    /// assert_eq!(cfg.level_dbfs, -6.0);
+    /// assert_eq!(cfg.fade_window, FadeWindow::None);
+    /// ```
     pub fn new(sample_rate_hz: f64, num_samples: usize, seed: u64) -> Self {
         Self {
             sample_rate_hz,
@@ -480,7 +691,27 @@ fn remove_dc_and_normalize(samples: &mut [f64], target_peak: f64) {
     }
 }
 
-/// Erzeugt deterministisches, DC-freies weißes Gauß-Rauschen mit Spitzenpegel `level_dbfs`.
+/// Generates deterministic, DC-free white Gaussian noise with peak level `level_dbfs`.
+///
+/// The same `config` (incl. seed) always yields the same samples.
+///
+/// # Errors
+/// [`MeasureError::InvalidParameter`] for an invalid configuration (e.g. zero samples,
+/// positive level or too long fades).
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{NoiseConfig, generate_white_noise};
+///
+/// let cfg = NoiseConfig::new(48_000.0, 4096, 1);
+/// let a = generate_white_noise(cfg)?;
+/// assert_eq!(a, generate_white_noise(cfg)?);
+/// let peak = a.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+/// assert!((peak - 10f64.powf(-6.0 / 20.0)).abs() < 1e-9);
+/// let mean = a.iter().sum::<f64>() / a.len() as f64;
+/// assert!(mean.abs() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn generate_white_noise(config: NoiseConfig) -> MeasureResult<Vec<f64>> {
     let target_peak = validate_noise_config(config)?;
     let mut rng = SplitMix64(config.seed);
@@ -495,8 +726,24 @@ pub fn generate_white_noise(config: NoiseConfig) -> MeasureResult<Vec<f64>> {
     Ok(samples)
 }
 
-/// Erzeugt deterministisches, DC-freies rosa Rauschen (`-3 dB/Okt.`) nach Paul Kellets
-/// 7-Zustands-Filter mit 512 Aufwärm-Samples.
+/// Generates deterministic, DC-free pink noise (`-3 dB/oct`) using Paul Kellet's
+/// 7-state filter with 512 warm-up samples.
+///
+/// # Errors
+/// [`MeasureError::InvalidParameter`] for an invalid configuration.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{NoiseConfig, generate_pink_noise};
+///
+/// let cfg = NoiseConfig::new(48_000.0, 8192, 3);
+/// let p = generate_pink_noise(cfg)?;
+/// assert_eq!(p.len(), 8192);
+/// assert_eq!(p, generate_pink_noise(cfg)?);
+/// let peak = p.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+/// assert!((peak - 10f64.powf(-6.0 / 20.0)).abs() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn generate_pink_noise(config: NoiseConfig) -> MeasureResult<Vec<f64>> {
     let target_peak = validate_noise_config(config)?;
     let mut rng = SplitMix64(config.seed);
@@ -574,7 +821,7 @@ mod tests {
         };
         let db_low = 10.0 * band_power(200.0, 400.0).log10();
         let db_high = 10.0 * band_power(3_200.0, 6_400.0).log10();
-        // 4 Oktaven höher -> erwartet ca. -12 dB.
+        // 4 octaves higher -> expected approx. -12 dB.
         let diff = db_high - db_low;
         assert!(
             (-14.0..-10.0).contains(&diff),

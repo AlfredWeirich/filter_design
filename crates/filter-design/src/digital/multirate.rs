@@ -1,9 +1,9 @@
-//! Multirate-DSP und rationales Resampling auf Basis einer zweifach gespiegelten,
-//! allokationsfreien Polyphasen-FIR-Engine:
-//! * Streaming- und Batch-[`PolyphaseFir`] für Dezimation (`1/M`), Interpolation (`L`)
-//!   und rationales Resampling (`L/M`) mit `f64`- und `f32`-Schnittstelle
-//! * Offline-Funktionen [`upfirdn`], [`resample_poly`], [`resample_poly_with_fir`],
-//!   [`decimate_fir`] und [`decimate_zero_phase_iir`] (analog `scipy.signal`)
+//! Multirate DSP and rational resampling based on a double-mirrored, allocation-free polyphase
+//! FIR engine:
+//! * streaming and batch [`PolyphaseFir`] for decimation (`1/M`), interpolation (`L`) and
+//!   rational resampling (`L/M`) with `f64` and `f32` interfaces,
+//! * offline functions [`upfirdn`], [`resample_poly`], [`resample_poly_with_fir`],
+//!   [`decimate_fir`] and [`decimate_zero_phase_iir`] (modelled after `scipy.signal`).
 
 use crate::digital::fir::{FirFilter, FirWindow, MAX_FIR_TAPS, kaiserord};
 use crate::digital::filtfilt::FiltfiltConfig;
@@ -14,13 +14,13 @@ use crate::prelude::*;
 use crate::prototypes::FilterFamily;
 use crate::transform::FilterBand;
 
-/// Standard-Sperrdämpfung für automatische Anti-Aliasing-/Anti-Imaging-FIR-Prototypen.
+/// Default stop-band attenuation for automatic anti-aliasing/anti-imaging FIR prototypes.
 const DEFAULT_RESAMPLE_ATTEN_DB: f64 = 60.0;
 
-/// Halbe Filterlänge je Faktor-Einheit (`num_taps = 2 * HALF_LEN_PER_FACTOR * max(L, M) + 1`).
+/// Half filter length per unit factor (`num_taps = 2 * HALF_LEN_PER_FACTOR * max(L, M) + 1`).
 const HALF_LEN_PER_FACTOR: usize = 10;
 
-/// Größter gemeinsamer Teiler (Euklidischer Algorithmus).
+/// Greatest common divisor (Euclidean algorithm).
 #[inline]
 fn gcd(mut a: usize, mut b: usize) -> usize {
     while b != 0 {
@@ -49,8 +49,8 @@ fn validate_ratio(up: usize, down: usize) -> FilterResult<()> {
     Ok(())
 }
 
-/// Baut das symmetrische Kaiser-Tiefpass-Prototypfilter (Verstärkung `1.0` bei DC)
-/// für den maximalen Ratenfaktor `max_factor = max(up, down)`.
+/// Builds the symmetric Kaiser low-pass prototype filter (gain `1.0` at DC)
+/// for the maximum rate factor `max_factor = max(up, down)`.
 fn design_resample_prototype(max_factor: usize, stopband_atten_db: f64) -> FilterResult<FirFilter> {
     if !stopband_atten_db.is_finite() || stopband_atten_db <= 0.0 {
         return Err(FilterError::InvalidStopbandAttenuation(stopband_atten_db));
@@ -71,29 +71,65 @@ fn design_resample_prototype(max_factor: usize, stopband_atten_db: f64) -> Filte
     FirFilter::lowpass(num_taps, cutoff, 1.0, FirWindow::Kaiser { beta: est.beta })
 }
 
-/// Zweifach gespiegelter, allokationsfreier Polyphasen-FIR-Resampler (`L / M`).
+/// Double-mirrored, allocation-free polyphase FIR resampler (`L / M`).
 ///
-/// Nach Konstruktion arbeiten [`Self::process_into`] und [`Self::process_into_f32`]
-/// vollständig allokationsfrei mit interner `f64`-Zustandsarithmetik und unterstützen
-/// beliebige Chunk-Größen.
+/// After construction, [`Self::process_into`] and [`Self::process_into_f32`] run completely
+/// allocation-free with internal `f64` state arithmetic and support arbitrary chunk sizes.
+///
+/// # Examples
+/// ```
+/// use filter_design::PolyphaseFir;
+///
+/// // Resample by 3/2 with a built-in Kaiser anti-aliasing prototype.
+/// let mut rs = PolyphaseFir::resampler(3, 2)?;
+/// assert_eq!((rs.up(), rs.down()), (3, 2));
+/// let input = vec![1.0; 200];
+/// let out = rs.process(&input);
+/// assert_eq!(out.len(), 300);
+/// // After the filter transient the DC level is preserved.
+/// assert!((out[250] - 1.0).abs() < 1e-3);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct PolyphaseFir {
     up: usize,
     down: usize,
     taps_per_phase: usize,
     num_taps: usize,
-    /// Abgeflachte Zweige `branches_rev[phi * P .. (phi + 1) * P]`, jeweils in umgekehrter
-    /// Tap-Reihenfolge für zusammenhängendes Vorwärts-Skalarprodukt (`as_chunks::<4>()`).
+    /// Flattened branches `branches_rev[phi * P .. (phi + 1) * P]`, each in reversed
+    /// tap order for contiguous forward dot products (`as_chunks::<4>()`).
     branches_rev: Vec<f64>,
-    /// Doppelt gespiegelter Verlaufspuffer der Länge `2 * P`.
+    /// Double-mirrored history buffer of length `2 * P`.
     buf: Vec<f64>,
     pos: usize,
     phase: usize,
 }
 
 impl PolyphaseFir {
-    /// Erzeugt eine Polyphasen-Engine aus rohen, unskalierten Filterkoeffizienten `taps`
-    /// (exakte Streaming-Semantik von [`upfirdn`]).
+    /// Creates a polyphase engine from raw, unscaled filter coefficients `taps`
+    /// (exact streaming semantics of [`upfirdn`]).
+    ///
+    /// # Arguments
+    /// * `taps` - Prototype filter coefficients (non-empty, finite). No gain scaling is applied.
+    /// * `up` - Interpolation factor `L` (at least 1).
+    /// * `down` - Decimation factor `M` (at least 1).
+    ///
+    /// # Errors
+    /// * [`FilterError::InvalidParameter`] if `up` or `down` is zero.
+    /// * [`FilterError::InvalidOrder`] if `taps` is empty.
+    /// * [`FilterError::InvalidCoefficients`] if a tap is not finite.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// // Zero-stuffing by 2 with taps [1, 1] is sample repetition.
+    /// let mut p = PolyphaseFir::from_raw_taps(&[1.0, 1.0], 2, 1)?;
+    /// assert_eq!(p.process(&[1.0, 2.0, 3.0]), vec![1.0, 1.0, 2.0, 2.0, 3.0, 3.0]);
+    /// assert!(PolyphaseFir::from_raw_taps(&[], 2, 1).is_err());
+    /// assert!(PolyphaseFir::from_raw_taps(&[1.0], 0, 1).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn from_raw_taps(taps: &[f64], up: usize, down: usize) -> FilterResult<Self> {
         validate_ratio(up, down)?;
         if taps.is_empty() {
@@ -130,9 +166,31 @@ impl PolyphaseFir {
         })
     }
 
-    /// Erzeugt eine Polyphasen-Engine aus einem [`FirFilter`] und skaliert dessen
-    /// Koeffizienten automatisch mit `up`, sodass Einheitsverstärkung im Durchlassbereich
-    /// erhalten bleibt.
+    /// Creates a polyphase engine from a [`FirFilter`] and automatically scales its coefficients
+    /// by `up`, so that unity pass-band gain is preserved after interpolation.
+    ///
+    /// # Arguments
+    /// * `fir` - Low-pass prototype filter operating at the upsampled rate.
+    /// * `up` - Interpolation factor `L` (at least 1).
+    /// * `down` - Decimation factor `M` (at least 1).
+    ///
+    /// # Errors
+    /// Same as [`Self::from_raw_taps`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::{FirFilter, FirWindow, PolyphaseFir};
+    ///
+    /// let fir = FirFilter::lowpass(41, 0.2, 1.0, FirWindow::Hamming)?;
+    /// let mut p = PolyphaseFir::from_fir(&fir, 2, 1)?;
+    /// assert_eq!(p.num_taps(), 41);
+    /// let out = p.process(&vec![1.0; 100]);
+    /// assert_eq!(out.len(), 200);
+    /// // DC gain is preserved by the `up` scaling.
+    /// assert!((out[150] - 1.0).abs() < 0.02);
+    /// assert!(PolyphaseFir::from_fir(&fir, 0, 1).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn from_fir(fir: &FirFilter, up: usize, down: usize) -> FilterResult<Self> {
         validate_ratio(up, down)?;
         let gain = up as f64;
@@ -140,34 +198,139 @@ impl PolyphaseFir {
         Self::from_raw_taps(&scaled, up, down)
     }
 
-    /// Erzeugt einen Anti-Aliasing-Dezimator (`1 / down`) mit `60 dB` Sperrdämpfung.
+    /// Creates an anti-aliasing decimator (`1 / down`) with a default stop-band attenuation of 60 dB.
+    ///
+    /// # Errors
+    /// Fails if `down` is zero or the prototype cannot be designed.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// let mut d = PolyphaseFir::decimator(4)?;
+    /// assert_eq!((d.up(), d.down()), (1, 4));
+    /// assert_eq!(d.process(&vec![0.5; 400]).len(), 100);
+    /// assert!(PolyphaseFir::decimator(0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn decimator(down: usize) -> FilterResult<Self> {
         Self::decimator_with_atten(down, DEFAULT_RESAMPLE_ATTEN_DB)
     }
 
-    /// Erzeugt einen Anti-Aliasing-Dezimator (`1 / down`) mit wählbarer Sperrdämpfung.
+    /// Creates an anti-aliasing decimator (`1 / down`) with a selectable stop-band attenuation.
+    ///
+    /// # Arguments
+    /// * `down` - Decimation factor (at least 1).
+    /// * `stopband_atten_db` - Desired stop-band attenuation in dB (finite and positive).
+    ///
+    /// # Errors
+    /// * [`FilterError::InvalidStopbandAttenuation`] for a non-positive or non-finite attenuation
+    ///   (when `down > 1`).
+    /// * [`FilterError::InvalidParameter`] if `down` is zero.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// let low = PolyphaseFir::decimator_with_atten(2, 40.0)?;
+    /// let high = PolyphaseFir::decimator_with_atten(2, 80.0)?;
+    /// assert_eq!(low.down(), 2);
+    /// // Higher attenuation needs a (non-shorter) filter.
+    /// assert!(high.num_taps() >= low.num_taps());
+    /// assert!(PolyphaseFir::decimator_with_atten(2, -1.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn decimator_with_atten(down: usize, stopband_atten_db: f64) -> FilterResult<Self> {
         Self::resampler_with_atten(1, down, stopband_atten_db)
     }
 
-    /// Erzeugt einen Anti-Imaging-Interpolator (`up / 1`) mit `60 dB` Sperrdämpfung.
+    /// Creates an anti-imaging interpolator (`up / 1`) with a default stop-band attenuation of 60 dB.
+    ///
+    /// # Errors
+    /// Fails if `up` is zero or the prototype cannot be designed.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// let mut i = PolyphaseFir::interpolator(3)?;
+    /// assert_eq!((i.up(), i.down()), (3, 1));
+    /// assert_eq!(i.process(&vec![1.0; 50]).len(), 150);
+    /// assert!(PolyphaseFir::interpolator(0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn interpolator(up: usize) -> FilterResult<Self> {
         Self::interpolator_with_atten(up, DEFAULT_RESAMPLE_ATTEN_DB)
     }
 
-    /// Erzeugt einen Anti-Imaging-Interpolator (`up / 1`) mit wählbarer Sperrdämpfung.
+    /// Creates an anti-imaging interpolator (`up / 1`) with a selectable stop-band attenuation.
+    ///
+    /// # Arguments
+    /// * `up` - Interpolation factor (at least 1).
+    /// * `stopband_atten_db` - Desired stop-band attenuation in dB (finite and positive).
+    ///
+    /// # Errors
+    /// See [`Self::decimator_with_atten`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// let i = PolyphaseFir::interpolator_with_atten(4, 50.0)?;
+    /// assert_eq!(i.up(), 4);
+    /// assert!(PolyphaseFir::interpolator_with_atten(4, 0.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn interpolator_with_atten(up: usize, stopband_atten_db: f64) -> FilterResult<Self> {
         Self::resampler_with_atten(up, 1, stopband_atten_db)
     }
 
-    /// Erzeugt einen rationalen Resampler (`up / down`) mit `60 dB` Sperrdämpfung.
+    /// Creates a rational resampler (`up / down`) with a default stop-band attenuation of 60 dB.
     ///
-    /// Das Verhältnis `(up, down)` wird automatisch durch `gcd(up, down)` gekürzt.
+    /// The ratio `(up, down)` is automatically reduced by `gcd(up, down)`.
+    ///
+    /// # Errors
+    /// Fails if `up` or `down` is zero or the prototype cannot be designed.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// // 48000 -> 44100 Hz reduces to 147/160; 6/4 reduces to 3/2.
+    /// let r = PolyphaseFir::resampler(6, 4)?;
+    /// assert_eq!((r.up(), r.down()), (3, 2));
+    /// assert!(PolyphaseFir::resampler(1, 0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn resampler(up: usize, down: usize) -> FilterResult<Self> {
         Self::resampler_with_atten(up, down, DEFAULT_RESAMPLE_ATTEN_DB)
     }
 
-    /// Erzeugt einen rationalen Resampler (`up / down`) mit wählbarer Sperrdämpfung.
+    /// Creates a rational resampler (`up / down`) with a selectable stop-band attenuation.
+    ///
+    /// The ratio is reduced by `gcd(up, down)`; the Kaiser low-pass prototype is designed for the
+    /// larger of the two reduced factors.
+    ///
+    /// # Arguments
+    /// * `up` - Interpolation factor (at least 1).
+    /// * `down` - Decimation factor (at least 1).
+    /// * `stopband_atten_db` - Desired stop-band attenuation in dB (finite and positive).
+    ///
+    /// # Errors
+    /// * [`FilterError::InvalidParameter`] if `up` or `down` is zero.
+    /// * [`FilterError::InvalidStopbandAttenuation`] for an invalid attenuation.
+    /// * [`FilterError::OrderTooHigh`] if the required prototype becomes too long.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// let r = PolyphaseFir::resampler_with_atten(2, 3, 70.0)?;
+    /// assert_eq!((r.up(), r.down()), (2, 3));
+    /// assert_eq!(r.taps_per_phase(), r.num_taps().div_ceil(2));
+    /// assert!(PolyphaseFir::resampler_with_atten(2, 3, f64::NAN).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn resampler_with_atten(
         up: usize,
         down: usize,
@@ -181,31 +344,77 @@ impl PolyphaseFir {
         Self::from_fir(&fir, u, d)
     }
 
-    /// Gekürzter Interpolationsfaktor `L`.
+    /// Returns the reduced interpolation factor `L`.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// assert_eq!(PolyphaseFir::resampler(4, 6)?.up(), 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn up(&self) -> usize {
         self.up
     }
 
-    /// Gekürzter Dezimationsfaktor `M`.
+    /// Returns the reduced decimation factor `M`.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// assert_eq!(PolyphaseFir::resampler(4, 6)?.down(), 3);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn down(&self) -> usize {
         self.down
     }
 
-    /// Anzahl der Koeffizienten je Polyphasenzweig `P = ceil(N_h / L)`.
+    /// Returns the number of coefficients per polyphase branch, `P = ceil(N_h / L)`.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// let p = PolyphaseFir::from_raw_taps(&[1.0; 7], 3, 1)?;
+    /// assert_eq!(p.taps_per_phase(), 3); // ceil(7 / 3)
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn taps_per_phase(&self) -> usize {
         self.taps_per_phase
     }
 
-    /// Gesamtzahl der Prototyp-Koeffizienten `N_h`.
+    /// Returns the total number of prototype coefficients `N_h`.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// let p = PolyphaseFir::from_raw_taps(&[1.0; 7], 3, 1)?;
+    /// assert_eq!(p.num_taps(), 7);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn num_taps(&self) -> usize {
         self.num_taps
     }
 
-    /// Setzt Verlaufspuffer und Polyphasenzustand auf Null zurück.
+    /// Resets the history buffer and the polyphase state to zero.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// let mut p = PolyphaseFir::from_raw_taps(&[1.0, 1.0], 1, 1)?;
+    /// let first = p.process(&[1.0, 2.0]);
+    /// p.reset();
+    /// // After a reset the same input reproduces the same output.
+    /// assert_eq!(p.process(&[1.0, 2.0]), first);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn reset(&mut self) {
         self.buf.fill(0.0);
@@ -213,7 +422,19 @@ impl PolyphaseFir {
         self.phase = 0;
     }
 
-    /// Initialisiert den Verlaufspuffer auf den stationären Gleichanteil `x0`.
+    /// Initializes the history buffer to the steady-state DC level `x0`, which suppresses the
+    /// start-up transient for signals that begin at `x0`. Also resets the polyphase phase.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// let mut p = PolyphaseFir::from_raw_taps(&[0.25; 4], 1, 1)?;
+    /// p.set_steady_state(2.0);
+    /// // A moving average of a constant 2.0 is 2.0 from the very first sample.
+    /// assert!((p.process(&[2.0])[0] - 2.0).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn set_steady_state(&mut self, x0: f64) {
         self.buf.fill(x0);
@@ -221,14 +442,37 @@ impl PolyphaseFir {
         self.phase = 0;
     }
 
-    /// Initialisiert den internen `f64`-Verlaufspuffer auf den stationären `f32`-Gleichanteil `x0`.
+    /// Initializes the internal `f64` history buffer to the steady-state `f32` DC level `x0`.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// let mut p = PolyphaseFir::from_raw_taps(&[0.5, 0.5], 1, 1)?;
+    /// p.set_steady_state_f32(1.5);
+    /// let out = p.process_f32(&[1.5]);
+    /// assert!((out[0] - 1.5).abs() < 1e-6);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn set_steady_state_f32(&mut self, x0: f32) {
         self.set_steady_state(f64::from(x0));
     }
 
-    /// Exakte Anzahl der Ausgabesamples, die [`Self::process_into`] beim nächsten Block der
-    /// Länge `input_len` im aktuellen Phasenzustand erzeugen wird.
+    /// Returns the exact number of output samples that [`Self::process_into`] will produce for
+    /// the next block of `input_len` samples in the current phase state.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// let mut p = PolyphaseFir::from_raw_taps(&[1.0], 1, 2)?;
+    /// assert_eq!(p.next_output_len(5), 3);
+    /// let _ = p.process(&[0.0; 5]);
+    /// // The phase carries over to the next block.
+    /// assert_eq!(p.next_output_len(5), 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn next_output_len(&self, input_len: usize) -> usize {
         let ticks = input_len.saturating_mul(self.up);
@@ -239,14 +483,45 @@ impl PolyphaseFir {
         }
     }
 
-    /// Sichere obere Schranke für die Ausgabepuffergröße unabhängig von der aktuellen Phase.
+    /// Returns a safe upper bound for the output buffer size, independent of the current phase.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// let p = PolyphaseFir::from_raw_taps(&[1.0], 3, 2)?;
+    /// assert_eq!(p.max_output_len(10), 15);
+    /// assert!(p.next_output_len(10) <= p.max_output_len(10));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn max_output_len(&self, input_len: usize) -> usize {
         input_len.saturating_mul(self.up).div_ceil(self.down)
     }
 
-    /// Verarbeitet `input` zustandsbehaftet und allokationsfrei nach `out`
-    /// und liefert die Anzahl tatsächlich geschriebener Samples zurück.
+    /// Processes `input` statefully and allocation-free into `out` and returns the number of
+    /// samples actually written.
+    ///
+    /// # Arguments
+    /// * `input` - Input block of arbitrary length.
+    /// * `out` - Output buffer with at least [`Self::next_output_len`] elements.
+    ///
+    /// # Errors
+    /// [`FilterError::BufferLengthMismatch`] if `out` is too short.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// let mut p = PolyphaseFir::from_raw_taps(&[1.0], 1, 2)?; // keep every 2nd sample
+    /// let input = [1.0, 2.0, 3.0, 4.0, 5.0];
+    /// let mut out = vec![0.0; p.max_output_len(input.len())];
+    /// let n = p.process_into(&input, &mut out)?;
+    /// assert_eq!(&out[..n], &[1.0, 3.0, 5.0]);
+    /// // Too short an output buffer is an error.
+    /// assert!(p.process_into(&input, &mut [0.0; 1]).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn process_into(&mut self, input: &[f64], out: &mut [f64]) -> FilterResult<usize> {
         let needed = self.next_output_len(input.len());
         if out.len() < needed {
@@ -281,8 +556,22 @@ impl PolyphaseFir {
         Ok(written)
     }
 
-    /// Verarbeitet `input` (`f32`) zustandsbehaftet und allokationsfrei nach `out` (`f32`)
-    /// mit interner `f64`-Zustandsarithmetik.
+    /// `f32` variant of [`Self::process_into`]; the internal state stays in `f64`.
+    ///
+    /// # Errors
+    /// [`FilterError::BufferLengthMismatch`] if `out` is too short.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// let mut p = PolyphaseFir::from_raw_taps(&[1.0], 1, 2)?;
+    /// let input = [1.0_f32, 2.0, 3.0, 4.0];
+    /// let mut out = [0.0_f32; 2];
+    /// let n = p.process_into_f32(&input, &mut out)?;
+    /// assert_eq!((n, out), (2, [1.0, 3.0]));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn process_into_f32(&mut self, input: &[f32], out: &mut [f32]) -> FilterResult<usize> {
         let needed = self.next_output_len(input.len());
         if out.len() < needed {
@@ -318,7 +607,16 @@ impl PolyphaseFir {
         Ok(written)
     }
 
-    /// Verarbeitet `input` zustandsbehaftet und gibt das Ergebnis als neuen `Vec<f64>` zurück.
+    /// Convenience wrapper around [`Self::process_into`] that allocates and returns the output.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// let mut p = PolyphaseFir::from_raw_taps(&[1.0, 1.0], 2, 1)?;
+    /// assert_eq!(p.process(&[1.0, 2.0]), vec![1.0, 1.0, 2.0, 2.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn process(&mut self, input: &[f64]) -> Vec<f64> {
         let needed = self.next_output_len(input.len());
         let mut out = vec![0.0_f64; needed];
@@ -326,7 +624,16 @@ impl PolyphaseFir {
         out
     }
 
-    /// Verarbeitet `input` (`f32`) zustandsbehaftet und gibt das Ergebnis als neuen `Vec<f32>` zurück.
+    /// `f32` convenience wrapper around [`Self::process_into_f32`] that allocates the output.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::PolyphaseFir;
+    ///
+    /// let mut p = PolyphaseFir::from_raw_taps(&[1.0, 1.0], 2, 1)?;
+    /// assert_eq!(p.process_f32(&[1.0, 2.0]), vec![1.0_f32, 1.0, 2.0, 2.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn process_f32(&mut self, input: &[f32]) -> Vec<f32> {
         let needed = self.next_output_len(input.len());
         let mut out = vec![0.0_f32; needed];
@@ -356,8 +663,36 @@ fn dot_f64_unrolled(a: &[f64], b: &[f64]) -> f64 {
     acc
 }
 
-/// Offline-Upsampling um `up`, FIR-Filterung mit `taps` und Downsampling um `down`
-/// (konventionsgleich zu `scipy.signal.upfirdn`).
+/// Offline upsampling by `up`, FIR filtering with `taps`, and downsampling by `down`
+/// (same convention as `scipy.signal.upfirdn`).
+///
+/// The full convolution tail is returned, so the output length is
+/// `ceil(((input.len() - 1) * up + taps.len()) / down)`.
+///
+/// # Arguments
+/// * `input` - Input signal.
+/// * `taps` - Filter coefficients (non-empty, finite), applied at the upsampled rate.
+/// * `up` - Upsampling factor (at least 1).
+/// * `down` - Downsampling factor (at least 1).
+///
+/// # Errors
+/// * [`FilterError::InvalidParameter`] if `up` or `down` is zero.
+/// * [`FilterError::InvalidOrder`] if `taps` is empty.
+/// * [`FilterError::InvalidCoefficients`] if a tap is not finite.
+///
+/// # Examples
+/// ```
+/// use filter_design::upfirdn;
+///
+/// // Plain convolution (up = down = 1).
+/// let y = upfirdn(&[1.0, 2.0, 3.0], &[1.0, 1.0], 1, 1)?;
+/// assert_eq!(y, vec![1.0, 3.0, 5.0, 3.0]);
+/// // Zero-stuffing by 2 (taps at least as long as `up`).
+/// let z = upfirdn(&[1.0, 2.0], &[1.0, 0.0], 2, 1)?;
+/// assert_eq!(z, vec![1.0, 0.0, 2.0, 0.0]);
+/// assert!(upfirdn(&[1.0], &[1.0], 0, 1).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn upfirdn(input: &[f64], taps: &[f64], up: usize, down: usize) -> FilterResult<Vec<f64>> {
     validate_ratio(up, down)?;
     if taps.is_empty() {
@@ -394,8 +729,28 @@ pub fn upfirdn(input: &[f64], taps: &[f64], up: usize, down: usize) -> FilterRes
     Ok(out)
 }
 
-/// Rationales Offline-Resampling (`up / down`) mit laufzeitkompensiertem Kaiser-FIR-Filter
-/// (`scipy.signal.resample_poly`).
+/// Rational offline resampling (`up / down`) with a delay-compensated Kaiser FIR filter
+/// (60 dB stop-band attenuation; like `scipy.signal.resample_poly`).
+///
+/// The output has `ceil(input.len() * up / down)` samples, aligned with the input.
+///
+/// # Errors
+/// * [`FilterError::InvalidParameter`] if `up` or `down` is zero.
+/// * Errors of the prototype design.
+///
+/// # Examples
+/// ```
+/// use filter_design::resample_poly;
+///
+/// let x = vec![1.0; 100];
+/// let y = resample_poly(&x, 2, 1)?;
+/// assert_eq!(y.len(), 200);
+/// assert!((y[100] - 1.0).abs() < 1e-3);
+/// // Identity ratio returns a copy.
+/// assert_eq!(resample_poly(&x, 3, 3)?, x);
+/// assert!(resample_poly(&x, 0, 1).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn resample_poly(input: &[f64], up: usize, down: usize) -> FilterResult<Vec<f64>> {
     validate_ratio(up, down)?;
     if input.is_empty() {
@@ -411,8 +766,34 @@ pub fn resample_poly(input: &[f64], up: usize, down: usize) -> FilterResult<Vec<
     resample_poly_with_fir(input, u, d, &fir)
 }
 
-/// Rationales Offline-Resampling (`up / down`) mit benutzerdefiniertem Prototyp-[`FirFilter`]
-/// und automatischer Gruppenlaufzeitkompensation.
+/// Rational offline resampling (`up / down`) with a user-supplied prototype [`FirFilter`]
+/// and automatic group-delay compensation.
+///
+/// The prototype is scaled by `up` internally and should be a low-pass designed for the
+/// upsampled rate.
+///
+/// # Arguments
+/// * `input` - Input signal.
+/// * `up` - Upsampling factor (at least 1).
+/// * `down` - Downsampling factor (at least 1).
+/// * `fir` - Linear-phase low-pass prototype (odd length for exact delay compensation).
+///
+/// # Errors
+/// * [`FilterError::InvalidParameter`] if `up` or `down` is zero.
+/// * Errors from the underlying [`upfirdn`] call.
+///
+/// # Examples
+/// ```
+/// use filter_design::{resample_poly_with_fir, FirFilter, FirWindow};
+///
+/// let fir = FirFilter::lowpass(61, 0.2, 1.0, FirWindow::Hamming)?;
+/// let x = vec![1.0; 100];
+/// let y = resample_poly_with_fir(&x, 2, 1, &fir)?;
+/// assert_eq!(y.len(), 200);
+/// assert!((y[100] - 1.0).abs() < 0.02);
+/// assert!(resample_poly_with_fir(&x, 1, 0, &fir).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn resample_poly_with_fir(
     input: &[f64],
     up: usize,
@@ -446,14 +827,46 @@ pub fn resample_poly_with_fir(
     Ok(out)
 }
 
-/// FIR-basierte Anti-Aliasing-Dezimation um den ganzzahligen Faktor `factor`.
+/// FIR-based anti-aliasing decimation by the integer `factor`
+/// (shorthand for [`resample_poly`] with `up = 1`).
+///
+/// # Errors
+/// [`FilterError::InvalidParameter`] if `factor` is zero, plus prototype design errors.
+///
+/// # Examples
+/// ```
+/// use filter_design::decimate_fir;
+///
+/// let y = decimate_fir(&vec![2.0; 200], 4)?;
+/// assert_eq!(y.len(), 50);
+/// assert!((y[25] - 2.0).abs() < 1e-3);
+/// assert!(decimate_fir(&[1.0], 0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn decimate_fir(input: &[f64], factor: usize) -> FilterResult<Vec<f64>> {
     resample_poly(input, 1, factor)
 }
 
-/// Nullphasige IIR-Dezimation um `factor` mittels Chebyshev-Typ-I-Filter 8. Ordnung
-/// (`ripple_db = 0.05 dB`, `cutoff = 0.8 * nyquist / factor`) und `filtfilt`
-/// (Fallback auf Gustafsson bei sehr kurzen Signalen; analog `scipy.signal.decimate`).
+/// Zero-phase IIR decimation by `factor` using an 8th-order Chebyshev type I filter
+/// (`ripple_db = 0.05 dB`, `cutoff = 0.8 * nyquist / factor`) applied with `filtfilt`
+/// (falls back to Gustafsson's method for very short signals; like `scipy.signal.decimate`).
+///
+/// # Errors
+/// [`FilterError::InvalidParameter`] if `factor` is zero, plus filter design and filtering errors.
+///
+/// # Examples
+/// ```
+/// use filter_design::decimate_zero_phase_iir;
+///
+/// let y = decimate_zero_phase_iir(&vec![1.0; 400], 4)?;
+/// assert_eq!(y.len(), 100);
+/// // Forward-backward filtering applies the 0.05 dB ripple dip twice (DC gain about 0.989).
+/// assert!((y[50] - 1.0).abs() < 2e-2);
+/// // A factor of 1 is the identity.
+/// assert_eq!(decimate_zero_phase_iir(&[1.0, 2.0], 1)?, vec![1.0, 2.0]);
+/// assert!(decimate_zero_phase_iir(&[1.0], 0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn decimate_zero_phase_iir(input: &[f64], factor: usize) -> FilterResult<Vec<f64>> {
     if factor == 0 {
         return Err(FilterError::InvalidParameter {
@@ -575,7 +988,7 @@ mod tests {
             assert_abs_diff_eq!(f64::from(chunked_f32[i]), ref_out[i], epsilon = 1e-5);
         }
 
-        // BufferLengthMismatch darf den Phasenzustand nicht verändern.
+        // BufferLengthMismatch must not alter the phase state.
         let mut tiny = [0.0_f64; 0];
         let err = stream_f64.process_into(&sig[..10], &mut tiny);
         assert!(matches!(err, Err(FilterError::BufferLengthMismatch { .. })));
@@ -597,7 +1010,7 @@ mod tests {
             assert_abs_diff_eq!(val, expected, epsilon = 2e-3);
         }
 
-        // Dezimation (1/4): 20 kHz Aliasing-Ton wird um > 55 dB unterdrückt.
+        // Decimation (1/4): 20 kHz aliasing tone is suppressed by > 55 dB.
         let hi: Vec<f64> = (0..1_200)
             .map(|n| (TAU * 20_000.0 * (n as f64) / fs_in).sin())
             .collect();
@@ -612,7 +1025,7 @@ mod tests {
         assert!(db_fir < -55.0, "FIR Alias-Dämpfung zu gering: {db_fir:.1} dB");
         assert!(db_iir < -55.0, "IIR Alias-Dämpfung zu gering: {db_iir:.1} dB");
 
-        // Kurzes Signal nutzt automatisch Gustafsson-Fallback in decimate_zero_phase_iir.
+        // Short signal automatically uses the Gustafsson fallback in decimate_zero_phase_iir.
         let short: Vec<f64> = (0..24).map(|n| (0.1 * (n as f64)).sin()).collect();
         let d_short = decimate_zero_phase_iir(&short, 3).unwrap();
         assert_eq!(d_short.len(), 8);

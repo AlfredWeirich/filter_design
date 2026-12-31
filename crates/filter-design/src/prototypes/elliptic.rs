@@ -1,7 +1,7 @@
-//! Normierter analoger elliptischer Tiefpass-Prototyp (Cauer-Filter, $\Omega_p = 1\,\text{rad/s}$).
+//! Normalised analogue elliptic lowpass prototype (Cauer filter, $\Omega_p = 1\,\text{rad/s}$).
 //!
-//! Implementierung nach der exakten Jacobi-elliptischen Synthese (Orfanidis / Parks-Burrus),
-//! konventionsgleich zu `scipy.signal.ellipap`.
+//! Implemented according to the exact Jacobi elliptic synthesis (Orfanidis / Parks-Burrus),
+//! following the same conventions as `scipy.signal.ellipap`.
 
 use core::f64::consts::{LN_10, PI};
 use num_complex::Complex64;
@@ -16,14 +16,27 @@ use crate::prelude::*;
 use crate::prototypes::chebyshev1::cheb1ap;
 use crate::zpk::AnalogZpk;
 
-/// Maximal unterstützte Ordnung für elliptische Prototypen.
+/// Maximum supported order for elliptic prototypes.
 pub const MAX_ELLIPTIC_ORDER: usize = 32;
 
-/// Berechnet den elliptischen Modul $k = 1 / \Omega_s \in (0, 1)$ für ein gegebenes
-/// elliptisches Filter `(order, ripple_db, stopband_atten_db)` mit `order >= 2`.
+/// Computes the elliptic modulus $k = 1 / \Omega_s \in (0, 1)$ for a given
+/// elliptic filter `(order, ripple_db, stopband_atten_db)` with `order >= 2`.
 ///
-/// Daraus folgt unmittelbar die exakte Sperrbereichskante $\Omega_s = 1 / k\,\text{rad/s}$,
-/// ab der $|H(j\Omega)|_{\text{dB}} \le -R_s\,\text{dB}$ gilt.
+/// This directly yields the exact stopband edge $\Omega_s = 1 / k\,\text{rad/s}$,
+/// beyond which $|H(j\Omega)|_{\text{dB}} \le -R_s\,\text{dB}$ holds.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::elliptic_selectivity_k;
+///
+/// let k = elliptic_selectivity_k(4, 1.0, 40.0)?;
+/// assert!(k > 0.0 && k < 1.0);
+/// // Stopband edge Omega_s = 1 / k; higher order means a steeper transition (larger k).
+/// let k6 = elliptic_selectivity_k(6, 1.0, 40.0)?;
+/// assert!(k6 > k);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn elliptic_selectivity_k(
     order: usize,
     ripple_db: f64,
@@ -43,18 +56,32 @@ pub fn elliptic_selectivity_k(
     Ok(k)
 }
 
-/// Erzeugt einen normierten analogen elliptischen Tiefpass-Prototyp (Cauer-Filter)
-/// der Ordnung `order` mit Durchlass-Welligkeit `ripple_db` und minimaler Sperrdämpfung
+/// Creates a normalised analogue elliptic lowpass prototype (Cauer filter)
+/// of order `order` with passband ripple `ripple_db` and minimum stopband attenuation
 /// `stopband_atten_db`.
 ///
-/// Normiert auf die **Durchlassbereichskante $\Omega_p = 1\,\text{rad/s}$**:
-/// * $-R_p \le |H(j\Omega)|_{\text{dB}} \le 0$ für $\Omega \in [0, 1]$
+/// Normalised to the **passband edge $\Omega_p = 1\,\text{rad/s}$**:
+/// * $-R_p \le |H(j\Omega)|_{\text{dB}} \le 0$ for $\Omega \in [0, 1]$
 /// * $|H(j\cdot 1)|_{\text{dB}} = -R_p\,\text{dB}$
-/// * $|H(j\Omega)|_{\text{dB}} \le -R_s\,\text{dB}$ für $\Omega \ge \Omega_s = 1 / k$
+/// * $|H(j\Omega)|_{\text{dB}} \le -R_s\,\text{dB}$ for $\Omega \ge \Omega_s = 1 / k$
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::ellipap;
+///
+/// let h = ellipap(4, 1.0, 40.0)?;
+/// assert!(h.is_stable());
+/// assert_eq!(h.poles().len(), 4);
+/// // -Rp dB at the passband edge Omega = 1
+/// assert!((h.magnitude_db_omega(1.0) + 1.0).abs() < 1e-6);
+/// assert!(ellipap(4, 40.0, 1.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn ellipap(order: usize, ripple_db: f64, stopband_atten_db: f64) -> FilterResult<AnalogZpk> {
     validate_elliptic_params(order, ripple_db, stopband_atten_db)?;
 
-    // Ein Cauer-Filter 1. Ordnung besitzt keine endlichen Nullstellen und ist identisch zu Cheby1.
+    // A first-order Cauer filter has no finite zeros and is identical to Cheby1.
     if order == 1 {
         return cheb1ap(1, ripple_db);
     }
@@ -85,7 +112,7 @@ pub fn ellipap(order: usize, ripple_db: f64, stopband_atten_db: f64) -> FilterRe
         zeros.push(Complex64::new(0.0, wz));
         zeros.push(Complex64::new(0.0, -wz));
 
-        // Polstellen: s_m = j * cd((u_m - j * v0) * K, k) in der linken Halbebene.
+        // Poles: s_m = j * cd((u_m - j * v0) * K, k) in the left half-plane.
         let arg = Complex64::new(u_m * cap_k, -v0 * cap_k);
         let cd_c = jacobi_elliptic_complex_with_comp(arg, k, kp)?.cd;
         let p_re = -cd_c.im.abs();
@@ -137,9 +164,9 @@ fn validate_elliptic_params(
     Ok(())
 }
 
-/// Löst die Gradgleichung $K'(k) / K(k) = \frac{1}{N} \frac{K'(k_1)}{K(k_1)}$ über die
-/// schnell konvergierenden Jacobi-Theta-Reihen des Nomes $q = e^{-\pi r}$ ($r \ge 1$) und
-/// gibt sowohl den Modul $k$ als auch den auslöschungsfreien komplementären Modul $k'$ zurück.
+/// Solves the degree equation $K'(k) / K(k) = \frac{1}{N} \frac{K'(k_1)}{K(k_1)}$ via the
+/// rapidly converging Jacobi theta series of the nome $q = e^{-\pi r}$ ($r \ge 1$) and
+/// returns both the modulus $k$ and the cancellation-free complementary modulus $k'$.
 fn solve_degree_moduli(order: usize, k1: f64) -> FilterResult<(f64, f64)> {
     if !k1.is_finite() || k1 <= 0.0 || k1 >= 1.0 {
         return Err(FilterError::InvalidEllipticModulus(k1));
@@ -164,7 +191,7 @@ fn solve_degree_moduli(order: usize, k1: f64) -> FilterResult<(f64, f64)> {
     Ok((k, kp))
 }
 
-/// Berechnet $k(r)$ aus $r = K'(k) / K(k) \ge 1$ via Jacobi-Theta-Funktionen:
+/// Computes $k(r)$ from $r = K'(k) / K(k) \ge 1$ via Jacobi theta functions:
 /// $$k = \left(\frac{\vartheta_2(0, q)}{\vartheta_3(0, q)}\right)^2 = 4\sqrt{q}\left(\frac{\sum_{m=0}^\infty q^{m(m+1)}}{1 + 2\sum_{m=1}^\infty q^{m^2}}\right)^2, \quad q = e^{-\pi r}.$$
 fn theta_modulus_from_nome_ratio(r: f64) -> f64 {
     let q = (-PI * r).exp();
@@ -264,8 +291,8 @@ mod tests {
 
     #[test]
     fn elliptic_order_4_matches_reference_zeros_and_stopband_edge() {
-        // Unabhängig per AGM + Bisektion verifizierte Werte für ellipap(4, 1.0, 40.0):
-        // ws = 1 / k = 1.515484074322, Nullstellen bei ±j*1.609550401225 und ±j*3.525287432996.
+        // Independently verified via AGM + bisection, values for ellipap(4, 1.0, 40.0):
+        // ws = 1 / k = 1.515484074322, zeros at ±j*1.609550401225 and ±j*3.525287432996.
         let zpk = ellipap(4, 1.0, 40.0).unwrap();
         let mut pos_zeros: Vec<f64> = zpk
             .zeros()
@@ -279,7 +306,7 @@ mod tests {
         assert_abs_diff_eq!(pos_zeros[0], 1.609_550_401_225, epsilon = 1e-11);
         assert_abs_diff_eq!(pos_zeros[1], 3.525_287_432_996, epsilon = 1e-11);
 
-        // Außerdem exakte Gleichstrom- und Grenzkontrolle
+        // Also exact DC and limit checks
         assert_abs_diff_eq!(zpk.magnitude_db_omega(0.0), -1.0, epsilon = 1e-12);
         assert_abs_diff_eq!(zpk.magnitude_db_omega(1.0), -1.0, epsilon = 1e-12);
         let ws = 1.0 / elliptic_selectivity_k(4, 1.0, 40.0).unwrap();
@@ -289,10 +316,10 @@ mod tests {
 
     #[test]
     fn high_order_elliptic_up_to_32_preserves_stability_and_precision() {
-        // Bis N = 32 (inkl. extrem kleinem k' ~ 4e-7 bei N=24, Rp=1, Rs=40 mit ws - 1 ~ 8e-14).
+        // Up to N = 32 (incl. extremely small k' ~ 4e-7 at N=24, Rp=1, Rs=40 with ws - 1 ~ 8e-14).
         for &(order, rp, rs) in &[(20, 0.5, 60.0), (24, 1.0, 40.0), (32, 0.5, 100.0)] {
             let zpk = ellipap(order, rp, rs).unwrap();
-            assert!(zpk.is_stable(), "Instabil bei N={order}");
+            assert!(zpk.is_stable(), "Unstable at N={order}");
             assert_eq!(zpk.poles().len(), order);
             assert_eq!(zpk.zeros().len(), 2 * (order / 2));
             let expected_dc = if order.is_multiple_of(2) { -rp } else { 0.0 };
@@ -302,7 +329,7 @@ mod tests {
             assert_abs_diff_eq!(zpk.magnitude_db_omega(ws), -rs, epsilon = 1e-7);
         }
 
-        // Wenn ws - 1 unterhalb der IEEE-754-f64-Auflösung (< ULP(1.0)) kollabiert, sauber OrderTooHigh liefern.
+        // If ws - 1 collapses below the IEEE-754 f64 resolution (< ULP(1.0)), cleanly return OrderTooHigh.
         assert!(matches!(
             ellipap(32, 3.0, 20.0),
             Err(FilterError::OrderTooHigh { .. })

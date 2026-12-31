@@ -27,6 +27,22 @@
 //! - Interactive window: `cargo run -p filter_design --example 01_prototype_comparison`
 //! - Open in browser:    `cargo run -p filter_design --example 01_prototype_comparison -- --browser`
 //! - Save static HTML:   `cargo run -p filter_design --example 01_prototype_comparison -- --save-html <path>`
+//!
+//! No extra Cargo features are required (the `cartesius` plotting crate is a dev-dependency).
+//!
+//! # Expected Console Output
+//! ```text
+//! === Prototype Comparison (N = 4, fc = 1000 Hz, fs = 48000 Hz) ===
+//! Family                  tau_g,max    Overshoot    Gain@2kHz
+//! Butterworth              0.623 ms      10.88 %    -24.25 dB
+//! Chebyshev I (1 dB)       1.293 ms      21.90 %    -34.04 dB
+//! Chebyshev II (40 dB)     1.324 ms      12.97 %    -46.17 dB
+//! Elliptic (1/40 dB)       1.690 ms      24.06 %    -40.00 dB
+//! Bessel (-3 dB)           0.336 ms       0.88 %    -13.51 dB
+//! Linkwitz-Riley LR4       0.544 ms       6.28 %    -24.75 dB
+//! ```
+//! Afterwards the 2x2 dashboard opens (or `Saved HTML: <path>` / `Opened in browser: <path>`
+//! is printed when a flag is used).
 
 use std::error::Error;
 

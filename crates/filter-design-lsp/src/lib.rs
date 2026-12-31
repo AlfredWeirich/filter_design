@@ -1,18 +1,23 @@
-//! Passive LC-Filtersynthese (geschlossene $g_k$-Formeln & Darlington/Fujisawa),
-//! reale Bauteilverluste, IEC-E-Reihen, Lautsprecher-Treibermodelle, 2-/3-Wege-Weichen-Simulation
-//! (AC & FFT-Zeitbereich), automatische Schaltbild-Generierung sowie `chifit`-Optimierung.
+//! Passive LC filter synthesis (closed-form $g_k$ formulas and Darlington/Fujisawa),
+//! real component losses, IEC E-series, loudspeaker driver models, 2-/3-way crossover
+//! simulation (AC and FFT-based time domain), automatic schematic generation and
+//! `chifit`-based optimization.
 //!
-//! Baut auf dem Basis-Crate [`filter_design`] auf und re-exportiert dessen analoge Filtertypen
-//! und Hilfsfunktionen direkt auf Crate-Root.
+//! Builds on the base crate [`filter_design`] and re-exports its analog filter types and
+//! helper functions directly at the crate root.
 //!
-//! # Module
-//! * [`io`]: Parser, Writer, Log-Interpolation und minimalphasige Phasenrekonstruktion für `.frd`/`.zma`-Messdaten.
-//! * [`lc`]: Passive LC-Abzweigsynthese (`VoltageSource` & `DoublyTerminated`), Darlington-/Fujisawa-Synthese, geradzahlige Cauer-/Chebyshev-II-Filter (Typ B/C), Pi-Ketten, Saug-/Sperrkreise, Baffle-Step, Bridged-T-Allpass, reale Bauteilverluste, E-Reihen, Treiber-Lastmodelle (inkl. Leach/EddyLr2/Bassreflex), SPICE-Export (`.cir`) und Schaltbilder.
-//! * [`sim`]: Zweistufiger AC-Netzwerk-Solver, parallele 2-/3-Wege-Lautsprecherweichen-Simulation (elektrisch & akustisch inkl. Abstrahlwinkel/Reverse-Null), deterministische Monte-Carlo-Toleranzanalyse und FFT-basierte transiente Stromsimulation.
-//! * `fit` *(Default-Feature `fitting`)*: `chifit`-basierte Extremwertsuche, 5-/6-/7-Parameter-Treiber-Identifikation, Zobel-Tuning, unbegrenzte/akustische Weichen-Optimierung und diskretes E-Reihen-Polishing.
-//! * Re-Exports aus [`filter_design`]: [`error`], [`math`], [`order`], [`prototypes`], [`transform`], [`zpk`].
+//! # Modules
+//! * [`io`]: parsers, writers, log interpolation and minimum-phase reconstruction for `.frd`/`.zma` measurement data.
+//! * [`lc`]: passive LC ladder synthesis (`VoltageSource` and `DoublyTerminated`), Darlington/Fujisawa synthesis, even-order Cauer/Chebyshev-II filters (type B/C), pi chains, notch/trap circuits, baffle step, bridged-T all-pass, real component losses, E-series, driver load models (incl. Leach/EddyLr2/bass reflex), SPICE export (`.cir`) and schematics.
+//! * [`sim`]: two-stage AC network solver, parallel 2-/3-way loudspeaker crossover simulation (electrical and acoustic, incl. off-axis angle and reverse null), deterministic Monte-Carlo tolerance analysis and FFT-based transient current simulation.
+//! * `fit` *(default feature `fitting`)*: `chifit`-based extremum search, 5-/6-/7-parameter driver identification, Zobel tuning, unconstrained/acoustic crossover optimization and discrete E-series polishing.
+//! * Re-exports from [`filter_design`]: [`error`], [`math`], [`order`], [`prototypes`], [`transform`], [`zpk`].
 //!
-//! # Schnellstart: Reales passives LC-Filter mit E24-Rundung & Energieerhaltung
+//! # Features
+//! * `fitting` *(default)*: enables the `fit` module (requires `chifit`).
+//! * `schematic` *(default)*: enables schematic generation.
+//!
+//! # Quick start: real passive LC filter with E24 rounding and energy conservation
 //!
 //! ```rust
 //! use filter_design_lsp::{

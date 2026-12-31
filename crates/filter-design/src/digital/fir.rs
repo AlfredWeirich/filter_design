@@ -1,9 +1,12 @@
-//! Linearphasige digitale FIR-Filter (*Finite Impulse Response*):
-//! * Windowed-Sinc-Synthese für `LP`, `HP`, `BP` und `BS`
-//! * Klassische Fensterfunktionen (`Rectangular`, `Hann`, `Hamming`, `Blackman`, `BlackmanHarris`, `Kaiser`)
-//! * Automatische Ordnungs- und β-Abschätzung über [`kaiserord`] sowie Maskenentwurf (`design_from_mask`)
-//! * Kausales Echtzeit-Streaming ([`StreamingFir`] mit Ringpuffer)
-//! * Nullphasige Offline-Filterung ([`FirFilter::filter_zero_phase`]) ohne Betragsquadrierung `|H|²`
+//! Digital FIR (*finite impulse response*) filters with linear phase:
+//! * Windowed-sinc synthesis for low-pass, high-pass, band-pass and band-stop filters
+//! * Classic window functions (`Rectangular`, `Hann`, `Hamming`, `Blackman`, `BlackmanHarris`,
+//!   `Kaiser`, ...)
+//! * Automatic order and β estimation via [`kaiserord`] and mask-based design
+//!   ([`FirFilter::design_from_mask`])
+//! * Causal real-time streaming ([`StreamingFir`] with a ring buffer)
+//! * Zero-phase offline filtering ([`FirFilter::filter_zero_phase`]) without squaring the
+//!   magnitude response `|H|²`
 
 use core::f64::consts::{PI, TAU};
 use num_complex::Complex64;
@@ -20,31 +23,41 @@ use crate::prelude::*;
 use crate::transform::FilterBand;
 use crate::zpk::{digital_freq_to_omega, mag_to_db};
 
-/// Numerisch sinnvolle Obergrenze für automatisch bestimmte FIR-Tap-Zahlen.
+/// Numerically sensible upper limit for automatically determined FIR tap counts.
 pub(crate) const MAX_FIR_TAPS: usize = 65_537;
 
-/// Maximale Anzahl an Nachverfeinerungs-Iterationen für `FirFilter::design_from_mask`.
+/// Maximum number of refinement iterations for `FirFilter::design_from_mask`.
 const MAX_MASK_REFINE_ITERS: usize = 48;
 
-/// Relative Toleranz zur Erkennung exakter Symmetrie (Linearphase Typ I–IV).
+/// Relative tolerance for detecting exact symmetry (linear phase types I-IV).
 const SYMMETRY_REL_TOL: f64 = 1e-12;
 
-/// Ab dieser Tap-Zahl nutzt Offline-Faltung automatisch den Overlap-Save-FFT-Falter.
+/// From this tap count on, offline convolution automatically uses the overlap-save FFT convolver.
 const FFT_CONV_MIN_TAPS: usize = 128;
 
-/// Symmetrieklasse der Impulsantwort eines [`FirFilter`] (bestimmt Linearphase Typ I–IV).
+/// Symmetry class of the impulse response of a [`FirFilter`] (determines linear-phase type I-IV).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{FirFilter, FirSymmetry};
+///
+/// let fir = FirFilter::from_taps(vec![1.0, 0.0, -1.0])?;
+/// assert_eq!(fir.symmetry(), FirSymmetry::Antisymmetric);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FirSymmetry {
-    /// Gerade Symmetrie `h[n] == h[M - n]` (Typ I bei ungerader, Typ II bei gerader Tap-Zahl).
+    /// Even symmetry `h[n] == h[M - n]` (type I for an odd, type II for an even number of taps).
     Symmetric,
-    /// Ungerade Symmetrie `h[n] == -h[M - n]` (Typ III bei ungerader, Typ IV bei gerader Tap-Zahl).
+    /// Odd symmetry `h[n] == -h[M - n]` (type III for an odd, type IV for an even number of taps).
     Antisymmetric,
-    /// Allgemeine Impulsantwort ohne exakte Symmetrie (z. B. Minimalphasen-FIR).
+    /// General impulse response without exact symmetry (e.g. a minimum-phase FIR).
     General,
 }
 
-/// Klassifiziert die Symmetrie einer FIR-Impulsantwort in `O(M)`.
+/// Classifies the symmetry of an FIR impulse response in `O(M)`.
 pub(crate) fn classify_symmetry(taps: &[f64]) -> FirSymmetry {
     let n = taps.len();
     let max_abs = taps.iter().copied().fold(0.0_f64, |acc, h| acc.max(h.abs()));
@@ -64,47 +77,86 @@ pub(crate) fn classify_symmetry(taps: &[f64]) -> FirSymmetry {
     }
 }
 
-/// Fensterfunktionen für die Windowed-Sinc-FIR-Synthese.
+/// Window functions for windowed-sinc FIR synthesis.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::FirWindow;
+///
+/// let w = FirWindow::Kaiser { beta: 5.0 }.coefficients(9)?;
+/// assert_eq!(w.len(), 9);
+/// assert!((w[4] - 1.0).abs() < 1e-12); // peak in the centre
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FirWindow {
-    /// Rechteckfenster (schmalste Hauptkeule, ~−13 dB Nebenkeulen).
+    /// Rectangular window (narrowest main lobe, about −13 dB side lobes).
     Rectangular,
-    /// Hann-Fenster (~−31 dB Nebenkeulen, glatt auf Null an den Rändern).
+    /// Hann window (about −31 dB side lobes, smoothly tapering to zero at the edges).
     Hann,
-    /// Hamming-Fenster (~−43 dB Nebenkeulen).
+    /// Hamming window (about −43 dB side lobes).
     Hamming,
-    /// 3-Term-Blackman-Fenster (~−58 dB Nebenkeulen).
+    /// 3-term Blackman window (about −58 dB side lobes).
     Blackman,
-    /// 4-Term-Blackman-Harris-Fenster (~−92 dB Nebenkeulen).
+    /// 4-term Blackman-Harris window (about −92 dB side lobes).
     BlackmanHarris,
-    /// Kaiser-Bessel-Fenster mit frei wählbarem Formparameter `beta` (`0.0 <= beta <= 50.0`).
+    /// Kaiser-Bessel window with freely selectable shape parameter `beta` (`0.0 <= beta <= 50.0`).
     Kaiser {
-        /// Formparameter β (`0` entspricht Rechteck, `~5.6` ≈ 60 dB, `~8.9` ≈ 90 dB).
+        /// Shape parameter β (`0` is rectangular, `~5.6` ≈ 60 dB, `~8.9` ≈ 90 dB).
         beta: f64,
     },
-    /// Tukey-Fenster (abgeflachtes Kosinusfenster, `0.0 <= alpha <= 1.0`).
+    /// Tukey window (tapered cosine window, `0.0 <= alpha <= 1.0`).
     Tukey {
-        /// Anteil der kosinusförmigen Flanken an der Fensterlänge (`0` = Rechteck, `1` = Hann).
+        /// Fraction of the window length occupied by the cosine tapers (`0` = rectangular, `1` = Hann).
         alpha: f64,
     },
-    /// 5-Term-Flat-Top-Fenster für amplitudenpräzise Spektralmessungen.
+    /// 5-term flat-top window for amplitude-accurate spectral measurements.
     FlatTop,
-    /// Gauß-Fenster mit Standardabweichung `std` in Samples (`std > 0.0`).
+    /// Gaussian window with standard deviation `std` in samples (`std > 0.0`).
     Gaussian {
-        /// Standardabweichung σ in Samples.
+        /// Standard deviation σ in samples.
         std: f64,
     },
-    /// Dolph-Chebyshev-Fenster mit gleichmäßigen Nebenkeulen bei `-atten_db`.
+    /// Dolph-Chebyshev window with equiripple side lobes at `-atten_db`.
     DolphChebyshev {
-        /// Gewünschte Nebenkeulendämpfung in dB (`0.0 < atten_db <= 300.0`).
+        /// Desired side-lobe attenuation in dB (`0.0 < atten_db <= 300.0`).
         atten_db: f64,
     },
 }
 
 impl FirWindow {
-    /// Berechnet die `num_taps` symmetrischen Fensterkoeffizienten.
+    /// Computes the `num_taps` symmetric window coefficients.
+    ///
+    /// For `num_taps == 1` the window is the single value `1.0`. All windows are
+    /// symmetric (`w[n] == w[N - 1 - n]`) and sampled over `N = num_taps` points.
+    ///
+    /// # Arguments
+    /// * `num_taps` - Number of window samples (must be `>= 1`).
+    ///
+    /// # Returns
+    /// The window values `w[0..num_taps]`.
+    ///
+    /// # Errors
+    /// * [`FilterError::InvalidOrder`] if `num_taps == 0`.
+    /// * The window-specific parameter errors (e.g. invalid Kaiser `beta`, Tukey `alpha`,
+    ///   Gaussian `std` or Dolph-Chebyshev attenuation).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirWindow;
+    ///
+    /// let w = FirWindow::Hann.coefficients(5)?;
+    /// let expected = [0.0, 0.5, 1.0, 0.5, 0.0];
+    /// for (a, b) in w.iter().zip(expected) {
+    ///     assert!((a - b).abs() < 1e-12);
+    /// }
+    /// assert!(FirWindow::Hann.coefficients(0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn coefficients(self, num_taps: usize) -> FilterResult<Vec<f64>> {
         if num_taps == 0 {
             return Err(FilterError::InvalidOrder(0));
@@ -175,18 +227,56 @@ impl FirWindow {
     }
 }
 
-/// Ergebnis der empirischen Kaiser-Ordnungsabschätzung ([`kaiserord`]).
+/// Result of the empirical Kaiser order estimation ([`kaiserord`]).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::KaiserOrderEstimate;
+///
+/// let est = KaiserOrderEstimate { num_taps: 51, beta: 5.65 };
+/// assert_eq!(est.num_taps, 51);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct KaiserOrderEstimate {
-    /// Geschätzte Anzahl der FIR-Koeffizienten (`order + 1`).
+    /// Estimated number of FIR coefficients (`order + 1`).
     pub num_taps: usize,
-    /// Kaiser-Formparameter β.
+    /// Kaiser shape parameter β.
     pub beta: f64,
 }
 
-/// Schätzt benötigte Tap-Zahl und Formparameter β für ein Kaiser-FIR-Filter
-/// nach Oppenheim & Schafer (`scipy.signal.kaiserord`).
+/// Estimates the required number of taps and the shape parameter β of a Kaiser-window
+/// FIR filter (Oppenheim & Schafer, equivalent to `scipy.signal.kaiserord`).
+///
+/// The returned tap count is `order + 1` with `order >= 2`; it is **not** forced to be odd.
+///
+/// # Arguments
+/// * `stopband_atten_db` - Required stopband attenuation in dB (`> 0`).
+/// * `transition_width_hz` - Width of the transition band in Hz (`0 < width < fs / 2`).
+/// * `sample_rate_hz` - Sampling rate in Hz (`> 0`).
+///
+/// # Returns
+/// A [`KaiserOrderEstimate`] with `num_taps` and `beta`.
+///
+/// # Errors
+/// * [`FilterError::InvalidSampleRate`] for a non-positive or non-finite sampling rate.
+/// * [`FilterError::InvalidStopbandAttenuation`] if the attenuation is not positive and finite.
+/// * [`FilterError::InvalidCutoff`] if the transition width is not within `(0, fs / 2)`.
+/// * [`FilterError::OrderTooHigh`] if the estimated tap count exceeds the internal maximum.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::kaiserord;
+///
+/// let est = kaiserord(60.0, 100.0, 1000.0)?;
+/// assert!(est.num_taps > 10);
+/// // beta = 0.1102 * (A - 8.7) for A > 50 dB
+/// assert!((est.beta - 0.1102 * (60.0 - 8.7)).abs() < 1e-12);
+/// assert!(kaiserord(-1.0, 100.0, 1000.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn kaiserord(
     stopband_atten_db: f64,
     transition_width_hz: f64,
@@ -256,8 +346,20 @@ impl TryFrom<FirFilterSerde> for FirFilter {
     }
 }
 
-/// Digitales FIR-Filter (*Finite Impulse Response*) mit direkter Koeffizienten-Darstellung
-/// und gecachter [`FirSymmetry`].
+/// Digital FIR (*finite impulse response*) filter stored as direct-form coefficients with a
+/// cached [`FirSymmetry`] class.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{FirFilter, FirWindow};
+///
+/// let fir = FirFilter::lowpass(31, 100.0, 1000.0, FirWindow::Hamming)?;
+/// let y = fir.filter_causal(&[1.0; 64]);
+/// assert_eq!(y.len(), 64);
+/// assert!((y[63] - 1.0).abs() < 1e-2); // DC passes with unity gain
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "FirFilterSerde", into = "FirFilterSerde"))]
@@ -267,7 +369,29 @@ pub struct FirFilter {
 }
 
 impl FirFilter {
-    /// Erzeugt ein FIR-Filter aus validierten Impulsantwort-Koeffizienten `taps`.
+    /// Creates an FIR filter from validated impulse-response coefficients `taps`.
+    ///
+    /// The [`FirSymmetry`] class is detected once (in `O(M)`) and cached.
+    ///
+    /// # Arguments
+    /// * `taps` - Impulse response `h[0..M]` (must be non-empty and finite).
+    ///
+    /// # Errors
+    /// * [`FilterError::InvalidOrder`] if `taps` is empty.
+    /// * [`FilterError::InvalidCoefficients`] if any coefficient is `NaN` or infinite.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FirFilter, FirSymmetry};
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.25, 0.5, 0.25])?;
+    /// assert_eq!(fir.num_taps(), 3);
+    /// assert_eq!(fir.symmetry(), FirSymmetry::Symmetric);
+    /// assert!(FirFilter::from_taps(vec![]).is_err());
+    /// assert!(FirFilter::from_taps(vec![f64::NAN]).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn from_taps(taps: Vec<f64>) -> FilterResult<Self> {
         if taps.is_empty() {
             return Err(FilterError::InvalidOrder(0));
@@ -283,7 +407,7 @@ impl FirFilter {
         Ok(Self { taps, symmetry })
     }
 
-    /// Erzeugt ein FIR-Filter mit bereits bekannter Symmetrieklasse (interne Designer).
+    /// Creates an FIR filter with an already known symmetry class (internal designers).
     pub(crate) fn from_taps_with_symmetry(
         taps: Vec<f64>,
         symmetry: FirSymmetry,
@@ -301,11 +425,53 @@ impl FirFilter {
         Ok(Self { taps, symmetry })
     }
 
-    /// Synthetisiert ein linearphasiges Windowed-Sinc-FIR-Filter für `band` und `window`.
+    /// Synthesizes a linear-phase windowed-sinc FIR filter for `band` and `window`.
     ///
-    /// Für [`FilterBand::Highpass`] und [`FilterBand::Bandstop`] wird eine **ungerade**
-    /// Tap-Zahl gefordert (Typ-I-Linearphase), damit der Frequenzgang bei der Nyquist-Frequenz
-    /// nicht konstruktiv auf `0` gezwungen wird.
+    /// The ideal impulse response is truncated with `window` and normalised to exactly
+    /// 0 dB gain in the passband (DC for low-pass/band-stop, Nyquist for high-pass, the band
+    /// centre for band-pass).
+    ///
+    /// For [`FilterBand::Highpass`] and [`FilterBand::Bandstop`] an **odd** number of taps is
+    /// required (type-I linear phase), otherwise the response would be forced to zero at the
+    /// Nyquist frequency.
+    ///
+    /// # Arguments
+    /// * `num_taps` - Number of coefficients (`1..=65_537`).
+    /// * `band` - Band type with its cut-off frequencies in Hz.
+    /// * `sample_rate_hz` - Sampling rate in Hz.
+    /// * `window` - Window function applied to the ideal response.
+    ///
+    /// # Errors
+    /// * [`FilterError::InvalidOrder`] / [`FilterError::OrderTooHigh`] for an invalid tap count.
+    /// * [`FilterError::InvalidSampleRate`] and cut-off/band-edge errors for invalid frequencies.
+    /// * [`FilterError::EvenTapsNotSupported`] for high-pass/band-stop with an even tap count.
+    /// * [`FilterError::InvalidCoefficients`] if the passband gain is numerically zero.
+    /// * Window parameter errors (see [`FirWindow::coefficients`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FilterBand, FirFilter, FirWindow};
+    ///
+    /// let fir = FirFilter::design(
+    ///     31,
+    ///     FilterBand::Lowpass { cutoff_hz: 100.0 },
+    ///     1000.0,
+    ///     FirWindow::Hamming,
+    /// )?;
+    /// assert!((fir.magnitude_hz(0.0, 1000.0)? - 1.0).abs() < 1e-9);
+    /// assert!(fir.magnitude_hz(400.0, 1000.0)? < 0.01);
+    ///
+    /// // Even tap counts are rejected for high-pass filters.
+    /// let err = FirFilter::design(
+    ///     30,
+    ///     FilterBand::Highpass { cutoff_hz: 100.0 },
+    ///     1000.0,
+    ///     FirWindow::Hamming,
+    /// );
+    /// assert!(err.is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn design(
         num_taps: usize,
         band: FilterBand,
@@ -407,7 +573,27 @@ impl FirFilter {
         })
     }
 
-    /// Bequemer Tiefpass-Konstruktor.
+    /// Convenience constructor for a low-pass filter (see [`FirFilter::design`]).
+    ///
+    /// # Arguments
+    /// * `num_taps` - Number of coefficients.
+    /// * `cutoff_hz` - Cut-off frequency in Hz (`0 < cutoff < fs / 2`).
+    /// * `sample_rate_hz` - Sampling rate in Hz.
+    /// * `window` - Window function.
+    ///
+    /// # Errors
+    /// Same as [`FirFilter::design`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FirFilter, FirWindow};
+    ///
+    /// let fir = FirFilter::lowpass(31, 100.0, 1000.0, FirWindow::Hamming)?;
+    /// assert!((fir.magnitude_hz(0.0, 1000.0)? - 1.0).abs() < 1e-9);
+    /// assert!(fir.magnitude_hz(400.0, 1000.0)? < 0.01);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn lowpass(
         num_taps: usize,
         cutoff_hz: f64,
@@ -422,7 +608,30 @@ impl FirFilter {
         )
     }
 
-    /// Bequemer Hochpass-Konstruktor (erfordert ungerade Tap-Zahl).
+    /// Convenience constructor for a high-pass filter (requires an odd number of taps;
+    /// see [`FirFilter::design`]).
+    ///
+    /// # Arguments
+    /// * `num_taps` - Odd number of coefficients.
+    /// * `cutoff_hz` - Cut-off frequency in Hz (`0 < cutoff < fs / 2`).
+    /// * `sample_rate_hz` - Sampling rate in Hz.
+    /// * `window` - Window function.
+    ///
+    /// # Errors
+    /// Same as [`FirFilter::design`]; in particular
+    /// [`FilterError::EvenTapsNotSupported`] for an even `num_taps`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FirFilter, FirWindow};
+    ///
+    /// let fir = FirFilter::highpass(31, 300.0, 1000.0, FirWindow::Hamming)?;
+    /// assert!((fir.magnitude_hz(500.0, 1000.0)? - 1.0).abs() < 1e-9);
+    /// assert!(fir.magnitude_hz(0.0, 1000.0)? < 0.01);
+    /// assert!(FirFilter::highpass(30, 300.0, 1000.0, FirWindow::Hamming).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn highpass(
         num_taps: usize,
         cutoff_hz: f64,
@@ -437,7 +646,29 @@ impl FirFilter {
         )
     }
 
-    /// Bequemer Bandpass-Konstruktor.
+    /// Convenience constructor for a band-pass filter (see [`FirFilter::design`]).
+    ///
+    /// # Arguments
+    /// * `num_taps` - Number of coefficients.
+    /// * `low_hz` - Lower cut-off frequency in Hz.
+    /// * `high_hz` - Upper cut-off frequency in Hz (`0 < low < high < fs / 2`).
+    /// * `sample_rate_hz` - Sampling rate in Hz.
+    /// * `window` - Window function.
+    ///
+    /// # Errors
+    /// Same as [`FirFilter::design`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FirFilter, FirWindow};
+    ///
+    /// let fir = FirFilter::bandpass(51, 200.0, 300.0, 1000.0, FirWindow::Hamming)?;
+    /// assert!((fir.magnitude_hz(250.0, 1000.0)? - 1.0).abs() < 1e-9);
+    /// assert!(fir.magnitude_hz(0.0, 1000.0)? < 0.05);
+    /// assert!(fir.magnitude_hz(450.0, 1000.0)? < 0.05);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn bandpass(
         num_taps: usize,
         low_hz: f64,
@@ -453,7 +684,31 @@ impl FirFilter {
         )
     }
 
-    /// Bequemer Bandsperren-Konstruktor (erfordert ungerade Tap-Zahl).
+    /// Convenience constructor for a band-stop filter (requires an odd number of taps;
+    /// see [`FirFilter::design`]).
+    ///
+    /// # Arguments
+    /// * `num_taps` - Odd number of coefficients.
+    /// * `low_hz` - Lower edge of the stop band in Hz.
+    /// * `high_hz` - Upper edge of the stop band in Hz (`0 < low < high < fs / 2`).
+    /// * `sample_rate_hz` - Sampling rate in Hz.
+    /// * `window` - Window function.
+    ///
+    /// # Errors
+    /// Same as [`FirFilter::design`]; in particular
+    /// [`FilterError::EvenTapsNotSupported`] for an even `num_taps`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FirFilter, FirWindow};
+    ///
+    /// let fir = FirFilter::bandstop(51, 200.0, 300.0, 1000.0, FirWindow::Hamming)?;
+    /// assert!((fir.magnitude_hz(0.0, 1000.0)? - 1.0).abs() < 1e-9);
+    /// assert!(fir.magnitude_hz(250.0, 1000.0)? < 0.1);
+    /// assert!(FirFilter::bandstop(50, 200.0, 300.0, 1000.0, FirWindow::Hamming).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn bandstop(
         num_taps: usize,
         low_hz: f64,
@@ -469,8 +724,40 @@ impl FirFilter {
         )
     }
 
-    /// Entwirft ein Typ-I-linearphasiges Kaiser-FIR-Filter (ungerade Tap-Zahl) aus
-    /// Übergangsbreite und geforderter Sperrdämpfung.
+    /// Designs a type-I linear-phase Kaiser-window FIR filter (odd tap count) from a
+    /// transition width and a required stopband attenuation.
+    ///
+    /// The tap count and β are estimated with [`kaiserord`]; an even estimate is incremented
+    /// by one to obtain an odd length.
+    ///
+    /// # Arguments
+    /// * `band` - Band type with its (centre) cut-off frequencies in Hz.
+    /// * `transition_width_hz` - Transition-band width in Hz.
+    /// * `stopband_atten_db` - Required stopband attenuation in dB.
+    /// * `sample_rate_hz` - Sampling rate in Hz.
+    ///
+    /// # Returns
+    /// The (odd-length adjusted) [`KaiserOrderEstimate`] together with the designed filter.
+    ///
+    /// # Errors
+    /// Errors of [`kaiserord`] and [`FirFilter::design`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FilterBand, FirFilter};
+    ///
+    /// let (est, fir) = FirFilter::design_kaiser(
+    ///     FilterBand::Lowpass { cutoff_hz: 100.0 },
+    ///     50.0,
+    ///     60.0,
+    ///     1000.0,
+    /// )?;
+    /// assert_eq!(est.num_taps % 2, 1);
+    /// assert_eq!(fir.num_taps(), est.num_taps);
+    /// assert!((fir.magnitude_hz(0.0, 1000.0)? - 1.0).abs() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn design_kaiser(
         band: FilterBand,
         transition_width_hz: f64,
@@ -490,8 +777,48 @@ impl FirFilter {
         Ok((est, filter))
     }
 
-    /// Entwirft ein Typ-I-linearphasiges Kaiser-FIR-Filter direkt aus einer digitalen
-    /// [`FilterMaskSpec`] (`sample_rate_hz` muss `Some(fs)` sein).
+    /// Designs a type-I linear-phase Kaiser FIR filter directly from a digital
+    /// [`FilterMaskSpec`] (`sample_rate_hz` must be `Some(fs)`).
+    ///
+    /// The cut-off frequencies are placed in the middle of the transition bands and the filter
+    /// length is refined iteratively until the passband ripple and stopband attenuation of the
+    /// mask are met.
+    ///
+    /// # Arguments
+    /// * `spec` - Tolerance mask with band edges, `gpass_db`, `gstop_db` and the sampling rate.
+    ///
+    /// # Returns
+    /// The final [`KaiserOrderEstimate`] together with the designed filter.
+    ///
+    /// # Errors
+    /// * [`FilterError::MissingSampleRate`] if `spec.sample_rate_hz` is `None`.
+    /// * [`FilterError::InvalidSampleRate`], [`FilterError::InvalidRippleSpec`] and
+    ///   [`FilterError::InvalidBandEdges`] for an invalid specification.
+    /// * Errors of [`FirFilter::design`] and [`kaiserord`], or a failure to meet the mask within
+    ///   the iteration or tap limits.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{BandEdgesSpec, FilterMaskSpec, FirFilter};
+    ///
+    /// let spec = FilterMaskSpec {
+    ///     edges: BandEdgesSpec::Lowpass { pass_hz: 100.0, stop_hz: 150.0 },
+    ///     gpass_db: 1.0,
+    ///     gstop_db: 60.0,
+    ///     sample_rate_hz: Some(1000.0),
+    /// };
+    /// let (est, fir) = FirFilter::design_from_mask(&spec)?;
+    /// assert_eq!(fir.num_taps(), est.num_taps);
+    /// assert_eq!(fir.num_taps() % 2, 1);
+    /// assert!(fir.magnitude_db_hz(50.0, 1000.0)? > -1.0);
+    /// assert!(fir.magnitude_db_hz(200.0, 1000.0)? < -60.0);
+    ///
+    /// // Without a sampling rate the digital design is impossible.
+    /// let analog = FilterMaskSpec { sample_rate_hz: None, ..spec };
+    /// assert!(FirFilter::design_from_mask(&analog).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn design_from_mask(spec: &FilterMaskSpec) -> FilterResult<(KaiserOrderEstimate, Self)> {
         let fs = spec.sample_rate_hz.ok_or(FilterError::MissingSampleRate)?;
         validate_sample_rate(fs)?;
@@ -606,7 +933,7 @@ impl FirFilter {
             }
         };
 
-        // Symmetrischer Durchlass-Ripple (±gpass_db nach 0-dB-Normierung) und Sperrdämpfung:
+        // Symmetric passband ripple (±gpass_db after 0 dB normalisation) and stopband attenuation:
         let ratio_p = 10.0_f64.powf(spec.gpass_db / 20.0);
         let delta_p = (ratio_p - 1.0) / (ratio_p + 1.0);
         let atten_p_db = if delta_p > 0.0 {
@@ -617,8 +944,8 @@ impl FirFilter {
         let mut eff_atten_db = spec.gstop_db.max(atten_p_db);
         let (mut est, mut filter) = Self::design_kaiser(band, transition_hz, eff_atten_db, fs)?;
 
-        // Dichte Typ-I-Nachprüfung und Feinjustierung der Bandkanten sowie des Sperr-
-        // und Durchlassbereichs (insb. bei Überlagerung beider Übergangsflanken in BP/BS).
+        // Dense type-I re-check and fine-tuning of the band edges as well as of the stop-
+        // and passband (esp. when both transition slopes overlap in BP/BS).
         let mut converged = false;
         for _ in 0..MAX_MASK_REFINE_ITERS {
             let checks = mask_check_points(spec.edges, transition_hz, nyquist, est.num_taps);
@@ -698,48 +1025,147 @@ impl FirFilter {
         Ok((est, filter))
     }
 
-    /// Impulsantwort-Koeffizienten `h[0..num_taps]`.
+    /// Returns the impulse-response coefficients `h[0..num_taps]`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![1.0, 2.0, 1.0])?;
+    /// assert_eq!(fir.taps(), &[1.0, 2.0, 1.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn taps(&self) -> &[f64] {
         &self.taps
     }
 
-    /// Anzahl der Filterkoeffizienten (Taps).
+    /// Returns the number of filter coefficients (taps).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![1.0, 2.0, 1.0])?;
+    /// assert_eq!(fir.num_taps(), 3);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn num_taps(&self) -> usize {
         self.taps.len()
     }
 
-    /// Filterordnung `N = num_taps - 1`.
+    /// Returns the filter order `N = num_taps - 1`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![1.0, 2.0, 1.0])?;
+    /// assert_eq!(fir.order(), 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn order(&self) -> usize {
         self.taps.len().saturating_sub(1)
     }
 
-    /// Gibt die gecachte Symmetrieklasse der Impulsantwort zurück (`O(1)`).
+    /// Returns the cached [`FirSymmetry`] class of the impulse response (`O(1)`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FirFilter, FirSymmetry};
+    ///
+    /// assert_eq!(FirFilter::from_taps(vec![1.0, 2.0, 1.0])?.symmetry(), FirSymmetry::Symmetric);
+    /// assert_eq!(FirFilter::from_taps(vec![1.0, 0.0, -1.0])?.symmetry(), FirSymmetry::Antisymmetric);
+    /// assert_eq!(FirFilter::from_taps(vec![1.0, 2.0, 3.0])?.symmetry(), FirSymmetry::General);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn symmetry(&self) -> FirSymmetry {
         self.symmetry
     }
 
-    /// Prüft in `O(1)`, ob die Koeffizienten symmetrisch oder antisymmetrisch sind (Linearphase Typ I–IV).
+    /// Returns `true` if the taps are symmetric or antisymmetric, i.e. the filter has exactly
+    /// linear phase (types I-IV). Runs in `O(1)` thanks to the cached symmetry.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// assert!(FirFilter::from_taps(vec![1.0, 2.0, 1.0])?.is_linear_phase());
+    /// assert!(!FirFilter::from_taps(vec![1.0, 2.0, 3.0])?.is_linear_phase());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn is_linear_phase(&self) -> bool {
         self.symmetry != FirSymmetry::General
     }
 
-    /// Konstante Gruppenlaufzeit in Samples für linearphasige FIR-Filter (`O(1)`).
+    /// Returns the constant group delay `(num_taps - 1) / 2` in samples for linear-phase
+    /// filters, or `None` for a general (non-symmetric) impulse response. Runs in `O(1)`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let sym = FirFilter::from_taps(vec![1.0, 2.0, 2.0, 1.0])?;
+    /// assert_eq!(sym.linear_phase_delay_samples(), Some(1.5));
+    /// let general = FirFilter::from_taps(vec![1.0, 2.0, 3.0])?;
+    /// assert_eq!(general.linear_phase_delay_samples(), None);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn linear_phase_delay_samples(&self) -> Option<f64> {
         self.is_linear_phase().then_some(0.5 * (self.order() as f64))
     }
 
-    /// Komplexer Frequenzgang `H(e^{jω})` bei normierter Kreisfrequenz `omega` (`rad/sample`).
+    /// Evaluates the complex frequency response `H(e^{jω})` at the normalised angular
+    /// frequency `omega` (in rad/sample).
+    ///
+    /// # Arguments
+    /// * `omega` - Normalised angular frequency in rad/sample (`π` is the Nyquist frequency).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    /// use std::f64::consts::PI;
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// let dc = fir.freq_response(0.0);
+    /// assert!((dc.re - 1.0).abs() < 1e-12 && dc.im.abs() < 1e-12);
+    /// assert!(fir.freq_response(PI).norm() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn freq_response(&self, omega: f64) -> Complex64 {
         eval_taps_with_symmetry(&self.taps, self.symmetry, omega)
     }
 
-    /// Komplexer Frequenzgang bei Frequenz `freq_hz` und Abtastrate `sample_rate_hz`.
+    /// Evaluates the complex frequency response at `freq_hz` for the sampling rate
+    /// `sample_rate_hz`.
+    ///
+    /// # Errors
+    /// * [`FilterError::InvalidSampleRate`] for an invalid sampling rate.
+    /// * [`FilterError::InvalidCutoff`] if `freq_hz` is negative, non-finite or above Nyquist.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// let dc = fir.freq_response_hz(0.0, 1000.0)?;
+    /// assert!((dc.re - 1.0).abs() < 1e-12);
+    /// assert!(fir.freq_response_hz(600.0, 1000.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn freq_response_hz(
         &self,
         freq_hz: f64,
@@ -748,12 +1174,45 @@ impl FirFilter {
         Ok(self.freq_response(digital_freq_to_omega(freq_hz, sample_rate_hz)?))
     }
 
-    /// Batch-Auswertung $H(e^{j\omega})$ für normierte Kreisfrequenzen ($\text{rad/Sample}$).
+    /// Batch evaluation of `H(e^{jω})` for normalised angular frequencies (rad/sample).
+    ///
+    /// # Returns
+    /// One complex response value per entry of `omegas`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    /// use std::f64::consts::PI;
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// let h = fir.freqz(&[0.0, PI]);
+    /// assert_eq!(h.len(), 2);
+    /// assert!((h[0].re - 1.0).abs() < 1e-12);
+    /// assert!(h[1].norm() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn freqz(&self, omegas: &[f64]) -> Vec<Complex64> {
         omegas.iter().map(|&w| self.freq_response(w)).collect()
     }
 
-    /// Batch-Auswertung $H(e^{j 2\pi f / f_s})$ für Frequenzen in $\text{Hz}$.
+    /// Batch evaluation of `H(e^{j 2π f / f_s})` for frequencies given in Hz.
+    ///
+    /// # Errors
+    /// Same as [`FirFilter::freq_response_hz`], reported for the first invalid frequency.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// let h = fir.freqz_hz(&[0.0, 500.0], 1000.0)?;
+    /// assert!((h[0].norm() - 1.0).abs() < 1e-12);
+    /// assert!(h[1].norm() < 1e-12);
+    /// assert!(fir.freqz_hz(&[0.0, -1.0], 1000.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn freqz_hz(&self, freqs_hz: &[f64], sample_rate_hz: f64) -> FilterResult<Vec<Complex64>> {
         freqs_hz
             .iter()
@@ -761,8 +1220,34 @@ impl FirFilter {
             .collect()
     }
 
-    /// Schnelle FFT-Batch-Auswertung $H(e^{j\omega_k})$ in `O(K log K)` auf `num_points`
-    /// gleichabständigen Frequenzen im Halbkreis `[0, π)`.
+    /// Fast FFT-based batch evaluation of `H(e^{jω_k})` in `O(K log K)` on `num_points`
+    /// equally spaced frequencies of the half circle `[0, π)`.
+    ///
+    /// # Arguments
+    /// * `num_points` - Number of frequency points `K` (`>= 1`).
+    ///
+    /// # Returns
+    /// A tuple `(omegas, response)` with `ω_k = π k / K` in rad/sample.
+    ///
+    /// # Errors
+    /// [`FilterError::InvalidGridSize`] if `num_points == 0`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    /// use std::f64::consts::PI;
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// let (omegas, h) = fir.freqz_fft(4)?;
+    /// assert_eq!(omegas.len(), 4);
+    /// assert_eq!(h.len(), 4);
+    /// assert!((omegas[1] - PI / 4.0).abs() < 1e-12);
+    /// assert!((h[0].re - 1.0).abs() < 1e-12);
+    /// assert!((h[1] - fir.freq_response(omegas[1])).norm() < 1e-12);
+    /// assert!(fir.freqz_fft(0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn freqz_fft(&self, num_points: usize) -> FilterResult<(Vec<f64>, Vec<Complex64>)> {
         if num_points == 0 {
             return Err(FilterError::InvalidGridSize { count: 0, min: 1 });
@@ -780,7 +1265,32 @@ impl FirFilter {
         Ok((omegas, buf))
     }
 
-    /// Schnelle FFT-Batch-Auswertung in `Hz` auf `num_points` gleichabständigen Punkten in `[0, fs/2)`.
+    /// Fast FFT-based batch evaluation on `num_points` equally spaced frequencies of
+    /// `[0, fs/2)` in Hz.
+    ///
+    /// # Arguments
+    /// * `num_points` - Number of frequency points (`>= 1`).
+    /// * `sample_rate_hz` - Sampling rate in Hz.
+    ///
+    /// # Returns
+    /// A tuple `(freqs_hz, response)`.
+    ///
+    /// # Errors
+    /// * [`FilterError::InvalidSampleRate`] for an invalid sampling rate.
+    /// * [`FilterError::InvalidGridSize`] if `num_points == 0`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// let (freqs, h) = fir.freqz_fft_hz(4, 1000.0)?;
+    /// assert_eq!(freqs, vec![0.0, 125.0, 250.0, 375.0]);
+    /// assert!((h[0].norm() - 1.0).abs() < 1e-12);
+    /// assert!(fir.freqz_fft_hz(4, 0.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn freqz_fft_hz(
         &self,
         num_points: usize,
@@ -795,7 +1305,19 @@ impl FirFilter {
         Ok((freqs, resp))
     }
 
-    /// Diskrete Impulsantwort $h[0..num\_samples]$ (entspricht den Taps, mit Nullen aufgefüllt).
+    /// Returns the discrete impulse response `h[0..num_samples]`, i.e. the taps truncated or
+    /// zero-padded to `num_samples` values.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![1.0, 2.0, 3.0])?;
+    /// assert_eq!(fir.impulse_response(5), vec![1.0, 2.0, 3.0, 0.0, 0.0]);
+    /// assert_eq!(fir.impulse_response(2), vec![1.0, 2.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn impulse_response(&self, num_samples: usize) -> Vec<f64> {
         let mut out = vec![0.0_f64; num_samples];
         let copy_len = num_samples.min(self.taps.len());
@@ -803,7 +1325,17 @@ impl FirFilter {
         out
     }
 
-    /// Diskrete Sprungantwort $s[0..num\_samples]$ (kumulative Summe der Taps).
+    /// Returns the discrete step response `s[0..num_samples]` (cumulative sum of the taps).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![1.0, 2.0, 3.0])?;
+    /// assert_eq!(fir.step_response(5), vec![1.0, 3.0, 6.0, 6.0, 6.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn step_response(&self, num_samples: usize) -> Vec<f64> {
         let mut out = Vec::with_capacity(num_samples);
         let mut acc = 0.0_f64;
@@ -816,53 +1348,184 @@ impl FirFilter {
         out
     }
 
-    /// Linearer Betrag `|H(f)|`.
+    /// Linear magnitude `|H(f)|` at `freq_hz`.
+    ///
+    /// # Errors
+    /// Same as [`FirFilter::freq_response_hz`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// assert!((fir.magnitude_hz(0.0, 1000.0)? - 1.0).abs() < 1e-12);
+    /// assert!(fir.magnitude_hz(500.0, 1000.0)? < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn magnitude_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         Ok(self.freq_response_hz(freq_hz, sample_rate_hz)?.norm())
     }
 
-    /// Pegel `20·log10(|H(f)|)` in dB.
+    /// Level `20·log10(|H(f)|)` in dB at `freq_hz`.
+    ///
+    /// # Errors
+    /// Same as [`FirFilter::freq_response_hz`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// // |H| = cos(ω/2): at fs/4 this is cos(π/4) ≈ −3.01 dB.
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// assert!((fir.magnitude_db_hz(250.0, 1000.0)? + 3.0103).abs() < 1e-3);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn magnitude_db_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         Ok(mag_to_db(self.magnitude_hz(freq_hz, sample_rate_hz)?))
     }
 
-    /// Phase in Radiant.
+    /// Phase `arg H(f)` in radians at `freq_hz`.
+    ///
+    /// # Errors
+    /// Same as [`FirFilter::freq_response_hz`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    /// use std::f64::consts::FRAC_PI_4;
+    ///
+    /// // H = e^{-jω/2}·cos(ω/2): at fs/4 the phase is −π/4.
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// assert!((fir.phase_rad_hz(250.0, 1000.0)? + FRAC_PI_4).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn phase_rad_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         Ok(self.freq_response_hz(freq_hz, sample_rate_hz)?.arg())
     }
 
-    /// Phase in Grad.
+    /// Phase `arg H(f)` in degrees at `freq_hz`.
+    ///
+    /// # Errors
+    /// Same as [`FirFilter::freq_response_hz`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// assert!((fir.phase_deg_hz(250.0, 1000.0)? + 45.0).abs() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn phase_deg_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         Ok(self.phase_rad_hz(freq_hz, sample_rate_hz)?.to_degrees())
     }
 
-    /// Linearer Betrag `|H(f)|` (veraltet, bitte [`Self::magnitude_hz`] nutzen).
+    /// Deprecated alias of [`Self::magnitude_hz`]; use that method instead.
+    ///
+    /// # Errors
+    /// Same as [`Self::magnitude_hz`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// #[allow(deprecated)]
+    /// let value = fir.magnitude_at(250.0, 1000.0)?;
+    /// assert!((value - fir.magnitude_hz(250.0, 1000.0)?).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[deprecated(since = "0.4.0", note = "Bitte die konsistenten `*_hz`-Methoden verwenden")]
     pub fn magnitude_at(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         self.magnitude_hz(freq_hz, sample_rate_hz)
     }
 
-    /// Pegel `20·log10(|H(f)|)` in dB (veraltet, bitte [`Self::magnitude_db_hz`] nutzen).
+    /// Deprecated alias of [`Self::magnitude_db_hz`]; use that method instead.
+    ///
+    /// # Errors
+    /// Same as [`Self::magnitude_db_hz`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// #[allow(deprecated)]
+    /// let value = fir.magnitude_db_at(250.0, 1000.0)?;
+    /// assert!((value - fir.magnitude_db_hz(250.0, 1000.0)?).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[deprecated(since = "0.4.0", note = "Bitte die konsistenten `*_hz`-Methoden verwenden")]
     pub fn magnitude_db_at(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         self.magnitude_db_hz(freq_hz, sample_rate_hz)
     }
 
-    /// Phase in Radiant (veraltet, bitte [`Self::phase_rad_hz`] nutzen).
+    /// Deprecated alias of [`Self::phase_rad_hz`]; use that method instead.
+    ///
+    /// # Errors
+    /// Same as [`Self::phase_rad_hz`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// #[allow(deprecated)]
+    /// let value = fir.phase_rad_at(250.0, 1000.0)?;
+    /// assert!((value - fir.phase_rad_hz(250.0, 1000.0)?).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[deprecated(since = "0.4.0", note = "Bitte die konsistenten `*_hz`-Methoden verwenden")]
     pub fn phase_rad_at(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         self.phase_rad_hz(freq_hz, sample_rate_hz)
     }
 
-    /// Phase in Grad (veraltet, bitte [`Self::phase_deg_hz`] nutzen).
+    /// Deprecated alias of [`Self::phase_deg_hz`]; use that method instead.
+    ///
+    /// # Errors
+    /// Same as [`Self::phase_deg_hz`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// #[allow(deprecated)]
+    /// let value = fir.phase_deg_at(250.0, 1000.0)?;
+    /// assert!((value - fir.phase_deg_hz(250.0, 1000.0)?).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[deprecated(since = "0.4.0", note = "Bitte die konsistenten `*_hz`-Methoden verwenden")]
     pub fn phase_deg_at(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         self.phase_deg_hz(freq_hz, sample_rate_hz)
     }
 
-    /// Gruppenlaufzeit in Samples bei normierter Kreisfrequenz `omega` (`rad/sample`).
+    /// Group delay in samples at the normalised angular frequency `omega` (rad/sample).
     ///
-    /// Für symmetrische FIR-Filter exakt konstant `(num_taps - 1) / 2`.
+    /// For linear-phase filters this is exactly the constant `(num_taps - 1) / 2`; otherwise it
+    /// is computed from `-d arg H / dω = Re{ (Σ n·h[n]·e^{-jωn}) / H }`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let linear = FirFilter::from_taps(vec![1.0, 2.0, 1.0])?;
+    /// assert_eq!(linear.group_delay_samples(0.7), 1.0);
+    ///
+    /// // A pure one-sample delay has a group delay of one sample.
+    /// let delay = FirFilter::from_taps(vec![0.0, 1.0])?;
+    /// assert!((delay.group_delay_samples(0.3) - 1.0).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn group_delay_samples(&self, omega: f64) -> f64 {
         if let Some(delay) = self.linear_phase_delay_samples() {
             return delay;
@@ -889,7 +1552,22 @@ impl FirFilter {
         }
     }
 
-    /// Gruppenlaufzeit in Sekunden bei Frequenz `freq_hz` und Abtastrate `sample_rate_hz`.
+    /// Group delay in seconds at `freq_hz` for the sampling rate `sample_rate_hz`.
+    ///
+    /// # Errors
+    /// Same as [`FirFilter::freq_response_hz`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![1.0, 2.0, 1.0])?;
+    /// // (3 - 1) / 2 = 1 sample at 1 kHz = 1 ms.
+    /// assert!((fir.group_delay_seconds(100.0, 1000.0)? - 0.001).abs() < 1e-15);
+    /// assert!(fir.group_delay_seconds(100.0, -1.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn group_delay_seconds(
         &self,
         freq_hz: f64,
@@ -899,8 +1577,32 @@ impl FirFilter {
         Ok(self.group_delay_samples(omega) / sample_rate_hz)
     }
 
-    /// Kausale Offline-Faltung eines Signals in den vorallokierten Ausgabepuffer `out`
-    /// (komplett allokationsfrei, mit Null-Anfangszustand).
+    /// Causal offline convolution of `input` into the pre-allocated buffer `out`
+    /// (completely allocation-free, zero initial state).
+    ///
+    /// Symmetric and antisymmetric filters use a folded kernel that halves the multiplications.
+    ///
+    /// # Arguments
+    /// * `input` - Input signal.
+    /// * `out` - Output buffer; must have the same length as `input`.
+    ///
+    /// # Errors
+    /// [`FilterError::BufferLengthMismatch`] if `input.len() != out.len()`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// let mut out = [0.0; 4];
+    /// fir.filter_causal_into(&[1.0, 1.0, 1.0, 1.0], &mut out)?;
+    /// assert_eq!(out, [0.5, 1.0, 1.0, 1.0]);
+    ///
+    /// let mut short = [0.0; 2];
+    /// assert!(fir.filter_causal_into(&[1.0, 1.0, 1.0], &mut short).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn filter_causal_into(&self, input: &[f64], out: &mut [f64]) -> FilterResult<()> {
         if input.len() != out.len() {
             return Err(FilterError::BufferLengthMismatch {
@@ -959,10 +1661,25 @@ impl FirFilter {
         Ok(())
     }
 
-    /// Kausale Offline-Faltung eines Signals (mit Null-Anfangszustand).
+    /// Causal offline convolution of a signal (zero initial state).
     ///
-    /// Für lange Filter (`num_taps >= 128`) und ausreichend lange Signale (`len >= 4 * num_taps`)
-    /// wird automatisch der Overlap-Save-FFT-Falter [`FirConvolver`] verwendet.
+    /// For long filters (`num_taps >= 128`) and sufficiently long signals
+    /// (`len >= 4 * num_taps`) the overlap-save FFT convolver [`FirConvolver`] is used
+    /// automatically.
+    ///
+    /// # Returns
+    /// The filtered signal with the same length as `input`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// assert_eq!(fir.filter_causal(&[1.0, 1.0, 1.0, 1.0]), vec![0.5, 1.0, 1.0, 1.0]);
+    /// assert!(fir.filter_causal(&[]).is_empty());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn filter_causal(&self, input: &[f64]) -> Vec<f64> {
         if self.taps.len() >= FFT_CONV_MIN_TAPS && input.len() >= 4 * self.taps.len() {
             return self.convolver().convolve_causal(input);
@@ -972,8 +1689,38 @@ impl FirFilter {
         out
     }
 
-    /// Nullphasige Offline-Filterung eines symmetrischen Typ-I-FIR-Filters in `out`
-    /// unter Wiederverwendung von `scratch` (allokationsfrei nach Warmup).
+    /// Zero-phase offline filtering with a symmetric type-I FIR filter into `out`, reusing
+    /// `scratch` (allocation-free after warm-up).
+    ///
+    /// # Arguments
+    /// * `input` - Input signal.
+    /// * `out` - Output buffer of the same length as `input`.
+    /// * `scratch` - Reusable work buffer, see [`FirZeroPhaseScratch`].
+    ///
+    /// # Errors
+    /// * [`FilterError::BufferLengthMismatch`] if `input.len() != out.len()`.
+    /// * [`FilterError::UnstableFilter`] if the filter is not symmetric with an odd tap count.
+    /// * [`FilterError::SignalTooShort`] if `input.len() < (num_taps - 1) / 2 + 1`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FirFilter, FirZeroPhaseScratch};
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.25, 0.5, 0.25])?;
+    /// let input = [1.0; 8];
+    /// let mut out = [0.0; 8];
+    /// let mut scratch = FirZeroPhaseScratch::with_capacity(input.len(), fir.num_taps());
+    /// fir.filter_zero_phase_with_scratch(&input, &mut out, &mut scratch)?;
+    /// for y in out {
+    ///     assert!((y - 1.0).abs() < 1e-12);
+    /// }
+    ///
+    /// // Even tap counts are not supported.
+    /// let even = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// assert!(even.filter_zero_phase_with_scratch(&input, &mut out, &mut scratch).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn filter_zero_phase_with_scratch(
         &self,
         input: &[f64],
@@ -1015,17 +1762,61 @@ impl FirFilter {
         Ok(())
     }
 
-    /// Nullphasige Offline-Filterung eines symmetrischen Typ-I-FIR-Filters in `out`.
+    /// Zero-phase offline filtering of a symmetric type-I FIR filter into `out`
+    /// (allocates an internal scratch buffer; see
+    /// [`FirFilter::filter_zero_phase_with_scratch`] to avoid that).
+    ///
+    /// # Errors
+    /// Same as [`FirFilter::filter_zero_phase_with_scratch`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.25, 0.5, 0.25])?;
+    /// let input = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0];
+    /// let mut out = [0.0; 6];
+    /// fir.filter_zero_phase_into(&input, &mut out)?;
+    /// // Odd-extension padding reproduces a linear ramp exactly.
+    /// for (y, x) in out.iter().zip(input) {
+    ///     assert!((y - x).abs() < 1e-12);
+    /// }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn filter_zero_phase_into(&self, input: &[f64], out: &mut [f64]) -> FilterResult<()> {
         let mut scratch = FirZeroPhaseScratch::with_capacity(input.len(), self.taps.len());
         self.filter_zero_phase_with_scratch(input, out, &mut scratch)
     }
 
-    /// Nullphasige Offline-Filterung eines symmetrischen Typ-I-FIR-Filters (ungerade Tap-Zahl).
+    /// Zero-phase offline filtering with a symmetric type-I FIR filter (odd tap count).
     ///
-    /// Durch Odd-Extension-Edge-Padding um `delay = (num_taps - 1) / 2` Samples auf beiden
-    /// Seiten und exakte Laufzeitkompensation entsteht **null Phasenversatz ohne Betragsquadrierung**
-    /// (im Gegensatz zu `SosFilter::filtfilt`, das `|H|` quadriert).
+    /// Odd-extension edge padding by `delay = (num_taps - 1) / 2` samples on both sides and
+    /// exact delay compensation yield **zero phase shift without squaring the magnitude**
+    /// (unlike `SosFilter::filtfilt`, which applies `|H|²`).
+    ///
+    /// # Returns
+    /// The filtered signal with the same length as `input`.
+    ///
+    /// # Errors
+    /// * [`FilterError::UnstableFilter`] if the filter is not symmetric with an odd tap count.
+    /// * [`FilterError::SignalTooShort`] if `input.len() < delay + 1`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.25, 0.5, 0.25])?;
+    /// let ramp: Vec<f64> = (0..10).map(f64::from).collect();
+    /// let out = fir.filter_zero_phase(&ramp)?;
+    /// assert_eq!(out.len(), ramp.len());
+    /// for (y, x) in out.iter().zip(&ramp) {
+    ///     assert!((y - x).abs() < 1e-12);
+    /// }
+    /// assert!(FirFilter::from_taps(vec![0.5, 0.5])?.filter_zero_phase(&ramp).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn filter_zero_phase(&self, input: &[f64]) -> FilterResult<Vec<f64>> {
         if self.taps.len().is_multiple_of(2) || self.symmetry != FirSymmetry::Symmetric {
             return Err(FilterError::UnstableFilter {
@@ -1052,17 +1843,55 @@ impl FirFilter {
         Ok(out)
     }
 
-    /// Erzeugt einen zustandsbehafteten Overlap-Save-FFT-Falter für dieses Filter.
+    /// Creates a stateful overlap-save FFT convolver for this filter.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// let mut conv = fir.convolver();
+    /// assert_eq!(conv.num_taps(), 2);
+    /// let y = conv.convolve_causal(&[1.0, 1.0, 1.0]);
+    /// assert!((y[0] - 0.5).abs() < 1e-12 && (y[2] - 1.0).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn convolver(&self) -> FirConvolver {
         FirConvolver::new(self)
     }
 
-    /// Erzeugt ein kausales Echtzeit-[`StreamingFir`] (klont die Koeffizienten).
+    /// Creates a causal real-time [`StreamingFir`] (clones the coefficients).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// let mut stream = fir.streaming();
+    /// assert_eq!(stream.process_sample(1.0), 0.5);
+    /// assert_eq!(stream.process_sample(1.0), 1.0);
+    /// // The original filter is still usable.
+    /// assert_eq!(fir.num_taps(), 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn streaming(&self) -> StreamingFir {
         self.clone().into_streaming()
     }
 
-    /// Wandelt dieses Filter ohne zusätzliche Kopie der Koeffizienten in ein [`StreamingFir`] um.
+    /// Converts this filter into a [`StreamingFir`] without copying the coefficient vector
+    /// for the reversed-tap table.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let mut stream = FirFilter::from_taps(vec![0.5, 0.5])?.into_streaming();
+    /// assert_eq!(stream.process_sample(2.0), 1.0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn into_streaming(self) -> StreamingFir {
         let len = self.taps.len();
         let pairs = len / 2;
@@ -1085,20 +1914,54 @@ impl FirFilter {
     }
 }
 
-/// Wiederverwendbarer Arbeitspuffer für allokationsfreies [`FirFilter::filter_zero_phase_with_scratch`].
+/// Reusable work buffer for the allocation-free [`FirFilter::filter_zero_phase_with_scratch`].
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{FirFilter, FirZeroPhaseScratch};
+///
+/// let fir = FirFilter::from_taps(vec![0.25, 0.5, 0.25])?;
+/// let mut scratch = FirZeroPhaseScratch::new();
+/// let mut out = [0.0; 4];
+/// fir.filter_zero_phase_with_scratch(&[1.0; 4], &mut out, &mut scratch)?;
+/// assert!(scratch.padded_capacity() >= 6);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct FirZeroPhaseScratch {
     padded: Vec<f64>,
 }
 
 impl FirZeroPhaseScratch {
-    /// Erzeugt einen leeren Arbeitspuffer.
+    /// Creates an empty work buffer (no allocation until first use).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirZeroPhaseScratch;
+    ///
+    /// let scratch = FirZeroPhaseScratch::new();
+    /// assert_eq!(scratch.padded_capacity(), 0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Erzeugt einen Arbeitspuffer für Signale bis `signal_len` und Filter bis `num_taps`.
+    /// Creates a work buffer for signals up to `signal_len` samples and filters up to
+    /// `num_taps` taps, so that no re-allocation is needed afterwards.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirZeroPhaseScratch;
+    ///
+    /// let scratch = FirZeroPhaseScratch::with_capacity(100, 5);
+    /// assert!(scratch.padded_capacity() >= 104);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn with_capacity(signal_len: usize, num_taps: usize) -> Self {
         let delay = num_taps / 2;
         Self {
@@ -1106,7 +1969,17 @@ impl FirZeroPhaseScratch {
         }
     }
 
-    /// Aktuell reservierte Pufferkapazität in Samples.
+    /// Currently reserved buffer capacity in samples.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirZeroPhaseScratch;
+    ///
+    /// let scratch = FirZeroPhaseScratch::with_capacity(100, 5);
+    /// assert!(scratch.padded_capacity() >= 104);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn padded_capacity(&self) -> usize {
         self.padded.capacity()
@@ -1131,8 +2004,21 @@ fn fill_odd_padded(padded: &mut Vec<f64>, input: &[f64], delay: usize) {
     }
 }
 
-/// Branchloser Echtzeit-FIR-Prozessor mit doppelt gespiegeltem Ringpuffer
-/// und Symmetriefaltung für SIMD-Auto-Vektorisierung.
+/// Branch-free real-time FIR processor with a double-mirrored ring buffer and symmetry
+/// folding for SIMD auto-vectorisation.
+///
+/// Create one via [`FirFilter::streaming`] or [`FirFilter::into_streaming`].
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::FirFilter;
+///
+/// let mut stream = FirFilter::from_taps(vec![0.5, 0.5])?.into_streaming();
+/// let y: Vec<f64> = [1.0, 1.0, 1.0].iter().map(|&x| stream.process_sample(x)).collect();
+/// assert_eq!(y, vec![0.5, 1.0, 1.0]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct StreamingFir {
     taps_rev: Vec<f64>,
@@ -1146,21 +2032,57 @@ pub struct StreamingFir {
 }
 
 impl StreamingFir {
-    /// Setzt den internen Ringpuffer auf Null zurück.
+    /// Resets the internal ring buffer to zero.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let mut stream = FirFilter::from_taps(vec![0.5, 0.5])?.into_streaming();
+    /// assert_eq!(stream.process_sample(1.0), 0.5);
+    /// stream.reset();
+    /// assert_eq!(stream.process_sample(0.0), 0.0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn reset(&mut self) {
         self.buf.fill(0.0);
         self.pos = 0;
     }
 
-    /// Initialisiert den Ringpuffer auf den stationären Gleichanteil `x0`.
+    /// Initialises the ring buffer to the steady-state DC level `x0`, avoiding a start-up
+    /// transient for signals that begin at `x0`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let mut stream = FirFilter::from_taps(vec![0.5, 0.5])?.into_streaming();
+    /// stream.set_steady_state(1.0);
+    /// assert_eq!(stream.process_sample(1.0), 1.0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn set_steady_state(&mut self, x0: f64) {
         self.buf.fill(x0);
         self.pos = 0;
     }
 
-    /// Verarbeitet ein einzelnes Sample (branchlose Innenschleife + Symmetriefaltung).
+    /// Processes a single sample (branch-free inner loop with symmetry folding) and returns
+    /// the corresponding output sample.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let mut stream = FirFilter::from_taps(vec![0.5, 0.5])?.into_streaming();
+    /// assert_eq!(stream.process_sample(1.0), 0.5);
+    /// assert_eq!(stream.process_sample(1.0), 1.0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn process_sample(&mut self, x: f64) -> f64 {
         let m = self.len;
@@ -1180,7 +2102,19 @@ impl StreamingFir {
         acc
     }
 
-    /// Verarbeitet einen Sample-Block *in-place*.
+    /// Processes a block of samples *in place*.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let mut stream = FirFilter::from_taps(vec![0.5, 0.5])?.into_streaming();
+    /// let mut block = [1.0, 1.0, 1.0];
+    /// stream.process_chunk_in_place(&mut block);
+    /// assert_eq!(block, [0.5, 1.0, 1.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn process_chunk_in_place(&mut self, samples: &mut [f64]) {
         for s in samples {
@@ -1188,7 +2122,23 @@ impl StreamingFir {
         }
     }
 
-    /// Verarbeitet `input` in den Ausgabepuffer `out` gleicher Länge.
+    /// Processes `input` into the output buffer `out` of equal length.
+    ///
+    /// # Errors
+    /// [`FilterError::BufferLengthMismatch`] if `input.len() != out.len()`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let mut stream = FirFilter::from_taps(vec![0.5, 0.5])?.into_streaming();
+    /// let mut out = [0.0; 3];
+    /// stream.process_into(&[1.0, 1.0, 1.0], &mut out)?;
+    /// assert_eq!(out, [0.5, 1.0, 1.0]);
+    /// assert!(stream.process_into(&[1.0], &mut out).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn process_into(&mut self, input: &[f64], out: &mut [f64]) -> FilterResult<()> {
         if input.len() != out.len() {
             return Err(FilterError::BufferLengthMismatch {
@@ -1202,19 +2152,52 @@ impl StreamingFir {
         Ok(())
     }
 
-    /// Initialisiert den internen `f64`-Ringpuffer auf den stationären `f32`-Gleichanteil `x0`.
+    /// Initialises the internal `f64` ring buffer to the steady-state `f32` DC level `x0`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let mut stream = FirFilter::from_taps(vec![0.5, 0.5])?.into_streaming();
+    /// stream.set_steady_state_f32(1.0);
+    /// assert_eq!(stream.process_sample_f32(1.0), 1.0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn set_steady_state_f32(&mut self, x0: f32) {
         self.set_steady_state(f64::from(x0));
     }
 
-    /// Verarbeitet ein einzelnes `f32`-Sample mit interner `f64`-Arithmetik.
+    /// Processes a single `f32` sample using internal `f64` arithmetic.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let mut stream = FirFilter::from_taps(vec![0.5, 0.5])?.into_streaming();
+    /// assert_eq!(stream.process_sample_f32(1.0), 0.5);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn process_sample_f32(&mut self, x: f32) -> f32 {
         self.process_sample(f64::from(x)) as f32
     }
 
-    /// Verarbeitet einen `f32`-Sample-Block *in-place* (interne `f64`-Zustände, allokationsfrei).
+    /// Processes an `f32` block *in place* (internal `f64` state, allocation-free).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let mut stream = FirFilter::from_taps(vec![0.5, 0.5])?.into_streaming();
+    /// let mut block = [1.0_f32, 1.0, 1.0];
+    /// stream.process_chunk_f32(&mut block);
+    /// assert_eq!(block, [0.5, 1.0, 1.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn process_chunk_f32(&mut self, samples: &mut [f32]) {
         for s in samples {
@@ -1222,13 +2205,42 @@ impl StreamingFir {
         }
     }
 
-    /// Verarbeitet einen `f32`-Sample-Block *in-place* (Alias zu [`Self::process_chunk_f32`]).
+    /// Processes an `f32` block *in place* (alias of [`Self::process_chunk_f32`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let mut stream = FirFilter::from_taps(vec![0.5, 0.5])?.into_streaming();
+    /// let mut block = [1.0_f32, 1.0, 1.0];
+    /// stream.process_chunk_in_place_f32(&mut block);
+    /// assert_eq!(block, [0.5, 1.0, 1.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn process_chunk_in_place_f32(&mut self, samples: &mut [f32]) {
         self.process_chunk_f32(samples);
     }
 
-    /// Verarbeitet `input` (`f32`) allokationsfrei in `out` (`f32`) mit internen `f64`-Zuständen.
+    /// Processes the `f32` slice `input` into `out` without allocation, using internal `f64`
+    /// state.
+    ///
+    /// # Errors
+    /// [`FilterError::BufferLengthMismatch`] if `input.len() != out.len()`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let mut stream = FirFilter::from_taps(vec![0.5, 0.5])?.into_streaming();
+    /// let mut out = [0.0_f32; 3];
+    /// stream.process_into_f32(&[1.0, 1.0, 1.0], &mut out)?;
+    /// assert_eq!(out, [0.5, 1.0, 1.0]);
+    /// assert!(stream.process_into_f32(&[1.0], &mut out).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn process_into_f32(&mut self, input: &[f32], out: &mut [f32]) -> FilterResult<()> {
         if input.len() != out.len() {
             return Err(FilterError::BufferLengthMismatch {
@@ -1294,10 +2306,23 @@ fn eval_fir_window(
     }
 }
 
-/// Schneller zustandsbehafteter Overlap-Save-FFT-Falter für lange FIR-Filter.
+/// Fast stateful overlap-save FFT convolver for long FIR filters.
 ///
-/// Nach Konstruktion arbeitet [`Self::process_into`] vollständig allokationsfrei und
-/// unterstützt beliebige Chunk-Größen.
+/// After construction, [`Self::process_into`] is completely allocation-free and supports
+/// arbitrary chunk sizes.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{FirConvolver, FirFilter};
+///
+/// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+/// let mut conv = FirConvolver::new(&fir);
+/// let mut out = [0.0; 3];
+/// conv.process_into(&[1.0, 1.0, 1.0], &mut out)?;
+/// assert!((out[0] - 0.5).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone)]
 pub struct FirConvolver {
     plan: Radix2FftPlan,
@@ -1309,14 +2334,45 @@ pub struct FirConvolver {
 }
 
 impl FirConvolver {
-    /// Erzeugt einen Overlap-Save-Falter mit automatisch gewählter FFT-Größe.
+    /// Creates an overlap-save convolver with an automatically chosen FFT size
+    /// (a power of two, at least `max(4 * num_taps, 256)`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FirConvolver, FirFilter};
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// let conv = FirConvolver::new(&fir);
+    /// assert_eq!(conv.fft_size(), 256);
+    /// assert_eq!(conv.num_taps(), 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn new(filter: &FirFilter) -> Self {
         let fft_size = (4 * filter.num_taps()).max(256).next_power_of_two();
-        // fft_size ist garantiert Zweierpotenz >= max(num_taps, 256).
+        // fft_size is guaranteed to be a power of two >= max(num_taps, 256).
         Self::build(filter, fft_size)
     }
 
-    /// Erzeugt einen Overlap-Save-Falter mit expliziter Zweierpotenz-FFT-Größe `>= max(num_taps, 2)`.
+    /// Creates an overlap-save convolver with an explicit power-of-two FFT size
+    /// `>= max(num_taps, 2)`.
+    ///
+    /// # Errors
+    /// [`FilterError::InvalidGridSize`] if `fft_size` is not a power of two or is smaller than
+    /// `max(num_taps, 2)`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FirConvolver, FirFilter};
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// let conv = FirConvolver::with_fft_size(&fir, 8)?;
+    /// assert_eq!(conv.fft_size(), 8);
+    /// assert!(FirConvolver::with_fft_size(&fir, 12).is_err()); // not a power of two
+    /// assert!(FirConvolver::with_fft_size(&fir, 1).is_err()); // too small
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn with_fft_size(filter: &FirFilter, fft_size: usize) -> FilterResult<Self> {
         let min_fft = filter.num_taps().max(2).next_power_of_two();
         if !fft_size.is_power_of_two() || fft_size < filter.num_taps().max(2) {
@@ -1347,31 +2403,101 @@ impl FirConvolver {
         }
     }
 
-    /// Verwendete FFT-Blockgröße.
+    /// Returns the FFT block size in use.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FirConvolver, FirFilter};
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// let conv = FirConvolver::with_fft_size(&fir, 16)?;
+    /// assert_eq!(conv.fft_size(), 16);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn fft_size(&self) -> usize {
         self.plan.len()
     }
 
-    /// Maximale Nutzdatenlänge pro FFT-Block (`fft_size - (num_taps - 1)`).
+    /// Maximum number of new samples per FFT block (`fft_size - (num_taps - 1)`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FirConvolver, FirFilter};
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// let conv = FirConvolver::with_fft_size(&fir, 16)?;
+    /// assert_eq!(conv.block_step(), 15);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn block_step(&self) -> usize {
         self.block_step
     }
 
-    /// Tap-Zahl des gefalteten Filters.
+    /// Returns the number of taps of the convolved filter.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FirConvolver, FirFilter};
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// assert_eq!(FirConvolver::new(&fir).num_taps(), 2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn num_taps(&self) -> usize {
         self.num_taps
     }
 
-    /// Setzt den Overlap-Zustand auf Null zurück.
+    /// Resets the overlap state to zero.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FirConvolver, FirFilter};
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// let mut conv = FirConvolver::new(&fir);
+    /// let mut out = [0.0; 1];
+    /// conv.process_into(&[1.0], &mut out)?;
+    /// conv.reset();
+    /// conv.process_into(&[0.0], &mut out)?;
+    /// assert!(out[0].abs() < 1e-12); // the previous sample was forgotten
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn reset(&mut self) {
         self.history.fill(0.0);
     }
 
-    /// Faltet `input` zustandsbehaftet und allokationsfrei nach `out` (beliebige Chunk-Größen).
+    /// Convolves `input` statefully and allocation-free into `out`; arbitrary chunk sizes are
+    /// supported and the overlap state is carried across calls.
+    ///
+    /// # Errors
+    /// [`FilterError::BufferLengthMismatch`] if `input.len() != out.len()`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FirConvolver, FirFilter};
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// let mut conv = FirConvolver::new(&fir);
+    /// let mut a = [0.0; 2];
+    /// let mut b = [0.0; 2];
+    /// conv.process_into(&[1.0, 1.0], &mut a)?;
+    /// conv.process_into(&[1.0, 1.0], &mut b)?;
+    /// let streamed = [a[0], a[1], b[0], b[1]];
+    /// for (y, e) in streamed.iter().zip([0.5, 1.0, 1.0, 1.0]) {
+    ///     assert!((y - e).abs() < 1e-12);
+    /// }
+    /// assert!(conv.process_into(&[1.0], &mut a).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn process_into(&mut self, input: &[f64], out: &mut [f64]) -> FilterResult<()> {
         if input.len() != out.len() {
             return Err(FilterError::BufferLengthMismatch {
@@ -1426,13 +2552,45 @@ impl FirConvolver {
         Ok(())
     }
 
-    /// Setzt den Zustand zurück und faltet `input` kausal nach `out`.
+    /// Resets the state and causally convolves `input` into `out`.
+    ///
+    /// # Errors
+    /// [`FilterError::BufferLengthMismatch`] if `input.len() != out.len()`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FirConvolver, FirFilter};
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// let mut conv = FirConvolver::new(&fir);
+    /// let mut out = [0.0; 3];
+    /// conv.convolve_causal_into(&[1.0, 1.0, 1.0], &mut out)?;
+    /// assert!((out[0] - 0.5).abs() < 1e-12 && (out[2] - 1.0).abs() < 1e-12);
+    /// // Calling again starts from a clean state.
+    /// conv.convolve_causal_into(&[1.0, 1.0, 1.0], &mut out)?;
+    /// assert!((out[0] - 0.5).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn convolve_causal_into(&mut self, input: &[f64], out: &mut [f64]) -> FilterResult<()> {
         self.reset();
         self.process_into(input, out)
     }
 
-    /// Setzt den Zustand zurück und liefert die kausale Faltung von `input` als neuen `Vec<f64>`.
+    /// Resets the state and returns the causal convolution of `input` as a new `Vec<f64>`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FirConvolver, FirFilter};
+    ///
+    /// let fir = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// let mut conv = FirConvolver::new(&fir);
+    /// let y = conv.convolve_causal(&[1.0, 1.0, 1.0]);
+    /// assert_eq!(y.len(), 3);
+    /// assert!((y[0] - 0.5).abs() < 1e-12 && (y[1] - 1.0).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn convolve_causal(&mut self, input: &[f64]) -> Vec<f64> {
         let mut out = vec![0.0; input.len()];
         let _ = self.convolve_causal_into(input, &mut out);
@@ -1440,7 +2598,7 @@ impl FirConvolver {
     }
 }
 
-/// Modifizierte Besselfunktion 1. Gattung, 0. Ordnung `I_0(x)` über konvergente Potenzreihe.
+/// Modified Bessel function of the first kind, order 0, `I_0(x)`, via its convergent power series.
 fn bessel_i0(x: f64) -> f64 {
     let half_sq = 0.25 * x * x;
     let mut sum = 1.0;
@@ -1474,8 +2632,8 @@ fn eval_taps(taps: &[f64], omega: f64) -> Complex64 {
     eval_taps_with_symmetry(taps, classify_symmetry(taps), omega)
 }
 
-/// Schnelle Frequenzgang-Auswertung: 1× `sin_cos` + Phasenrekursion für allgemeine Filter,
-/// Tschebyschow-Rekurrenz mit Symmetriefaltung für Linearphasen-Filter (Typ I–IV).
+/// Fast frequency-response evaluation: one `sin_cos` plus phase recursion for general filters,
+/// Chebyshev recurrence with symmetry folding for linear-phase filters (types I-IV).
 fn eval_taps_with_symmetry(taps: &[f64], symmetry: FirSymmetry, omega: f64) -> Complex64 {
     let n = taps.len();
     if n <= 4 || symmetry == FirSymmetry::General {
@@ -1614,8 +2772,8 @@ pub(crate) fn validate_digital_band(
     Ok(())
 }
 
-/// Betragsgang in dB eines symmetrischen Typ-I-FIR-Filters (ungerade Tap-Zahl) über
-/// die Tschebyschow-Kosinusrekurrenz `cos(kω) = 2 cos(ω) cos((k−1)ω) − cos((k−2)ω)`.
+/// Magnitude response in dB of a symmetric type-I FIR filter (odd tap count) via
+/// the Chebyshev cosine recurrence `cos(kω) = 2 cos(ω) cos((k−1)ω) − cos((k−2)ω)`.
 pub(crate) fn type1_mag_db_omega(taps: &[f64], omega: f64) -> f64 {
     debug_assert!(taps.len() % 2 == 1);
     let m = (taps.len() - 1) / 2;
@@ -2046,7 +3204,7 @@ mod tests {
         // Short signal rejected cleanly.
         assert!(fir.filter_zero_phase(&[0.0; 10]).is_err());
 
-        // Batch-freqz, Impuls- und Sprungantwort.
+        // Batch freqz, impulse and step response.
         let omegas = [0.0, 0.2, 1.0, PI];
         let batch = fir.freqz(&omegas);
         for (w, h) in omegas.iter().zip(batch) {
@@ -2094,7 +3252,7 @@ mod tests {
             }
         }
 
-        // freqz_fft stimmt mit direktem freqz überein (auch bei num_points < num_taps).
+        // freqz_fft matches direct freqz (also for num_points < num_taps).
         let (omegas, fft_spec) = sym_odd.freqz_fft(512).unwrap();
         let ref_spec = sym_odd.freqz(&omegas);
         for (a, b) in fft_spec.iter().zip(&ref_spec) {
@@ -2102,7 +3260,7 @@ mod tests {
         }
         assert!(sym_odd.freqz_fft(0).is_err());
 
-        // Doppelt gespiegeltes StreamingFir + filter_causal_into auf allen Symmetrieklassen.
+        // Doubly mirrored StreamingFir + filter_causal_into on all symmetry classes.
         let sig_short: Vec<f64> = (0..180)
             .map(|n| (0.17 * n as f64).sin() + 0.4 * (0.91 * n as f64).cos())
             .collect();
@@ -2127,7 +3285,7 @@ mod tests {
             }
         }
 
-        // Scratch-Wiederverwendung für filter_zero_phase_with_scratch (keine Neuallokation).
+        // Scratch reuse for filter_zero_phase_with_scratch (no reallocation).
         let mut scratch = FirZeroPhaseScratch::with_capacity(sig_short.len(), sym_odd.num_taps());
         let cap_before = scratch.padded_capacity();
         let mut zp1 = vec![0.0; sig_short.len()];
@@ -2144,7 +3302,7 @@ mod tests {
         for (a, b) in zp_long.iter().zip(&zp_long_direct) {
             assert_abs_diff_eq!(a, b, epsilon = 1e-12);
         }
-        // Anti-symmetrisch muss für filter_zero_phase abgewiesen werden.
+        // Anti-symmetric filters must be rejected for filter_zero_phase.
         assert!(anti_odd.filter_zero_phase(&sig_short).is_err());
 
         sym_odd
@@ -2159,7 +3317,7 @@ mod tests {
         zp1.iter().zip(&zp2).for_each(|(a, b)| assert_abs_diff_eq!(a, b, epsilon = 1e-15));
         zp_big.clear();
 
-        // Overlap-Save FirConvolver (M = 257 & M = 513 auf 32 768 Samples + unregelmäßige Chunks).
+        // Overlap-Save FirConvolver (M = 257 & M = 513 on 32 768 samples + irregular chunks).
         let long32k: Vec<f64> = (0..32_768)
             .map(|n| (0.03 * n as f64).sin() + 0.5 * (0.41 * n as f64).cos())
             .collect();
@@ -2174,7 +3332,7 @@ mod tests {
                 assert_abs_diff_eq!(a, b, epsilon = 1e-12);
             }
 
-            // Streaming in unregelmäßigen Primzahl-Chunks.
+            // Streaming in irregular prime-sized chunks.
             conv.reset();
             let mut chunked_out = vec![0.0; long32k.len()];
             let chunk_sizes = [1, 7, 31, 127, 509, 1021];

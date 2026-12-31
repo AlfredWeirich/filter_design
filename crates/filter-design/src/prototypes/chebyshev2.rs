@@ -1,4 +1,4 @@
-//! Normierter analoger Chebyshev-Typ-II-Tiefpass-Prototyp (inverse Chebyshev, $\Omega_s = 1\,\text{rad/s}$).
+//! Normalised analogue Chebyshev type II lowpass prototype (inverse Chebyshev, $\Omega_s = 1\,\text{rad/s}$).
 
 use core::f64::consts::{LN_10, PI};
 use num_complex::Complex64;
@@ -9,17 +9,31 @@ use crate::prelude::*;
 use crate::prototypes::butterworth::MAX_PROTOTYPE_ORDER;
 use crate::zpk::AnalogZpk;
 
-/// Erzeugt einen normierten analogen Chebyshev-Typ-II-Tiefpass-Prototyp der Ordnung `order`
-/// mit minimaler Sperrdämpfung `stopband_atten_db` ($> 0\,\text{dB}$).
+/// Creates a normalised analogue Chebyshev type II lowpass prototype of order `order`
+/// with minimum stopband attenuation `stopband_atten_db` ($> 0\,\text{dB}$).
 ///
-/// Normiert auf die **Sperrbereichskante $\Omega_s = 1\,\text{rad/s}$** (analog zu `scipy.signal.cheb2ap`):
-/// * $|H(0)| = 1$ ($0\,\text{dB}$ bei DC)
+/// Normalised to the **stopband edge $\Omega_s = 1\,\text{rad/s}$** (equivalent to `scipy.signal.cheb2ap`):
+/// * $|H(0)| = 1$ ($0\,\text{dB}$ at DC)
 /// * $|H(j\cdot 1)|_{\text{dB}} = -R_s\,\text{dB}$
-/// * Monoton fallend im Durchlassbereich $\Omega \in [0, 1]$
-/// * $|H(j\Omega)|_{\text{dB}} \le -R_s\,\text{dB}$ für alle $\Omega \ge 1$
+/// * Monotonically decreasing in the passband $\Omega \in [0, 1]$
+/// * $|H(j\Omega)|_{\text{dB}} \le -R_s\,\text{dB}$ for all $\Omega \ge 1$
 ///
-/// Bei ungerader Ordnung entfällt die mittlere Nullstelle bei $\infty$, sodass $N - 1$ endliche
-/// imaginäre Nullstellen entstehen.
+/// For odd orders the middle zero at $\infty$ is dropped, leaving $N - 1$ finite
+/// imaginary zeros.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::cheb2ap;
+///
+/// let h = cheb2ap(4, 40.0)?;
+/// // -40 dB at the stopband edge Omega = 1, 0 dB at DC
+/// assert!((h.magnitude_db_omega(1.0) + 40.0).abs() < 1e-6);
+/// assert!(h.magnitude_db_omega(0.0).abs() < 1e-9);
+/// assert_eq!(h.zeros().len(), 4);
+/// assert!(cheb2ap(0, 40.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn cheb2ap(order: usize, stopband_atten_db: f64) -> FilterResult<AnalogZpk> {
     if order == 0 {
         return Err(FilterError::InvalidOrder(0));
@@ -49,7 +63,7 @@ pub fn cheb2ap(order: usize, stopband_atten_db: f64) -> FilterResult<AnalogZpk> 
         let phi = PI * (2 * m + 1) as f64 / (2 * order) as f64;
         let (sin_phi, cos_phi) = phi.sin_cos();
 
-        // Zugehöriger Chebyshev-I-Pol q -> Invertierung p = 1 / q* (gleicher Im-Vorzeichenanteil).
+        // Corresponding Chebyshev I pole q -> inversion p = 1 / q* (same sign of the imaginary part).
         let q_re = -sinh_mu * sin_phi;
         let q_im = cosh_mu * cos_phi;
         let q_norm_sq = q_re * q_re + q_im * q_im;
@@ -78,7 +92,7 @@ pub fn cheb2ap(order: usize, stopband_atten_db: f64) -> FilterResult<AnalogZpk> 
         });
     }
 
-    // Normierung auf |H(0)| = 1.0 für gerade und ungerade Ordnungen.
+    // Normalisation to |H(0)| = 1.0 for even and odd orders.
     AnalogZpk::new(zeros, poles, gain)
 }
 
@@ -119,24 +133,24 @@ mod tests {
                 assert_abs_diff_eq!(zpk.magnitude_omega(0.0), 1.0, epsilon = 1e-13);
                 assert_abs_diff_eq!(zpk.magnitude_db_omega(1.0), -rs, epsilon = 1e-11);
 
-                // Algebraische Kontrolle für gerade Ordnungen: lim_{w->inf} |H(jw)| = gain = 10^(-Rs/20)
+                // Algebraic check for even orders: lim_{w->inf} |H(jw)| = gain = 10^(-Rs/20)
                 if order.is_multiple_of(2) {
                     assert_abs_diff_eq!(zpk.gain(), 10.0_f64.powf(-rs / 20.0), epsilon = 1e-12);
                 }
 
-                // Durchlassbereich [0, 1]: monoton fallend
+                // Passband [0, 1]: monotonically decreasing
                 let mut prev = zpk.magnitude_db_omega(0.0);
                 for i in 1..=100 {
                     let w = i as f64 / 100.0;
                     let db = zpk.magnitude_db_omega(w);
                     assert!(
                         db <= prev + 1e-12,
-                        "Cheb2 nicht monoton im Durchlassbereich (N={order}, Rs={rs}, w={w})"
+                        "Cheb2 not monotonic in the passband (N={order}, Rs={rs}, w={w})"
                     );
                     prev = db;
                 }
 
-                // Sperrbereich [1, 50]: durchgehend <= -Rs dB
+                // Stopband [1, 50]: consistently <= -Rs dB
                 for i in 0..=200 {
                     let w = 1.0 * 50.0_f64.powf(i as f64 / 200.0);
                     let db = zpk.magnitude_db_omega(w);

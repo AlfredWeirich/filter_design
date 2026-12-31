@@ -1,4 +1,4 @@
-//! Normierter analoger Linkwitz-Riley-Tiefpass-Prototyp ($\Omega_c = 1\,\text{rad/s}$).
+//! Normalised analogue Linkwitz-Riley lowpass prototype ($\Omega_c = 1\,\text{rad/s}$).
 
 use crate::error::{FilterError, FilterResult};
 #[allow(unused_imports)]
@@ -6,20 +6,34 @@ use crate::prelude::*;
 use crate::prototypes::butterworth::{MAX_PROTOTYPE_ORDER, buttap};
 use crate::zpk::AnalogZpk;
 
-/// Maximal unterstützte Ordnung für Linkwitz-Riley-Prototypen ($2 \cdot \text{MAX\_PROTOTYPE\_ORDER}$).
+/// Maximum supported order for Linkwitz-Riley prototypes ($2 \cdot \text{MAX\_PROTOTYPE\_ORDER}$).
 pub const MAX_LINKWITZ_RILEY_ORDER: usize = 2 * MAX_PROTOTYPE_ORDER;
 
-/// Erzeugt einen normierten analogen Linkwitz-Riley-Tiefpass-Prototyp gerader Ordnung
+/// Creates a normalised analogue Linkwitz-Riley lowpass prototype of even order
 /// ($N = 2M$: `LR2`, `LR4`, `LR6`, `LR8`, ...).
 ///
-/// Entsteht durch Kaskadierung zweier identischer Butterworth-Filter der Ordnung $M = N / 2$:
+/// Obtained by cascading two identical Butterworth filters of order $M = N / 2$:
 /// $$H_{\text{LR}, 2M}(s) = \left[H_{\text{BW}, M}(s)\right]^2.$$
 ///
-/// Eigenschaften:
+/// Properties:
 /// * $|H(0)| = 1$ ($0\,\text{dB}$)
-/// * $|H(j\cdot 1)| = 0{,}5$ ($-6{,}02\,\text{dB}$ an der Trennfrequenz)
-/// * Komplementäres Allpass-Summenverhalten mit dem Hochpass-Partner:
-///   $|H_{\text{LP}}(j\Omega) + (-1)^{N/2} H_{\text{HP}}(j\Omega)| = 1$ über das gesamte Frequenzband.
+/// * $|H(j\cdot 1)| = 0.5$ ($-6.02\,\text{dB}$ at the crossover frequency)
+/// * Complementary all-pass sum behaviour with the highpass partner:
+///   $|H_{\text{LP}}(j\Omega) + (-1)^{N/2} H_{\text{HP}}(j\Omega)| = 1$ over the entire frequency band.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::linkwitz_riley_ap;
+///
+/// let lr4 = linkwitz_riley_ap(4)?;
+/// assert_eq!(lr4.poles().len(), 4);
+/// // -6.02 dB at the crossover frequency
+/// assert!((lr4.magnitude_omega(1.0) - 0.5).abs() < 1e-12);
+/// // Only even orders exist.
+/// assert!(linkwitz_riley_ap(3).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn linkwitz_riley_ap(order: usize) -> FilterResult<AnalogZpk> {
     if order == 0 {
         return Err(FilterError::InvalidOrder(0));
@@ -79,7 +93,7 @@ mod tests {
             assert_abs_diff_eq!(lp.magnitude_omega(0.0), 1.0, epsilon = 1e-14);
             assert_abs_diff_eq!(lp.magnitude_omega(1.0), 0.5, epsilon = 1e-14);
 
-            // Hochpass-Partner über Dualität s -> 1/s. Bei LR2/LR6 (-1)^{N/2} = -1 (Treiberverpolung).
+            // Highpass partner via duality s -> 1/s. For LR2/LR6, (-1)^{N/2} = -1 (driver polarity reversal).
             let sign = if (order / 2) % 2 == 1 { -1.0 } else { 1.0 };
             for i in 0..=100 {
                 let w = 0.05 * 400.0_f64.powf(i as f64 / 100.0);

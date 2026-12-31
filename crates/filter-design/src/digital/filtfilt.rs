@@ -1,6 +1,18 @@
-//! Nullphasige Vorwärts-/Rückwärtsfilterung (`filtfilt`) mit konfigurierbarem Edge-Padding
-//! (`Odd`, `Even`, `Constant`, `None`), Gustafsson-Anfangszuständen (`method = Gust`)
-//! und wiederverwendbarem Scratch-Speicher.
+//! Zero-phase forward/backward filtering (`filtfilt`) with configurable edge padding
+//! (`Odd`, `Even`, `Constant`, `None`), Gustafsson initial conditions (`method = Gust`)
+//! and reusable scratch memory.
+//!
+//! # Examples
+//!
+//! ```
+//! use filter_design::SosFilter;
+//!
+//! let sos = SosFilter::butter_lowpass(4, 1_000.0, 48_000.0)?;
+//! let y = sos.filtfilt(&[1.0; 128])?;
+//! assert_eq!(y.len(), 128);
+//! assert!(y.iter().all(|v| (v - 1.0).abs() < 1e-6));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use crate::digital::biquad::Biquad;
 use crate::digital::sos::SosFilter;
@@ -8,54 +20,75 @@ use crate::error::{FilterError, FilterResult};
 #[allow(unused_imports)]
 use crate::prelude::*;
 
-/// Maximale Anzahl an Sweeps für die einseitige Jacobi-SVD in [`FiltfiltMethod::Gust`].
+/// Maximum number of sweeps of the one-sided Jacobi SVD used in [`FiltfiltMethod::Gust`].
 const MAX_JACOBI_SWEEPS: usize = 60;
 
-/// Art der Randfortsetzung für [`FiltfiltMethod::Pad`] (analog `scipy.signal.sosfiltfilt`).
+/// Kind of edge extension for [`FiltfiltMethod::Pad`] (analogous to `scipy.signal.sosfiltfilt`).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum PadType {
-    /// Punktgespiegelte Fortsetzung (*odd extension*, Standard).
+    /// Point-mirrored extension (*odd extension*, default).
     #[default]
     Odd,
-    /// Achsengespiegelte Fortsetzung (*even extension*).
+    /// Axis-mirrored extension (*even extension*).
     Even,
-    /// Konstante Fortsetzung mit dem ersten bzw. letzten Abtastwert.
+    /// Constant extension with the first and last sample, respectively.
     Constant,
-    /// Keine Randfortsetzung (`padlen = 0`).
+    /// No edge extension (`padlen = 0`).
     None,
 }
 
-/// Verfahren zur Randbehandlung in [`FiltfiltConfig`].
+/// Edge-handling strategy used in [`FiltfiltConfig`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FiltfiltMethod {
-    /// Klassisches Edge-Padding mit stationären Anfangszuständen ([`PadType`]).
+    /// Classical edge padding with steady-state initial conditions ([`PadType`]).
     #[default]
     Pad,
-    /// Gustafssons Methode (1996): bestimmt optimale Anfangszustände ohne Padding
-    /// über ein lineares Ausgleichsproblem (`scipy.signal.filtfilt(..., method='gust')`).
+    /// Gustafsson's method (1996): determines optimal initial states without padding
+    /// by solving a linear least-squares problem (`scipy.signal.filtfilt(..., method='gust')`).
     Gust,
 }
 
-/// Konfiguration für die nullphasige Filterung ([`SosFilter::filtfilt_with_config`]).
+/// Configuration for zero-phase filtering ([`SosFilter::filtfilt_with_config`]).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{FiltfiltConfig, FiltfiltMethod, PadType};
+///
+/// let cfg = FiltfiltConfig::default();
+/// assert_eq!(cfg.method, FiltfiltMethod::Pad);
+/// assert_eq!(cfg.pad_type, PadType::Odd);
+/// assert_eq!(cfg.pad_len, None);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FiltfiltConfig {
-    /// Verfahren zur Randbehandlung (`Pad` oder `Gust`).
+    /// Edge-handling strategy (`Pad` or `Gust`).
     pub method: FiltfiltMethod,
-    /// Art der Randfortsetzung (nur für [`FiltfiltMethod::Pad`]).
+    /// Kind of edge extension (only used with [`FiltfiltMethod::Pad`]).
     pub pad_type: PadType,
-    /// Optionale Padding-Länge in Samples (`None` verwendet [`SosFilter::default_padlen`]).
+    /// Optional padding length in samples (`None` uses [`SosFilter::default_padlen`]).
     pub pad_len: Option<usize>,
-    /// Optionale effektive Impulsantwortlänge für [`FiltfiltMethod::Gust`].
+    /// Optional effective impulse-response length for [`FiltfiltMethod::Gust`].
     pub irlen: Option<usize>,
 }
 
 impl FiltfiltConfig {
-    /// Erzeugt eine Padding-Konfiguration mit der gewählten [`PadType`]-Erweiterung.
+    /// Creates a padding configuration using the chosen [`PadType`] extension.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FiltfiltConfig, FiltfiltMethod, PadType};
+    ///
+    /// let cfg = FiltfiltConfig::pad(PadType::Even);
+    /// assert_eq!(cfg.method, FiltfiltMethod::Pad);
+    /// assert_eq!(cfg.pad_type, PadType::Even);
+    /// ```
     pub fn pad(pad_type: PadType) -> Self {
         Self {
             method: FiltfiltMethod::Pad,
@@ -65,7 +98,17 @@ impl FiltfiltConfig {
         }
     }
 
-    /// Erzeugt eine Gustafsson-Konfiguration ohne Signal-Padding.
+    /// Creates a Gustafsson configuration without signal padding.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FiltfiltConfig, FiltfiltMethod, PadType};
+    ///
+    /// let cfg = FiltfiltConfig::gust();
+    /// assert_eq!(cfg.method, FiltfiltMethod::Gust);
+    /// assert_eq!(cfg.pad_type, PadType::None);
+    /// ```
     pub fn gust() -> Self {
         Self {
             method: FiltfiltMethod::Gust,
@@ -75,20 +118,47 @@ impl FiltfiltConfig {
         }
     }
 
-    /// Setzt eine explizite Padding-Länge in Samples (für [`FiltfiltMethod::Pad`]).
+    /// Sets an explicit padding length in samples (for [`FiltfiltMethod::Pad`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FiltfiltConfig, PadType};
+    ///
+    /// let cfg = FiltfiltConfig::pad(PadType::Odd).with_pad_len(20);
+    /// assert_eq!(cfg.pad_len, Some(20));
+    /// ```
     pub fn with_pad_len(mut self, pad_len: usize) -> Self {
         self.pad_len = Some(pad_len);
         self
     }
 
-    /// Begrenzt die Impulsantwortlänge für [`FiltfiltMethod::Gust`].
+    /// Limits the impulse-response length for [`FiltfiltMethod::Gust`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FiltfiltConfig;
+    ///
+    /// let cfg = FiltfiltConfig::gust().with_irlen(64);
+    /// assert_eq!(cfg.irlen, Some(64));
+    /// ```
     pub fn with_irlen(mut self, irlen: usize) -> Self {
         self.irlen = Some(irlen);
         self
     }
 }
 
-/// Wiederverwendbarer Arbeitsspeicher für allokationsfreies [`SosFilter::filtfilt_with_scratch`].
+/// Reusable working memory for allocation-free [`SosFilter::filtfilt_with_scratch`].
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::FiltfiltScratch;
+///
+/// let scratch = FiltfiltScratch::default();
+/// assert_eq!(scratch.padded_capacity(), 0);
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct FiltfiltScratch {
     padded: Vec<f64>,
@@ -97,13 +167,31 @@ pub struct FiltfiltScratch {
 }
 
 impl FiltfiltScratch {
-    /// Erzeugt einen leeren Scratch-Puffer.
+    /// Creates an empty scratch buffer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FiltfiltScratch;
+    ///
+    /// let scratch = FiltfiltScratch::new();
+    /// assert_eq!(scratch.padded_capacity(), 0);
+    /// ```
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Erzeugt einen Scratch-Puffer mit vorallokierter Kapazität für Signallänge `signal_len`
-    /// und `num_sections` Biquad-Sektionen.
+    /// Creates a scratch buffer with preallocated capacity for a signal of length `signal_len`
+    /// and `num_sections` biquad sections.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FiltfiltScratch;
+    ///
+    /// let scratch = FiltfiltScratch::with_capacity(1_000, 2);
+    /// assert!(scratch.padded_capacity() >= 1_000);
+    /// ```
     pub fn with_capacity(signal_len: usize, num_sections: usize) -> Self {
         let padlen = 3 * (2 * num_sections + 1);
         Self {
@@ -113,7 +201,15 @@ impl FiltfiltScratch {
         }
     }
 
-    /// Aktuelle Kapazität des internen gepaddeten Signalpuffers (in Samples).
+    /// Current capacity of the internal padded-signal buffer (in samples).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::FiltfiltScratch;
+    ///
+    /// assert!(FiltfiltScratch::with_capacity(64, 1).padded_capacity() >= 64);
+    /// ```
     #[inline]
     pub fn padded_capacity(&self) -> usize {
         self.padded.capacity()
@@ -121,8 +217,19 @@ impl FiltfiltScratch {
 }
 
 impl SosFilter {
-    /// Standard-Padding-Länge exakt analog zu `scipy.signal.sosfiltfilt`:
+    /// Default padding length, exactly analogous to `scipy.signal.sosfiltfilt`:
     /// `3 * (2 * num_sections + 1 - min(count(b2 == 0), count(a2 == 0)))`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::SosFilter;
+    ///
+    /// // A 4th-order Butterworth filter has two biquad sections with non-zero b2/a2.
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, 48_000.0)?;
+    /// assert_eq!(sos.default_padlen(), 3 * (2 * 2 + 1));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn default_padlen(&self) -> usize {
         let sections = self.sections();
@@ -132,7 +239,37 @@ impl SosFilter {
         3 * ntaps
     }
 
-    /// Wendet den Filter nullphasig gemäß `config` unter Wiederverwendung von `scratch` an.
+    /// Applies the filter with zero phase according to `config`, reusing `scratch`.
+    ///
+    /// # Arguments
+    /// * `input` – input signal.
+    /// * `out` – output buffer; must have the same length as `input`.
+    /// * `config` – edge-handling configuration.
+    /// * `scratch` – reusable working memory.
+    ///
+    /// # Errors
+    /// * [`FilterError::UnstableFilter`] if the filter is not stable.
+    /// * [`FilterError::BufferLengthMismatch`] if `out.len() != input.len()`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FiltfiltConfig, FiltfiltScratch, PadType, SosFilter};
+    ///
+    /// let sos = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?;
+    /// let input = vec![1.0; 64];
+    /// let mut out = vec![0.0; 64];
+    /// let mut scratch = FiltfiltScratch::new();
+    /// let cfg = FiltfiltConfig::pad(PadType::Even);
+    /// sos.filtfilt_with_config_and_scratch(&input, &mut out, cfg, &mut scratch)?;
+    /// assert!(out.iter().all(|v| (v - 1.0).abs() < 1e-6));
+    ///
+    /// let mut short = vec![0.0; 3];
+    /// assert!(sos
+    ///     .filtfilt_with_config_and_scratch(&input, &mut short, cfg, &mut scratch)
+    ///     .is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn filtfilt_with_config_and_scratch(
         &self,
         input: &[f64],
@@ -158,7 +295,23 @@ impl SosFilter {
         }
     }
 
-    /// Wendet den Filter nullphasig gemäß `config` an und schreibt das Ergebnis in `out`.
+    /// Applies the filter with zero phase according to `config` and writes the result to `out`.
+    ///
+    /// # Errors
+    /// Same as [`SosFilter::filtfilt_with_config_and_scratch`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FiltfiltConfig, SosFilter};
+    ///
+    /// let sos = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?;
+    /// let input = vec![1.0; 64];
+    /// let mut out = vec![0.0; 64];
+    /// sos.filtfilt_into_with_config(&input, &mut out, FiltfiltConfig::gust())?;
+    /// assert!(out.iter().all(|v| (v - 1.0).abs() < 1e-6));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn filtfilt_into_with_config(
         &self,
         input: &[f64],
@@ -169,7 +322,23 @@ impl SosFilter {
         self.filtfilt_with_config_and_scratch(input, out, config, &mut scratch)
     }
 
-    /// Wendet den Filter nullphasig gemäß `config` an und gibt einen neuen `Vec<f64>` zurück.
+    /// Applies the filter with zero phase according to `config` and returns a new `Vec<f64>`.
+    ///
+    /// # Errors
+    /// [`FilterError::UnstableFilter`] if the filter is not stable.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FiltfiltConfig, PadType, SosFilter};
+    ///
+    /// let sos = SosFilter::butter_lowpass(2, 1_000.0, 48_000.0)?;
+    /// let cfg = FiltfiltConfig::pad(PadType::Constant).with_pad_len(12);
+    /// let y = sos.filtfilt_with_config(&[2.0; 64], cfg)?;
+    /// assert_eq!(y.len(), 64);
+    /// assert!(y.iter().all(|v| (v - 2.0).abs() < 1e-6));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn filtfilt_with_config(
         &self,
         input: &[f64],
@@ -180,13 +349,32 @@ impl SosFilter {
         Ok(out)
     }
 
-    /// Wendet den Filter nullphasig (vorwärts und rückwärts) mit Standard-Konfiguration
-    /// unter Wiederverwendung von `scratch` an.
+    /// Applies the filter with zero phase (forward and backward) using the default
+    /// configuration, reusing `scratch`.
     ///
-    /// # Eigenschaften
-    /// * **Nullphase:** Keine Phasenverschiebung und keine Gruppenlaufzeit.
-    /// * **Betragsgang:** $|H(e^{j\omega})|^2$ (doppelte Flankensteilheit, $-6\,\text{dB}$ bei $-3\,\text{dB}$-Eckfrequenz).
-    /// * **Edge-Padding:** Punktgespiegelte Fortsetzung (*odd extension*) an beiden Rändern.
+    /// # Properties
+    /// * **Zero phase:** no phase shift and no group delay.
+    /// * **Magnitude response:** $|H(e^{j\omega})|^2$ (doubled roll-off, $-6\,\text{dB}$ at the
+    ///   $-3\,\text{dB}$ corner frequency).
+    /// * **Edge padding:** point-mirrored extension (*odd extension*) at both ends.
+    ///
+    /// # Errors
+    /// * [`FilterError::UnstableFilter`] if the filter is not stable.
+    /// * [`FilterError::BufferLengthMismatch`] if `out.len() != input.len()`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::{FiltfiltScratch, SosFilter};
+    ///
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, 48_000.0)?;
+    /// let mut scratch = FiltfiltScratch::with_capacity(100, sos.sections().len());
+    /// let input = vec![1.0; 100];
+    /// let mut out = vec![0.0; 100];
+    /// sos.filtfilt_with_scratch(&input, &mut out, &mut scratch)?;
+    /// assert!(out.iter().all(|v| (v - 1.0).abs() < 1e-6));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn filtfilt_with_scratch(
         &self,
         input: &[f64],
@@ -196,12 +384,49 @@ impl SosFilter {
         self.filtfilt_with_config_and_scratch(input, out, FiltfiltConfig::default(), scratch)
     }
 
-    /// Wendet den Filter nullphasig auf `input` an und schreibt das Ergebnis in `out`.
+    /// Applies the filter with zero phase to `input` and writes the result to `out`.
+    ///
+    /// # Errors
+    /// * [`FilterError::UnstableFilter`] if the filter is not stable.
+    /// * [`FilterError::BufferLengthMismatch`] if `out.len() != input.len()`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::SosFilter;
+    ///
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, 48_000.0)?;
+    /// let input = vec![1.0; 100];
+    /// let mut out = vec![0.0; 100];
+    /// sos.filtfilt_into(&input, &mut out)?;
+    /// assert!(out.iter().all(|v| (v - 1.0).abs() < 1e-6));
+    /// assert!(sos.filtfilt_into(&input, &mut [0.0; 5]).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn filtfilt_into(&self, input: &[f64], out: &mut [f64]) -> FilterResult<()> {
         self.filtfilt_into_with_config(input, out, FiltfiltConfig::default())
     }
 
-    /// Wendet den Filter nullphasig auf `input` an und gibt das Ergebnis als `Vec<f64>` zurück.
+    /// Applies the filter with zero phase to `input` and returns the result as a `Vec<f64>`.
+    ///
+    /// # Errors
+    /// [`FilterError::UnstableFilter`] if the filter is not stable.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::SosFilter;
+    ///
+    /// let sos = SosFilter::butter_lowpass(4, 1_000.0, 48_000.0)?;
+    /// // A slow sine is passed with (almost) unchanged amplitude and no delay.
+    /// let x: Vec<f64> = (0..480)
+    ///     .map(|n| (2.0 * std::f64::consts::PI * 50.0 * n as f64 / 48_000.0).sin())
+    ///     .collect();
+    /// let y = sos.filtfilt(&x)?;
+    /// assert_eq!(y.len(), x.len());
+    /// assert!((y[240] - x[240]).abs() < 1e-2);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn filtfilt(&self, input: &[f64]) -> FilterResult<Vec<f64>> {
         self.filtfilt_with_config(input, FiltfiltConfig::default())
     }
@@ -289,8 +514,8 @@ impl SosFilter {
         Ok(())
     }
 
-    /// Gustafsson-Methode (1996): löst das Randwertproblem `y_fb(x0, x1) == y_bf(x1, x0)`
-    /// im Kleinste-Quadrate-Sinn minimaler Norm ohne Signal-Padding.
+    /// Gustafsson method (1996): solves the boundary-value problem `y_fb(x0, x1) == y_bf(x1, x0)`
+    /// in the minimum-norm least-squares sense without signal padding.
     fn filtfilt_gust_inner(
         &self,
         input: &[f64],
@@ -336,7 +561,7 @@ impl SosFilter {
             _ => n,
         };
 
-        // Beobachtbarkeitsmatrix `obs` (m × order) und `s_mat` (m × order), spaltenweise gespeichert.
+        // Observability matrix `obs` (m × order) and `s_mat` (m × order), stored column-wise.
         let mut obs = vec![0.0_f64; order * m];
         let mut s_mat = vec![0.0_f64; order * m];
         let mut states = vec![[0.0_f64; 2]; sections.len()];
@@ -361,7 +586,7 @@ impl SosFilter {
             }
         }
 
-        // Naive Nullzustandsläufe y_fb und y_bf.
+        // Naive zero-state runs y_fb and y_bf.
         let mut y_fb = input.to_vec();
         states.fill([0.0, 0.0]);
         filter_slice_forward(sections, &mut states, &mut y_fb);
@@ -445,8 +670,8 @@ impl SosFilter {
     }
 }
 
-/// Löst $\min_x \|A x - b\|_2$ mit minimaler Norm $\|x\|_2$ über Householder-QR
-/// und einseitige Jacobi-SVD auf dem reduzierten $\min(m, n) \times \min(m, n)$-Faktor.
+/// Solves $\min_x \|A x - b\|_2$ with minimal norm $\|x\|_2$ via Householder QR
+/// and one-sided Jacobi SVD on the reduced $\min(m, n) \times \min(m, n)$ factor.
 fn solve_min_norm_lstsq(
     a_row_major: &[f64],
     rows: usize,
@@ -505,7 +730,7 @@ fn solve_min_norm_lstsq(
             }
         }
 
-        // Oberer cols × cols Block in Spaltendarstellung für einseitige Jacobi-SVD.
+        // Upper cols × cols block in column representation for the one-sided Jacobi SVD.
         let mut r_cols = vec![0.0_f64; cols * cols];
         for r in 0..cols {
             for c in r..cols {
@@ -514,7 +739,7 @@ fn solve_min_norm_lstsq(
         }
         jacobi_svd_solve(&mut r_cols, cols, &qty[..cols])
     } else {
-        // Unterbestimmter Fall (rows < cols): QR auf A^T (cols × rows) -> A = R^T * Q^T.
+        // Underdetermined case (rows < cols): QR on A^T (cols × rows) -> A = R^T * Q^T.
         let mut at = vec![0.0_f64; cols * rows];
         for r in 0..rows {
             for c in 0..cols {
@@ -559,7 +784,7 @@ fn solve_min_norm_lstsq(
             house_vecs.push((k, v, beta));
         }
 
-        // R^T (untere Dreiecksmatrix rows × rows) in Spaltendarstellung.
+        // R^T (lower triangular matrix rows × rows) in column-major layout.
         let mut rt_cols = vec![0.0_f64; rows * rows];
         for i in 0..rows {
             for j in i..rows {
@@ -569,7 +794,7 @@ fn solve_min_norm_lstsq(
         }
         let y = jacobi_svd_solve(&mut rt_cols, rows, rhs)?;
 
-        // x = Q * [y; 0] durch Rückwärtsanwendung der Householder-Spiegelungen.
+        // x = Q * [y; 0] by applying the Householder reflections in reverse order.
         let mut x = vec![0.0_f64; cols];
         x[..rows].copy_from_slice(&y);
         for (k, v, beta) in house_vecs.into_iter().rev() {
@@ -586,8 +811,8 @@ fn solve_min_norm_lstsq(
     }
 }
 
-/// Löst ein quadratisches `k × k`-System im Sinne minimaler Norm via einseitiger Jacobi-SVD.
-/// `b_cols` speichert die Matrix spaltenweise (`b_cols[col * k + row]`).
+/// Solves a square `k × k` system in the minimum-norm sense via one-sided Jacobi SVD.
+/// `b_cols` stores the matrix column-wise (`b_cols[col * k + row]`).
 fn jacobi_svd_solve(b_cols: &mut [f64], k: usize, rhs: &[f64]) -> FilterResult<Vec<f64>> {
     let mut v_cols = vec![0.0_f64; k * k];
     for i in 0..k {
@@ -720,7 +945,7 @@ mod tests {
 
     #[test]
     fn scipy_golden_filtfilt_doctest_butter8() {
-        // Exaktes SciPy-Beispiel: butter(8, 0.125), fs = 2000 Hz, 2001 Samples, padlen = 150.
+        // Exact SciPy example: butter(8, 0.125), fs = 2000 Hz, 2001 samples, padlen = 150.
         let fs = 2_000.0;
         let sos = SosFilter::butter_lowpass(8, 125.0, fs).unwrap();
         let n = 2_001usize;
@@ -757,7 +982,7 @@ mod tests {
         )
         .unwrap();
 
-        // Alle PadType-Varianten erhalten konstanten DC-Wert skaliert mit |H(0)|^2.
+        // All PadType variants preserve a constant DC value scaled by |H(0)|^2.
         let dc_gain = sos.magnitude_hz(0.0, fs).unwrap();
         let expected_dc = 2.5 * dc_gain * dc_gain;
         let dc = vec![2.5; 120];
@@ -769,7 +994,7 @@ mod tests {
             }
         }
 
-        // Gustafsson funktioniert auch auf sehr kurzem Signal (len = 6, wo Pad scheitert).
+        // Gustafsson also works on a very short signal (len = 6, where Pad fails).
         let short = [0.2, 1.0, -0.4, 0.8, 0.1, -0.6];
         assert!(matches!(
             sos.filtfilt(&short),
@@ -781,8 +1006,8 @@ mod tests {
         assert_eq!(g_short.len(), short.len());
         assert!(g_short.iter().all(|v| v.is_finite()));
 
-        // Gustafsson erreicht im Inneren exakt den DC-Grenzwert skaliert mit |H(0)|^2
-        // (an den Rändern weicht Elliptic gerader Ordnung leicht ab, da |H(1)| != 1).
+        // In the interior, Gustafsson reaches the exact DC limit scaled by |H(0)|^2
+        // (at the edges, even-order Elliptic deviates slightly because |H(1)| != 1).
         let dc_long = vec![2.5; 320];
         let g_dc = sos
             .filtfilt_with_config(&dc_long, FiltfiltConfig::gust())
@@ -791,7 +1016,7 @@ mod tests {
             assert_abs_diff_eq!(v, expected_dc, epsilon = 1e-9);
         }
 
-        // Bei Einheits-DC-Filter (Butterworth) erhält Gustafsson DC exakt auf allen Samples.
+        // For a unity-DC filter (Butterworth), Gustafsson preserves DC exactly across all samples.
         let butter = SosFilter::butter_lowpass(4, 200.0, fs).unwrap();
         let g_butter_dc = butter
             .filtfilt_with_config(&dc, FiltfiltConfig::gust())
@@ -800,7 +1025,7 @@ mod tests {
             assert_abs_diff_eq!(v, 2.5, epsilon = 1e-10);
         }
 
-        // Zeitumkehr-Symmetrie: gust(rev(x)) == rev(gust(x)).
+        // Time-reversal symmetry: gust(rev(x)) == rev(gust(x)).
         let rev_short: Vec<f64> = short.iter().copied().rev().collect();
         let g_rev = sos
             .filtfilt_with_config(&rev_short, FiltfiltConfig::gust())
@@ -809,7 +1034,7 @@ mod tests {
             assert_abs_diff_eq!(a, b, epsilon = 1e-11);
         }
 
-        // irlen-Beschleunigung stimmt auf langem Signal überein.
+        // irlen acceleration matches on a long signal.
         let zpk = design_digital_zpk(
             FilterFamily::Elliptic {
                 ripple_db: 0.1,

@@ -1,7 +1,20 @@
-//! Einzelne biquadratische Filtersektion (Second-Order Section / Biquad).
+//! A single biquadratic filter section (second-order section, "biquad").
 //!
-//! Übertragungsfunktion im $z$-Bereich:
+//! Transfer function in the $z$-domain:
 //! $$H(z) = \frac{b_0 + b_1 z^{-1} + b_2 z^{-2}}{1 + a_1 z^{-1} + a_2 z^{-2}}$$
+//!
+//! Besides the plain constructor [`Biquad::new`], the module provides the RBJ
+//! "Audio EQ Cookbook" designs (peaking, shelving, all-pass, low-/high-/band-pass)
+//! as well as the Orfanidis notch and peak filters ([`iirnotch`], [`iirpeak`]).
+//!
+//! ```
+//! use filter_design::Biquad;
+//!
+//! let bq = Biquad::lowpass_q(1_000.0, std::f64::consts::FRAC_1_SQRT_2, 48_000.0)?;
+//! assert!(bq.is_stable());
+//! assert!((bq.dc_gain() - 1.0).abs() < 1e-12);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use core::f64::consts::{PI, TAU};
 use num_complex::Complex64;
@@ -10,8 +23,8 @@ use crate::error::{FilterError, FilterResult};
 #[allow(unused_imports)]
 use crate::prelude::*;
 
-/// Schwellwert für die Erkennung einer Nullstelle direkt auf dem Einheitskreis
-/// bei der analytischen Gruppenlaufzeit-Berechnung.
+/// Threshold for detecting a zero located exactly on the unit circle during the
+/// analytic group-delay computation.
 const UNIT_CIRCLE_TOL_SQ: f64 = 1e-30;
 
 #[cfg(feature = "serde")]
@@ -37,25 +50,61 @@ impl TryFrom<BiquadSerde> for Biquad {
     }
 }
 
-/// Eine einzelne biquadratische Sektion (Second-Order Section).
+/// A single biquadratic section (second-order section).
 ///
-/// Durch Konstruktion via [`Biquad::new`] ist `a[0]` garantiert gleich `1.0` und
-/// sämtliche Koeffizienten sind endlich.
+/// When constructed via [`Biquad::new`], `a[0]` is guaranteed to equal `1.0` and
+/// all coefficients are finite.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::Biquad;
+///
+/// let bq = Biquad::new([1.0, 0.0, 0.0], [2.0, 0.0, 0.0])?;
+/// // Coefficients are normalised by a0.
+/// assert_eq!(bq.b(), [0.5, 0.0, 0.0]);
+/// assert_eq!(bq.a(), [1.0, 0.0, 0.0]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "BiquadSerde", into = "BiquadSerde"))]
 pub struct Biquad {
-    /// Zählerkoeffizienten `[b0, b1, b2]`.
+    /// Numerator coefficients `[b0, b1, b2]`.
     b: [f64; 3],
-    /// Nennerkoeffizienten `[1.0, a1, a2]`.
+    /// Denominator coefficients `[1.0, a1, a2]`.
     a: [f64; 3],
 }
 
 impl Biquad {
-    /// Erzeugt eine normierte Biquad-Sektion (`a[0] = 1.0`) aus `[b0, b1, b2]` und `[a0, a1, a2]`.
+    /// Creates a normalised biquad section (`a[0] = 1.0`) from `[b0, b1, b2]` and `[a0, a1, a2]`.
     ///
-    /// Gibt [`FilterError::InvalidCoefficients`] zurück, falls ein Koeffizient nicht
-    /// endlich ist oder `a[0] == 0.0`.
+    /// All coefficients are divided by `a0`.
+    ///
+    /// # Arguments
+    /// * `b` – numerator coefficients `[b0, b1, b2]`.
+    /// * `a` – denominator coefficients `[a0, a1, a2]`.
+    ///
+    /// # Returns
+    /// The normalised section.
+    ///
+    /// # Errors
+    /// Returns [`FilterError::InvalidCoefficients`] if any coefficient is not
+    /// finite or if `a[0] == 0.0`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// let bq = Biquad::new([2.0, 4.0, 2.0], [2.0, -1.0, 0.5])?;
+    /// assert_eq!(bq.a(), [1.0, -0.5, 0.25]);
+    /// assert_eq!(bq.b(), [1.0, 2.0, 1.0]);
+    ///
+    /// assert!(Biquad::new([1.0, 0.0, 0.0], [0.0, 0.0, 0.0]).is_err());
+    /// assert!(Biquad::new([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0]).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn new(b: [f64; 3], a: [f64; 3]) -> FilterResult<Self> {
         if !b.iter().chain(a.iter()).all(|c| c.is_finite()) || a[0] == 0.0 {
             return Err(FilterError::InvalidCoefficients {
@@ -69,8 +118,36 @@ impl Biquad {
         })
     }
 
-    /// Erzeugt einen RBJ-Peaking-EQ-Biquad (parametrisches Band mit Mittenfrequenz `f0_hz`,
-    /// Güte `q` und Pegel `gain_db`).
+    /// Creates an RBJ peaking-EQ biquad (parametric band with centre frequency `f0_hz`,
+    /// quality factor `q` and gain `gain_db`).
+    ///
+    /// # Arguments
+    /// * `f0_hz` – centre/corner frequency in Hz, must satisfy `0 < f0_hz < fs/2`.
+    /// * `q` – quality factor, must be finite and positive.
+    /// * `gain_db` – gain in dB, must be finite.
+    /// * `sample_rate_hz` – sample rate in Hz, must be finite and positive.
+    ///
+    /// # Returns
+    /// The designed [`Biquad`] section.
+    ///
+    /// # Errors
+    /// Returns a [`FilterError`] if the sample rate, the frequency `f0_hz`, the
+    /// quality factor `q` or gain is invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// let fs = 48_000.0;
+    /// let bq = Biquad::peaking(1_000.0, 1.4, 6.0, fs)?;
+    /// let w0 = 2.0 * std::f64::consts::PI * 1_000.0 / fs;
+    /// let gain_db = 20.0 * bq.freq_response(w0).norm().log10();
+    /// assert!((gain_db - 6.0).abs() < 1e-9);
+    /// assert!((bq.dc_gain() - 1.0).abs() < 1e-12);
+    /// assert!(Biquad::peaking(0.0, 1.4, 6.0, fs).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn peaking(
         f0_hz: f64,
         q: f64,
@@ -88,7 +165,34 @@ impl Biquad {
         )
     }
 
-    /// Erzeugt einen RBJ-Low-Shelf-Biquad (Kuhschwanzfilter für tiefe Frequenzen).
+    /// Creates an RBJ low-shelf biquad (boosts or cuts frequencies below `f0_hz`).
+    ///
+    /// # Arguments
+    /// * `f0_hz` – centre/corner frequency in Hz, must satisfy `0 < f0_hz < fs/2`.
+    /// * `q` – quality factor, must be finite and positive.
+    /// * `gain_db` – gain in dB, must be finite.
+    /// * `sample_rate_hz` – sample rate in Hz, must be finite and positive.
+    ///
+    /// # Returns
+    /// The designed [`Biquad`] section.
+    ///
+    /// # Errors
+    /// Returns a [`FilterError`] if the sample rate, the frequency `f0_hz`, the
+    /// quality factor `q` or gain is invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// let fs = 48_000.0;
+    /// let bq = Biquad::low_shelf(1_000.0, 0.707, 6.0, fs)?;
+    /// let dc_db = 20.0 * bq.dc_gain().abs().log10();
+    /// assert!((dc_db - 6.0).abs() < 1e-9);
+    /// let nyq = bq.freq_response(std::f64::consts::PI).norm();
+    /// assert!((nyq - 1.0).abs() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn low_shelf(
         f0_hz: f64,
         q: f64,
@@ -117,7 +221,33 @@ impl Biquad {
         )
     }
 
-    /// Erzeugt einen RBJ-High-Shelf-Biquad (Kuhschwanzfilter für hohe Frequenzen).
+    /// Creates an RBJ high-shelf biquad (boosts or cuts frequencies above `f0_hz`).
+    ///
+    /// # Arguments
+    /// * `f0_hz` – centre/corner frequency in Hz, must satisfy `0 < f0_hz < fs/2`.
+    /// * `q` – quality factor, must be finite and positive.
+    /// * `gain_db` – gain in dB, must be finite.
+    /// * `sample_rate_hz` – sample rate in Hz, must be finite and positive.
+    ///
+    /// # Returns
+    /// The designed [`Biquad`] section.
+    ///
+    /// # Errors
+    /// Returns a [`FilterError`] if the sample rate, the frequency `f0_hz`, the
+    /// quality factor `q` or gain is invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// let fs = 48_000.0;
+    /// let bq = Biquad::high_shelf(1_000.0, 0.707, -6.0, fs)?;
+    /// assert!((bq.dc_gain() - 1.0).abs() < 1e-9);
+    /// let nyq_db = 20.0 * bq.freq_response(std::f64::consts::PI).norm().log10();
+    /// assert!((nyq_db + 6.0).abs() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn high_shelf(
         f0_hz: f64,
         q: f64,
@@ -146,7 +276,33 @@ impl Biquad {
         )
     }
 
-    /// Erzeugt einen RBJ-Allpass-Biquad 2. Ordnung mit einstellbarer Mittenfrequenz und Güte.
+    /// Creates a second-order RBJ all-pass biquad with adjustable centre frequency and quality factor.
+    ///
+    /// # Arguments
+    /// * `f0_hz` – centre/corner frequency in Hz, must satisfy `0 < f0_hz < fs/2`.
+    /// * `q` – quality factor, must be finite and positive.
+    /// * `sample_rate_hz` – sample rate in Hz, must be finite and positive.
+    ///
+    /// # Returns
+    /// The designed [`Biquad`] section.
+    ///
+    /// # Errors
+    /// Returns a [`FilterError`] if the sample rate, the frequency `f0_hz`, the
+    /// quality factor `q` is invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// let fs = 48_000.0;
+    /// let bq = Biquad::allpass(1_000.0, 0.7, fs)?;
+    /// for k in 0..=10 {
+    ///     let w = std::f64::consts::PI * f64::from(k) / 10.0;
+    ///     assert!((bq.freq_response(w).norm() - 1.0).abs() < 1e-12);
+    /// }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn allpass(f0_hz: f64, q: f64, sample_rate_hz: f64) -> FilterResult<Self> {
         let w0 = validate_f0_q_fs(f0_hz, q, sample_rate_hz)?;
         let (sw, cw) = w0.sin_cos();
@@ -157,7 +313,31 @@ impl Biquad {
         )
     }
 
-    /// Erzeugt einen RBJ-Tiefpass-Biquad 2. Ordnung mit frei wählbarer Güte `q`.
+    /// Creates a second-order RBJ low-pass biquad with freely selectable quality factor `q`.
+    ///
+    /// # Arguments
+    /// * `f0_hz` – centre/corner frequency in Hz, must satisfy `0 < f0_hz < fs/2`.
+    /// * `q` – quality factor, must be finite and positive.
+    /// * `sample_rate_hz` – sample rate in Hz, must be finite and positive.
+    ///
+    /// # Returns
+    /// The designed [`Biquad`] section.
+    ///
+    /// # Errors
+    /// Returns a [`FilterError`] if the sample rate, the frequency `f0_hz`, the
+    /// quality factor `q` is invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// let fs = 48_000.0;
+    /// let bq = Biquad::lowpass_q(1_000.0, std::f64::consts::FRAC_1_SQRT_2, fs)?;
+    /// assert!((bq.dc_gain() - 1.0).abs() < 1e-12);
+    /// assert!(bq.freq_response(std::f64::consts::PI).norm() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn lowpass_q(f0_hz: f64, q: f64, sample_rate_hz: f64) -> FilterResult<Self> {
         let w0 = validate_f0_q_fs(f0_hz, q, sample_rate_hz)?;
         let (sw, cw) = w0.sin_cos();
@@ -168,7 +348,31 @@ impl Biquad {
         )
     }
 
-    /// Erzeugt einen RBJ-Hochpass-Biquad 2. Ordnung mit frei wählbarer Güte `q`.
+    /// Creates a second-order RBJ high-pass biquad with freely selectable quality factor `q`.
+    ///
+    /// # Arguments
+    /// * `f0_hz` – centre/corner frequency in Hz, must satisfy `0 < f0_hz < fs/2`.
+    /// * `q` – quality factor, must be finite and positive.
+    /// * `sample_rate_hz` – sample rate in Hz, must be finite and positive.
+    ///
+    /// # Returns
+    /// The designed [`Biquad`] section.
+    ///
+    /// # Errors
+    /// Returns a [`FilterError`] if the sample rate, the frequency `f0_hz`, the
+    /// quality factor `q` is invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// let fs = 48_000.0;
+    /// let bq = Biquad::highpass_q(1_000.0, std::f64::consts::FRAC_1_SQRT_2, fs)?;
+    /// assert!(bq.dc_gain().abs() < 1e-12);
+    /// assert!((bq.freq_response(std::f64::consts::PI).norm() - 1.0).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn highpass_q(f0_hz: f64, q: f64, sample_rate_hz: f64) -> FilterResult<Self> {
         let w0 = validate_f0_q_fs(f0_hz, q, sample_rate_hz)?;
         let (sw, cw) = w0.sin_cos();
@@ -179,7 +383,31 @@ impl Biquad {
         )
     }
 
-    /// Erzeugt einen RBJ-Bandpass-Biquad mit konstanter Flankenhöhe (Peak-Verstärkung = `q`).
+    /// Creates an RBJ band-pass biquad with constant skirt gain (peak gain = `q`).
+    ///
+    /// # Arguments
+    /// * `f0_hz` – centre/corner frequency in Hz, must satisfy `0 < f0_hz < fs/2`.
+    /// * `q` – quality factor, must be finite and positive.
+    /// * `sample_rate_hz` – sample rate in Hz, must be finite and positive.
+    ///
+    /// # Returns
+    /// The designed [`Biquad`] section.
+    ///
+    /// # Errors
+    /// Returns a [`FilterError`] if the sample rate, the frequency `f0_hz`, the
+    /// quality factor `q` is invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// let fs = 48_000.0;
+    /// let bq = Biquad::bandpass_skirt(1_000.0, 2.5, fs)?;
+    /// let w0 = 2.0 * std::f64::consts::PI * 1_000.0 / fs;
+    /// assert!((bq.freq_response(w0).norm() - 2.5).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn bandpass_skirt(f0_hz: f64, q: f64, sample_rate_hz: f64) -> FilterResult<Self> {
         let w0 = validate_f0_q_fs(f0_hz, q, sample_rate_hz)?;
         let (sw, cw) = w0.sin_cos();
@@ -190,7 +418,32 @@ impl Biquad {
         )
     }
 
-    /// Erzeugt einen RBJ-Bandpass-Biquad mit konstanter `0 dB`-Mittenverstärkung.
+    /// Creates an RBJ band-pass biquad with constant `0 dB` peak gain at the centre frequency.
+    ///
+    /// # Arguments
+    /// * `f0_hz` – centre/corner frequency in Hz, must satisfy `0 < f0_hz < fs/2`.
+    /// * `q` – quality factor, must be finite and positive.
+    /// * `sample_rate_hz` – sample rate in Hz, must be finite and positive.
+    ///
+    /// # Returns
+    /// The designed [`Biquad`] section.
+    ///
+    /// # Errors
+    /// Returns a [`FilterError`] if the sample rate, the frequency `f0_hz`, the
+    /// quality factor `q` is invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// let fs = 48_000.0;
+    /// let bq = Biquad::bandpass_peak(1_000.0, 2.5, fs)?;
+    /// let w0 = 2.0 * std::f64::consts::PI * 1_000.0 / fs;
+    /// assert!((bq.freq_response(w0).norm() - 1.0).abs() < 1e-12);
+    /// assert!(bq.dc_gain().abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn bandpass_peak(f0_hz: f64, q: f64, sample_rate_hz: f64) -> FilterResult<Self> {
         let w0 = validate_f0_q_fs(f0_hz, q, sample_rate_hz)?;
         let (sw, cw) = w0.sin_cos();
@@ -198,13 +451,61 @@ impl Biquad {
         Self::new([alpha, 0.0, -alpha], [1.0 + alpha, -2.0 * cw, 1.0 - alpha])
     }
 
-    /// Erzeugt ein digitales Notch-Filter 2. Ordnung nach Orfanidis (`scipy.signal.iirnotch`).
+    /// Creates a second-order digital notch filter after Orfanidis (`scipy.signal.iirnotch`).
+    ///
+    /// # Arguments
+    /// * `f0_hz` – centre/corner frequency in Hz, must satisfy `0 < f0_hz < fs/2`.
+    /// * `q` – quality factor, must be finite and positive.
+    /// * `sample_rate_hz` – sample rate in Hz, must be finite and positive.
+    ///
+    /// # Returns
+    /// The designed [`Biquad`] section.
+    ///
+    /// # Errors
+    /// Returns a [`FilterError`] if the sample rate, the frequency `f0_hz`, the
+    /// quality factor `q` is invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// let bq = Biquad::notch(60.0, 30.0, 200.0)?;
+    /// let w0 = 2.0 * std::f64::consts::PI * 60.0 / 200.0;
+    /// assert!(bq.freq_response(w0).norm() < 1e-12);
+    /// assert!((bq.dc_gain() - 1.0).abs() < 1e-1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn notch(f0_hz: f64, q: f64, sample_rate_hz: f64) -> FilterResult<Self> {
         let (g, cw) = notch_peak_params(f0_hz, q, sample_rate_hz)?;
         Self::new([g, -2.0 * g * cw, g], [1.0, -2.0 * g * cw, 2.0 * g - 1.0])
     }
 
-    /// Erzeugt ein digitales Resonator-/Peak-Filter 2. Ordnung nach Orfanidis (`scipy.signal.iirpeak`).
+    /// Creates a second-order digital resonator/peak filter after Orfanidis (`scipy.signal.iirpeak`).
+    ///
+    /// # Arguments
+    /// * `f0_hz` – centre/corner frequency in Hz, must satisfy `0 < f0_hz < fs/2`.
+    /// * `q` – quality factor, must be finite and positive.
+    /// * `sample_rate_hz` – sample rate in Hz, must be finite and positive.
+    ///
+    /// # Returns
+    /// The designed [`Biquad`] section.
+    ///
+    /// # Errors
+    /// Returns a [`FilterError`] if the sample rate, the frequency `f0_hz`, the
+    /// quality factor `q` is invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// let bq = Biquad::peak(60.0, 30.0, 200.0)?;
+    /// let w0 = 2.0 * std::f64::consts::PI * 60.0 / 200.0;
+    /// assert!((bq.freq_response(w0).norm() - 1.0).abs() < 1e-12);
+    /// assert!(bq.dc_gain().abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn peak(f0_hz: f64, q: f64, sample_rate_hz: f64) -> FilterResult<Self> {
         let (g, cw) = notch_peak_params(f0_hz, q, sample_rate_hz)?;
         Self::new(
@@ -213,25 +514,57 @@ impl Biquad {
         )
     }
 
-    /// Zählerkoeffizienten `[b0, b1, b2]`.
+    /// Returns the numerator coefficients `[b0, b1, b2]`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// let bq = Biquad::new([1.0, 2.0, 3.0], [1.0, 0.0, 0.0])?;
+    /// assert_eq!(bq.b(), [1.0, 2.0, 3.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn b(&self) -> [f64; 3] {
         self.b
     }
 
-    /// Normierte Nennerkoeffizienten `[1.0, a1, a2]`.
+    /// Returns the normalised denominator coefficients `[1.0, a1, a2]`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// let bq = Biquad::new([1.0, 0.0, 0.0], [1.0, -0.5, 0.25])?;
+    /// assert_eq!(bq.a(), [1.0, -0.5, 0.25]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn a(&self) -> [f64; 3] {
         self.a
     }
 
-    /// Gibt beide Koeffizienten-Tripel `(b, a)` zurück.
+    /// Returns both coefficient triples `(b, a)`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// let bq = Biquad::new([1.0, 2.0, 3.0], [1.0, -0.5, 0.25])?;
+    /// let (b, a) = bq.coeffs();
+    /// assert_eq!(b, [1.0, 2.0, 3.0]);
+    /// assert_eq!(a, [1.0, -0.5, 0.25]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn coeffs(&self) -> ([f64; 3], [f64; 3]) {
         (self.b, self.a)
     }
 
-    /// Skaliert alle Zählerkoeffizienten dieser Sektion mit `factor`.
+    /// Scales all numerator coefficients of this section by `factor`.
     #[inline]
     pub(crate) fn scale_b(&mut self, factor: f64) {
         for coeff in &mut self.b {
@@ -239,8 +572,24 @@ impl Biquad {
         }
     }
 
-    /// Prüft die Stabilität über das Jury-/Schur-Cohn-Kriterium für $a_0 + a_1 z^{-1} + a_2 z^{-2}$:
+    /// Checks stability using the Jury/Schur-Cohn criterion for $a_0 + a_1 z^{-1} + a_2 z^{-2}$:
     /// $$|a_2 / a_0| < 1 \quad \land \quad |a_1 / a_0| < 1 + a_2 / a_0.$$
+    ///
+    /// # Returns
+    /// `true` if both poles lie strictly inside the unit circle; `false` otherwise
+    /// (including non-finite denominators).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// let stable = Biquad::new([1.0, 0.0, 0.0], [1.0, -0.5, 0.25])?;
+    /// assert!(stable.is_stable());
+    /// let unstable = Biquad::new([1.0, 0.0, 0.0], [1.0, 0.0, -1.5])?;
+    /// assert!(!unstable.is_stable());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn is_stable(&self) -> bool {
         let a0 = self.a[0];
@@ -252,8 +601,27 @@ impl Biquad {
         a2.abs() < 1.0 && a1.abs() < 1.0 + a2
     }
 
-    /// Berechnet den komplexen Frequenzgang $H(e^{j\omega})$ bei normierter
-    /// Kreisfrequenz $\omega = 2\pi f / f_s$ ($\text{rad/Sample}$).
+    /// Computes the complex frequency response $H(e^{j\omega})$ at the normalised
+    /// angular frequency $\omega = 2\pi f / f_s$ ($\text{rad/sample}$).
+    ///
+    /// # Arguments
+    /// * `omega` – normalised angular frequency in rad/sample.
+    ///
+    /// # Returns
+    /// The complex response $H(e^{j\omega})$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// // Pure two-sample delay: |H| = 1, phase = -2 omega.
+    /// let bq = Biquad::new([0.0, 0.0, 1.0], [1.0, 0.0, 0.0])?;
+    /// let h = bq.freq_response(0.3);
+    /// assert!((h.norm() - 1.0).abs() < 1e-12);
+    /// assert!((h.arg() + 0.6).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn freq_response(&self, omega: f64) -> Complex64 {
         let (s1, c1) = omega.sin_cos();
         let (s2, c2) = (2.0 * omega).sin_cos();
@@ -269,13 +637,29 @@ impl Biquad {
         num / den
     }
 
-    /// Berechnet die analytische Gruppenlaufzeit $\tau_g(\omega)$ in Samples.
+    /// Computes the analytic group delay $\tau_g(\omega)$ in samples.
     ///
-    /// Bei einem exakten Treffer einer oder zweier Nullstellen auf dem Einheitskreis
-    /// wird der exakte analytische Grenzwert mittels Vieta-Faktorisierung bestimmt
-    /// (z. B. `0.5` für eine einzelne, `1.0` für eine doppelte Nullstelle, `1.5` für
-    /// verzögerte Nullstelle $z^{-1}(1 \pm z^{-1})$ sowie $0{,}5 + \operatorname{Re}\{-q_2 / (z - q_2)\}$
-    /// bei gemischter Nullstellenlage).
+    /// If one or two zeros lie exactly on the unit circle, the exact analytic limit
+    /// is determined via Vieta factorisation (e.g. `0.5` for a single zero, `1.0`
+    /// for a double zero, `1.5` for the delayed zero $z^{-1}(1 \pm z^{-1})$, and
+    /// $0.5 + \operatorname{Re}\{-q_2 / (z - q_2)\}$ for a mixed zero configuration).
+    ///
+    /// # Arguments
+    /// * `omega` – normalised angular frequency in rad/sample.
+    ///
+    /// # Returns
+    /// The group delay in samples.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// // A pure delay of two samples has constant group delay 2.
+    /// let bq = Biquad::new([0.0, 0.0, 1.0], [1.0, 0.0, 0.0])?;
+    /// assert!((bq.group_delay_samples(0.7) - 2.0).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn group_delay_samples(&self, omega: f64) -> f64 {
         let (s1, c1) = omega.sin_cos();
         let (s2, c2) = (2.0 * omega).sin_cos();
@@ -310,10 +694,24 @@ impl Biquad {
         poly_delay(&self.b) - poly_delay(&self.a)
     }
 
-    /// Berechnet die Gleichstromverstärkung $H(e^{j0}) = \frac{b_0 + b_1 + b_2}{a_0 + a_1 + a_2}$.
+    /// Computes the DC gain $H(e^{j0}) = \frac{b_0 + b_1 + b_2}{a_0 + a_1 + a_2}$.
     ///
-    /// Liefert `0.0`, falls der Nenner bei DC verschwindet ($z = 1$-Pol, z. B. Integrator)
-    /// und der Zähler ebenfalls verschwindet, bzw. `±∞` bei echtem DC-Pol.
+    /// Returns `0.0` if the denominator vanishes at DC (a pole at $z = 1$, e.g. an
+    /// integrator) and the numerator vanishes as well, and `±∞` for a genuine DC pole.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// let bq = Biquad::new([1.0, 1.0, 0.0], [1.0, -0.5, 0.0])?;
+    /// assert!((bq.dc_gain() - 4.0).abs() < 1e-12);
+    ///
+    /// // Integrator: pole at z = 1 gives an infinite DC gain.
+    /// let integ = Biquad::new([1.0, 0.0, 0.0], [1.0, -1.0, 0.0])?;
+    /// assert!(integ.dc_gain().is_infinite());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn dc_gain(&self) -> f64 {
         let num = self.b[0] + self.b[1] + self.b[2];
@@ -329,13 +727,32 @@ impl Biquad {
         }
     }
 
-    /// Berechnet die normierten Gleichgewichts-Anfangszustände `[z1, z2]` für
-    /// *Direct Form II Transposed* bei konstantem Eingang $x \equiv 1{,}0$.
+    /// Computes the normalised steady-state initial conditions `[z1, z2]` for
+    /// *Direct Form II Transposed* with constant input $x \equiv 1.0$.
     ///
     /// $$z_1 = \frac{(b_1 + b_2) - (a_1 + a_2) b_0}{1 + a_1 + a_2}, \quad z_2 = b_2 - a_2 (b_0 + z_1)$$
     ///
-    /// Besitzt die Sektion einen Pol auf oder extrem nahe bei $z = 1$ ($a_0 + a_1 + a_2 \approx 0$),
-    /// existiert kein endlicher Gleichstrom-Ruhezustand und es wird `[0.0, 0.0]` zurückgegeben.
+    /// If the section has a pole on or extremely close to $z = 1$ ($a_0 + a_1 + a_2 \approx 0$),
+    /// no finite DC steady state exists and `[0.0, 0.0]` is returned.
+    ///
+    /// # Returns
+    /// The initial state `[z1, z2]`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::Biquad;
+    ///
+    /// let bq = Biquad::new([0.2, 0.1, 0.05], [1.0, -0.5, 0.1])?;
+    /// let [z1, z2] = bq.steady_state_zi();
+    /// // Run one DF-II-T step with x = 1: output must equal the DC gain, state unchanged.
+    /// let (b, a) = bq.coeffs();
+    /// let y = b[0] + z1;
+    /// assert!((y - bq.dc_gain()).abs() < 1e-12);
+    /// assert!((b[1] * 1.0 - a[1] * y + z2 - z1).abs() < 1e-12);
+    /// assert!((b[2] * 1.0 - a[2] * y - z2).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn steady_state_zi(&self) -> [f64; 2] {
         let a0 = self.a[0];
         if !a0.is_finite() || a0 == 0.0 {
@@ -361,12 +778,58 @@ impl Biquad {
     }
 }
 
-/// Erzeugt ein digitales Notch-Filter 2. Ordnung (`scipy.signal.iirnotch`).
+/// Creates a second-order digital notch filter (`scipy.signal.iirnotch`).
+///
+/// Convenience wrapper around [`Biquad::notch`].
+///
+/// # Arguments
+/// * `f0_hz` – notch frequency in Hz, `0 < f0_hz < fs/2`.
+/// * `q` – quality factor; the −3 dB bandwidth is `f0_hz / q`.
+/// * `sample_rate_hz` – sample rate in Hz.
+///
+/// # Errors
+/// Returns a [`FilterError`] for an invalid sample rate, frequency or quality factor.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::iirnotch;
+///
+/// let notch = iirnotch(60.0, 30.0, 200.0)?;
+/// let w0 = 2.0 * std::f64::consts::PI * 60.0 / 200.0;
+/// assert!(notch.freq_response(w0).norm() < 1e-12);
+/// assert!(notch.is_stable());
+/// assert!(iirnotch(60.0, 30.0, -1.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn iirnotch(f0_hz: f64, q: f64, sample_rate_hz: f64) -> FilterResult<Biquad> {
     Biquad::notch(f0_hz, q, sample_rate_hz)
 }
 
-/// Erzeugt ein digitales Peak-Resonatorfilter 2. Ordnung (`scipy.signal.iirpeak`).
+/// Creates a second-order digital peak (resonator) filter (`scipy.signal.iirpeak`).
+///
+/// Convenience wrapper around [`Biquad::peak`].
+///
+/// # Arguments
+/// * `f0_hz` – centre frequency in Hz, `0 < f0_hz < fs/2`.
+/// * `q` – quality factor; the −3 dB bandwidth is `f0_hz / q`.
+/// * `sample_rate_hz` – sample rate in Hz.
+///
+/// # Errors
+/// Returns a [`FilterError`] for an invalid sample rate, frequency or quality factor.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::iirpeak;
+///
+/// let peak = iirpeak(60.0, 30.0, 200.0)?;
+/// let w0 = 2.0 * std::f64::consts::PI * 60.0 / 200.0;
+/// assert!((peak.freq_response(w0).norm() - 1.0).abs() < 1e-12);
+/// assert!(peak.is_stable());
+/// assert!(iirpeak(0.0, 30.0, 200.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn iirpeak(f0_hz: f64, q: f64, sample_rate_hz: f64) -> FilterResult<Biquad> {
     Biquad::peak(f0_hz, q, sample_rate_hz)
 }
@@ -432,14 +895,14 @@ mod tests {
             assert_abs_diff_eq!(na[i], exp_a[i], epsilon = 1e-14);
         }
 
-        // Komplementarität: H_notch(e^jw) + H_peak(e^jw) == 1.
+        // Complementarity: H_notch(e^jw) + H_peak(e^jw) == 1.
         for k in 0..=40 {
             let w = PI * (k as f64) / 40.0;
             let sum = notch.freq_response(w) + peak.freq_response(w);
             assert!((sum - Complex64::new(1.0, 0.0)).norm() < 1e-13);
         }
 
-        // Exakte -3.0103 dB Bandbreite: df = f0 / Q.
+        // Exact -3.0103 dB bandwidth: df = f0 / Q.
         let half_bw = 0.5 * f0 / q;
         let f_lo = f0 - half_bw;
         let f_hi = f0 + half_bw;

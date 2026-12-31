@@ -1,24 +1,35 @@
-//! Abhängigkeitsfreier RIFF/WAVE-Reader und -Writer (PCM 16/24/32 Bit, IEEE Float 32/64 Bit,
+//! Dependency-free RIFF/WAVE reader and writer (PCM 16/24/32 bit, IEEE float 32/64 bit,
 //! `WAVE_FORMAT_EXTENSIBLE`).
+//!
+//! Audio is represented as [`WavData`] (per-channel `f64` samples normalised to `[-1, 1]`).
+//!
+//! ```
+//! use filter_design_measure::wav::{WavData, WavSampleFormat, read_wav_bytes, write_wav_bytes};
+//!
+//! let data = WavData::new(48_000, vec![vec![0.0, 0.5, -0.5]])?;
+//! let bytes = write_wav_bytes(&data, WavSampleFormat::Float64)?;
+//! assert_eq!(read_wav_bytes(&bytes)?, data);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use std::fs;
 use std::path::Path;
 
 use crate::error::{MeasureError, MeasureResult};
 
-/// Sample-Kodierungsformat beim Schreiben von WAV-Dateien.
+/// Sample encoding format used when writing WAV files.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WavSampleFormat {
-    /// 16-Bit vorzeichenbehaftetes Little-Endian-PCM.
+    /// 16-bit signed little-endian PCM.
     Pcm16,
-    /// 24-Bit vorzeichenbehaftetes Little-Endian-PCM.
+    /// 24-bit signed little-endian PCM.
     Pcm24,
-    /// 32-Bit vorzeichenbehaftetes Little-Endian-PCM.
+    /// 32-bit signed little-endian PCM.
     Pcm32,
-    /// 32-Bit IEEE-754-Gleitkomma (`WAVE_FORMAT_IEEE_FLOAT`).
+    /// 32-bit IEEE-754 floating point (`WAVE_FORMAT_IEEE_FLOAT`).
     Float32,
-    /// 64-Bit IEEE-754-Gleitkomma (`WAVE_FORMAT_IEEE_FLOAT`).
+    /// 64-bit IEEE-754 floating point (`WAVE_FORMAT_IEEE_FLOAT`).
     Float64,
 }
 
@@ -40,17 +51,36 @@ impl WavSampleFormat {
     }
 }
 
-/// Dekodierte Mehrkanal-Audiodaten (normiert auf `[-1.0, 1.0]`).
+/// Decoded multi-channel audio data (normalised to `[-1.0, 1.0]`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WavData {
-    /// Abtastrate in $\text{Hz}$.
+    /// Sample rate in $\text{Hz}$.
     pub sample_rate_hz: u32,
-    /// Getrennte Kanäle (`channels[ch][sample]`), alle gleicher Länge.
+    /// Separate channels (`channels[ch][sample]`), all of equal length.
     pub channels: Vec<Vec<f64>>,
 }
 
 impl WavData {
-    /// Erzeugt validierte Mehrkanal-Audiodaten.
+    /// Creates validated multi-channel audio data.
+    ///
+    /// # Arguments
+    /// * `sample_rate_hz` – sample rate in Hz (must be `> 0`).
+    /// * `channels` – per-channel samples; at least one channel, all of equal length.
+    ///
+    /// # Errors
+    /// [`MeasureError::WavFormatError`] if the sample rate is zero, no channel is given
+    /// or the channel lengths differ.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::WavData;
+    ///
+    /// let wav = WavData::new(44_100, vec![vec![0.0; 4], vec![0.5; 4]])?;
+    /// assert_eq!(wav.num_channels(), 2);
+    /// // Mismatched channel lengths are rejected.
+    /// assert!(WavData::new(44_100, vec![vec![0.0; 4], vec![0.0; 3]]).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn new(sample_rate_hz: u32, channels: Vec<Vec<f64>>) -> MeasureResult<Self> {
         if sample_rate_hz == 0 {
             return Err(MeasureError::WavFormatError(
@@ -77,13 +107,31 @@ impl WavData {
         })
     }
 
-    /// Anzahl der Frames (Samples pro Kanal).
+    /// Number of frames (samples per channel).
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::WavData;
+    ///
+    /// let wav = WavData::new(8_000, vec![vec![0.0; 10]])?;
+    /// assert_eq!(wav.num_frames(), 10);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn num_frames(&self) -> usize {
         self.channels.first().map_or(0, Vec::len)
     }
 
-    /// Anzahl der Kanäle.
+    /// Number of channels.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::WavData;
+    ///
+    /// let wav = WavData::new(8_000, vec![vec![0.0; 2]; 3])?;
+    /// assert_eq!(wav.num_channels(), 3);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn num_channels(&self) -> usize {
         self.channels.len()
@@ -113,7 +161,33 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> MeasureResult<u32> {
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-/// Dekodiert einen RIFF/WAVE-Bytepuffer in normalisierte `f64`-Kanäle.
+/// Decodes a RIFF/WAVE byte buffer into normalised `f64` channels.
+///
+/// Supports PCM 16/24/32 bit, IEEE float 32/64 bit and `WAVE_FORMAT_EXTENSIBLE`;
+/// unknown chunks are skipped.
+///
+/// # Arguments
+/// * `bytes` – complete contents of a `.wav` file.
+///
+/// # Returns
+/// The decoded [`WavData`].
+///
+/// # Errors
+/// [`MeasureError::WavFormatError`] for a missing/invalid header, truncated data or an
+/// unsupported sample format.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{WavData, WavSampleFormat, read_wav_bytes, write_wav_bytes};
+///
+/// let src = WavData::new(48_000, vec![vec![0.25, -0.25, 0.0]])?;
+/// let bytes = write_wav_bytes(&src, WavSampleFormat::Pcm16)?;
+/// let back = read_wav_bytes(&bytes)?;
+/// assert_eq!(back.sample_rate_hz, 48_000);
+/// assert!((back.channels[0][0] - 0.25).abs() < 1e-3);
+/// assert!(read_wav_bytes(b"not a wav file").is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn read_wav_bytes(bytes: &[u8]) -> MeasureResult<WavData> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err(MeasureError::WavFormatError(
@@ -265,13 +339,54 @@ pub fn read_wav_bytes(bytes: &[u8]) -> MeasureResult<WavData> {
     })
 }
 
-/// Liest eine WAV-Datei vom Dateisystem ein.
+/// Reads a WAV file from the file system.
+///
+/// # Arguments
+/// * `path` – path of the `.wav` file.
+///
+/// # Errors
+/// [`MeasureError::IoError`] if the file cannot be read, otherwise the errors of
+/// [`read_wav_bytes`].
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{WavData, WavSampleFormat, read_wav_file, write_wav_file};
+///
+/// let path = std::env::temp_dir().join("fdm_doc_read_wav_file.wav");
+/// let src = WavData::new(16_000, vec![vec![0.5, -0.5]])?;
+/// write_wav_file(&path, &src, WavSampleFormat::Float32)?;
+/// assert_eq!(read_wav_file(&path)?, src);
+/// # std::fs::remove_file(&path).ok();
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn read_wav_file(path: impl AsRef<Path>) -> MeasureResult<WavData> {
     let bytes = fs::read(path).map_err(|e| MeasureError::IoError(e.to_string()))?;
     read_wav_bytes(&bytes)
 }
 
-/// Kodiert Mehrkanal-Audiodaten in einen RIFF/WAVE-Bytepuffer.
+/// Encodes multi-channel audio data into a RIFF/WAVE byte buffer.
+///
+/// Samples are clamped to `[-1, 1]` for integer formats.
+///
+/// # Arguments
+/// * `data` – audio to encode.
+/// * `format` – target sample encoding.
+///
+/// # Errors
+/// [`MeasureError::WavFormatError`] if the data is invalid (zero sample rate, no
+/// channels, unequal channel lengths).
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{WavData, WavSampleFormat, write_wav_bytes};
+///
+/// let wav = WavData::new(48_000, vec![vec![0.0; 100]])?;
+/// let bytes = write_wav_bytes(&wav, WavSampleFormat::Pcm16)?;
+/// assert_eq!(&bytes[0..4], b"RIFF");
+/// assert_eq!(&bytes[8..12], b"WAVE");
+/// assert_eq!(bytes.len(), 44 + 100 * 2);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn write_wav_bytes(data: &WavData, format: WavSampleFormat) -> MeasureResult<Vec<u8>> {
     if data.sample_rate_hz == 0 {
         return Err(MeasureError::WavFormatError(
@@ -370,7 +485,27 @@ pub fn write_wav_bytes(data: &WavData, format: WavSampleFormat) -> MeasureResult
     Ok(out)
 }
 
-/// Schreibt Mehrkanal-Audiodaten in eine WAV-Datei.
+/// Writes multi-channel audio data to a WAV file.
+///
+/// # Arguments
+/// * `path` – destination file path.
+/// * `data` – audio to write.
+/// * `format` – target sample encoding.
+///
+/// # Errors
+/// Errors of [`write_wav_bytes`], or [`MeasureError::IoError`] if writing fails.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{WavData, WavSampleFormat, write_wav_file};
+///
+/// let path = std::env::temp_dir().join("fdm_doc_write_wav_file.wav");
+/// let wav = WavData::new(48_000, vec![vec![0.0; 10]])?;
+/// write_wav_file(&path, &wav, WavSampleFormat::Pcm24)?;
+/// assert_eq!(std::fs::metadata(&path)?.len(), 44 + 30);
+/// # std::fs::remove_file(&path).ok();
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn write_wav_file(
     path: impl AsRef<Path>,
     data: &WavData,
@@ -419,27 +554,27 @@ mod tests {
             }
         }
 
-        // Unbekannter JUNK-Chunk mit ungerader Länge (inkl. Padding-Byte) wird sauber übersprungen.
+        // Unknown JUNK chunk with odd length (incl. padding byte) is cleanly skipped.
         let mut bytes = write_wav_bytes(&src, WavSampleFormat::Float32).unwrap();
         let mut with_junk = Vec::with_capacity(bytes.len() + 12);
         with_junk.extend_from_slice(&bytes[0..12]);
         with_junk.extend_from_slice(b"JUNK");
         with_junk.extend_from_slice(&3u32.to_le_bytes());
-        with_junk.extend_from_slice(b"abc\0"); // 3 Bytes + 1 Pad-Byte
+        with_junk.extend_from_slice(b"abc\0"); // 3 bytes + 1 padding byte
         with_junk.extend_from_slice(&bytes[12..]);
         let new_riff_len = (with_junk.len() - 8) as u32;
         with_junk[4..8].copy_from_slice(&new_riff_len.to_le_bytes());
         let parsed = read_wav_bytes(&with_junk).unwrap();
         assert_eq!(parsed.num_frames(), 5);
 
-        // Fehlerfall: ungültiger Header.
+        // Error case: invalid header.
         bytes[0] = b'X';
         assert!(matches!(
             read_wav_bytes(&bytes),
             Err(MeasureError::WavFormatError(_))
         ));
 
-        // Datei-Roundtrip in Temp-Verzeichnis.
+        // File round-trip in temp directory.
         let path = std::env::temp_dir().join("filter_design_measure_wav_test.wav");
         write_wav_file(&path, &src, WavSampleFormat::Float32).unwrap();
         let loaded = read_wav_file(&path).unwrap();

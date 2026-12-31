@@ -1,9 +1,9 @@
-//! Exakter zweistufiger AC-Netzwerk-Solver für ein einzelnes passives [`LcFilter`].
+//! Exact two-pass AC network solver for a single passive [`LcFilter`].
 //!
-//! Berechnet für eine gegebene Frequenz `freq_hz` und komplexe Speisespannung sämtliche
-//! Stufen-Knotenspannungen, Zweigströme sowie – durch rekursive Zerlegung der
-//! [`TwoTerminal`]-Bäume – Spannung, Strom, Wirkverlustleistung ($P$) und Blindleistung ($Q$)
-//! jedes einzelnen physikalischen Bauteils (`L`, `C`, `R`).
+//! For a given frequency `freq_hz` and complex supply voltage, computes all
+//! stage node voltages, branch currents and – by recursively decomposing the
+//! [`TwoTerminal`] trees – the voltage, current, real loss power ($P$) and reactive power ($Q$)
+//! of every individual physical component (`L`, `C`, `R`).
 
 use core::f64::consts::{SQRT_2, TAU};
 use num_complex::Complex64;
@@ -15,14 +15,14 @@ use crate::lc::{
     LcFilter, PassiveComponent, StagePlacement, TwoTerminal, analyze_bridged_t_loaded, parallel_z,
 };
 
-/// Physikalische Bauteilkategorie eines simulierten Zweipol-Elements.
+/// Physical category of a simulated two-terminal element: inductor, capacitor or resistor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComponentKind {
-    /// Induktivität / Spule (`L`).
+    /// Inductor / coil (`L`).
     Inductor,
-    /// Kapazität / Kondensator (`C`).
+    /// Capacitor (`C`).
     Capacitor,
-    /// Rein ohmscher Widerstand (`R`).
+    /// Purely ohmic resistor (`R`).
     Resistor,
 }
 
@@ -36,130 +36,302 @@ impl From<&PassiveComponent> for ComponentKind {
     }
 }
 
-/// Komplexe AC-Zustandsgrößen eines einzelnen passiven Bauteils bei einer Frequenz.
+/// Complex AC quantities (RMS phasors, impedance, powers) of one passive component at a single frequency.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComponentAcState {
-    /// Eindeutige Bauteilbezeichnung (z. B. `"S1_L"`, `"Zobel_C"`).
+    /// Unique component label, e.g. `"S1_L"`.
     pub label: String,
-    /// Physikalische Bauteilart (`L`, `C` oder `R`).
+    /// Physical kind of the component.
     pub kind: ComponentKind,
-    /// Komplexe Bauteilimpedanz $Z_k(j\omega)$ in $\Omega$.
+    /// Complex component impedance in ohms.
     pub impedance: Complex64,
-    /// Komplexer Effektivwert der Spannung über dem Bauteil in $\text{V}_{\text{rms}}$.
+    /// Complex RMS voltage phasor across the component in volts.
     pub voltage_rms: Complex64,
-    /// Komplexer Effektivwert des Stroms durch das Bauteil in $\text{A}_{\text{rms}}$.
+    /// Complex RMS current phasor through the component in amperes.
     pub current_rms: Complex64,
-    /// Umgesetzte Wirkverlustleistung $P_{\text{loss},k} = |I_{k,\text{rms}}|^2 \operatorname{Re}\{Z_k\}$ in $\text{W}$.
+    /// Dissipated real power $P_{\text{loss},k} = |I_{k,\text{rms}}|^2 \operatorname{Re}\{Z_k\}$ in $\text{W}$.
     pub real_power_watts: f64,
-    /// Blindleistung $Q_k = |I_{k,\text{rms}}|^2 \operatorname{Im}\{Z_k\}$ in $\text{var}$.
+    /// Reactive power $Q_k = |I_{k,\text{rms}}|^2 \operatorname{Im}\{Z_k\}$ in $\text{var}$.
     pub reactive_power_var: f64,
 }
 
 impl ComponentAcState {
-    /// Effektivstrom $|I_{\text{rms}}|$ in $\text{A}$.
+    /// RMS current magnitude in amperes.
+    ///
+    /// # Returns
+    /// `|I_rms|` (always `>= 0`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{ComponentAcState, ComponentKind};
+    /// use num_complex::Complex64;
+    /// let c = ComponentAcState {
+    ///     label: "S1_L".into(),
+    ///     kind: ComponentKind::Inductor,
+    ///     impedance: Complex64::new(0.0, 8.0),
+    ///     voltage_rms: Complex64::new(16.0, 0.0),
+    ///     current_rms: Complex64::new(0.0, -2.0),
+    ///     real_power_watts: 0.0,
+    ///     reactive_power_var: 32.0,
+    /// };
+    /// assert!((c.current_rms_amp() - 2.0).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn current_rms_amp(&self) -> f64 {
         self.current_rms.norm()
     }
 
-    /// Spitzenstrom $\hat{I} = \sqrt{2}\,|I_{\text{rms}}|$ in $\text{A}$.
+    /// Peak current `sqrt(2) * |I_rms|` in amperes.
+    ///
+    /// # Returns
+    /// Sinusoidal peak amplitude of the current.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{ComponentAcState, ComponentKind};
+    /// use num_complex::Complex64;
+    /// let c = ComponentAcState {
+    ///     label: "S1_L".into(),
+    ///     kind: ComponentKind::Inductor,
+    ///     impedance: Complex64::new(0.0, 8.0),
+    ///     voltage_rms: Complex64::new(16.0, 0.0),
+    ///     current_rms: Complex64::new(0.0, -2.0),
+    ///     real_power_watts: 0.0,
+    ///     reactive_power_var: 32.0,
+    /// };
+    /// assert!((c.current_peak_amp() - 2.0 * 2.0_f64.sqrt()).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn current_peak_amp(&self) -> f64 {
         SQRT_2 * self.current_rms.norm()
     }
 
-    /// Stromphase $\angle I$ in Grad ($^\circ$).
+    /// Current phase angle in degrees, in `(-180, 180]`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{ComponentAcState, ComponentKind};
+    /// use num_complex::Complex64;
+    /// let c = ComponentAcState {
+    ///     label: "S1_L".into(),
+    ///     kind: ComponentKind::Inductor,
+    ///     impedance: Complex64::new(0.0, 8.0),
+    ///     voltage_rms: Complex64::new(16.0, 0.0),
+    ///     current_rms: Complex64::new(0.0, -2.0),
+    ///     real_power_watts: 0.0,
+    ///     reactive_power_var: 32.0,
+    /// };
+    /// assert!((c.current_phase_deg() + 90.0).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn current_phase_deg(&self) -> f64 {
         self.current_rms.arg().to_degrees()
     }
 
-    /// Effektivspannung $|V_{\text{rms}}|$ in $\text{V}$.
+    /// RMS voltage magnitude in volts.
+    ///
+    /// # Returns
+    /// `|V_rms|` (always `>= 0`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{ComponentAcState, ComponentKind};
+    /// use num_complex::Complex64;
+    /// let c = ComponentAcState {
+    ///     label: "S1_L".into(),
+    ///     kind: ComponentKind::Inductor,
+    ///     impedance: Complex64::new(0.0, 8.0),
+    ///     voltage_rms: Complex64::new(16.0, 0.0),
+    ///     current_rms: Complex64::new(0.0, -2.0),
+    ///     real_power_watts: 0.0,
+    ///     reactive_power_var: 32.0,
+    /// };
+    /// assert!((c.voltage_rms_volt() - 16.0).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn voltage_rms_volt(&self) -> f64 {
         self.voltage_rms.norm()
     }
 
-    /// Spitzenspannung $\hat{V} = \sqrt{2}\,|V_{\text{rms}}|$ in $\text{V}$.
+    /// Peak voltage `sqrt(2) * |V_rms|` in volts.
+    ///
+    /// # Returns
+    /// Sinusoidal peak amplitude of the voltage.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{ComponentAcState, ComponentKind};
+    /// use num_complex::Complex64;
+    /// let c = ComponentAcState {
+    ///     label: "S1_L".into(),
+    ///     kind: ComponentKind::Inductor,
+    ///     impedance: Complex64::new(0.0, 8.0),
+    ///     voltage_rms: Complex64::new(16.0, 0.0),
+    ///     current_rms: Complex64::new(0.0, -2.0),
+    ///     real_power_watts: 0.0,
+    ///     reactive_power_var: 32.0,
+    /// };
+    /// assert!((c.voltage_peak_volt() - 16.0 * 2.0_f64.sqrt()).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn voltage_peak_volt(&self) -> f64 {
         SQRT_2 * self.voltage_rms.norm()
     }
 
-    /// Spannungsphase $\angle V$ in Grad ($^\circ$).
+    /// Voltage phase angle in degrees, in `(-180, 180]`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{ComponentAcState, ComponentKind};
+    /// use num_complex::Complex64;
+    /// let c = ComponentAcState {
+    ///     label: "S1_L".into(),
+    ///     kind: ComponentKind::Inductor,
+    ///     impedance: Complex64::new(0.0, 8.0),
+    ///     voltage_rms: Complex64::new(16.0, 0.0),
+    ///     current_rms: Complex64::new(0.0, -2.0),
+    ///     real_power_watts: 0.0,
+    ///     reactive_power_var: 32.0,
+    /// };
+    /// assert!(c.voltage_phase_deg().abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn voltage_phase_deg(&self) -> f64 {
         self.voltage_rms.arg().to_degrees()
     }
 }
 
-/// Komplexe Knoten- und Zweiggrößen einer einzelnen Ladder-Stufe (`Series` oder `Shunt`).
+/// Complex node and branch quantities (RMS phasors) of a single ladder stage.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StageAcState {
-    /// Nullbasierter Index der Stufe innerhalb von `LcFilter::stages`.
+    /// Zero-based index of the stage within `LcFilter::stages`.
     pub stage_index: usize,
-    /// Einbaulage (Längs- oder Querzweig).
+    /// Placement of the stage (series, shunt, ...).
     pub placement: StagePlacement,
-    /// Komplexe Gesamtimpedanz des Stufenzweigs in $\Omega$.
+    /// Total complex impedance of the stage branch in ohms.
     pub z_branch: Complex64,
-    /// Knotenspannung links der Stufe (quellenseitig) in $\text{V}_{\text{rms}}$.
+    /// Node voltage on the source side of the stage in volts RMS.
     pub v_left_rms: Complex64,
-    /// Knotenspannung rechts der Stufe (lastseitig) in $\text{V}_{\text{rms}}$.
+    /// Node voltage on the load side of the stage in volts RMS.
     pub v_right_rms: Complex64,
-    /// Spannung über dem Stufenzweig in $\text{V}_{\text{rms}}$.
+    /// Voltage across the stage branch in volts RMS.
     pub v_branch_rms: Complex64,
-    /// Strom in die Stufe hinein (quellenseitig) in $\text{A}_{\text{rms}}$.
+    /// Current flowing into the stage from the source side in amperes RMS.
     pub i_left_rms: Complex64,
-    /// Strom aus der Stufe hinaus (lastseitig) in $\text{A}_{\text{rms}}$.
+    /// Current flowing out of the stage towards the load in amperes RMS.
     pub i_right_rms: Complex64,
-    /// Strom durch den Stufenzweig in $\text{A}_{\text{rms}}$.
+    /// Current through the stage branch in amperes RMS.
     pub i_branch_rms: Complex64,
 }
 
-/// Vollständiges AC-Simulationsergebnis eines einzelnen [`LcFilter`] bei einer Frequenz.
+/// Complete AC simulation result of one [`LcFilter`] at a single frequency.
+///
+/// Obtained from [`solve_branch_from_source_hz`], [`solve_branch_at_bus_hz`],
+/// [`simulate_branch_sweep`] or `LcFilter::simulate_ac_hz`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BranchAcSnapshot {
-    /// Ausgewertete Frequenz in $\text{Hz}$.
+    /// Evaluated frequency in hertz.
     pub freq_hz: f64,
-    /// Leerlauf-Quellenspannung (EMK) in $\text{V}_{\text{rms}}$.
+    /// Open-circuit source voltage (EMF) in volts RMS.
     pub v_source_rms: Complex64,
-    /// Klemmenspannung am Filtereingang (nach $R_S$) in $\text{V}_{\text{rms}}$.
+    /// Terminal voltage at the filter input (after the source resistance) in volts RMS.
     pub v_in_rms: Complex64,
-    /// Eingangsstrom in den Filterzweig in $\text{A}_{\text{rms}}$.
+    /// Input current into the filter branch in amperes RMS.
     pub i_in_rms: Complex64,
-    /// Komplexe Zweig-Eingangsimpedanz $Z_{\text{in}}(j\omega)$ in $\Omega$.
+    /// Complex input impedance of the branch in ohms.
     pub z_in: Complex64,
-    /// Komplexe Lastimpedanz $Z_{\text{load}}(j\omega)$ in $\Omega$.
+    /// Complex load impedance in ohms.
     pub z_load: Complex64,
-    /// Spannung an der Abschlusslast in $\text{V}_{\text{rms}}$.
+    /// Voltage across the termination load in volts RMS.
     pub v_load_rms: Complex64,
-    /// Strom durch die Abschlusslast in $\text{A}_{\text{rms}}$.
+    /// Current through the termination load in amperes RMS.
     pub i_load_rms: Complex64,
-    /// Verlustleistung im Quelleninnenwiderstand $R_S$ in $\text{W}$.
+    /// Power dissipated in the source resistance `R_S` in watts.
     pub p_source_resistor_watts: f64,
-    /// Am Filtereingang (ohne $R_S$) aufgenommene Wirkleistung in $\text{W}$.
+    /// Real power drawn at the filter input (excluding `R_S`) in watts.
     pub p_in_watts: f64,
-    /// Am Filtereingang (ohne $R_S$) ausgetauschte Blindleistung in $\text{var}$.
+    /// Reactive power at the filter input (excluding `R_S`) in var.
     pub q_in_var: f64,
-    /// In der Abschlusslast umgesetzte Wirkleistung in $\text{W}$.
+    /// Real power dissipated in the load in watts.
     pub p_load_watts: f64,
-    /// In der Abschlusslast umgesetzte Blindleistung in $\text{var}$.
+    /// Reactive power in the load in var.
     pub q_load_var: f64,
-    /// Summe der Wirkverlustleistungen aller Filterbauteile in $\text{W}$.
+    /// Sum of the real power losses of all filter components in watts.
     pub p_loss_components_watts: f64,
-    /// Stufenweise Knoten- und Zweiggrößen in Reihenfolge von Quelle zu Last.
+    /// Per-stage quantities, ordered from source to load.
     pub stages: Vec<StageAcState>,
-    /// Bauteilweise Spannungen, Ströme und Verlustleistungen.
+    /// Per-component voltages, currents and losses.
     pub components: Vec<ComponentAcState>,
 }
 
 impl BranchAcSnapshot {
-    /// Sucht die AC-Zustandsdaten eines Bauteils anhand seines Labels.
+    /// Looks up the AC state of a component by its label.
+    ///
+    /// # Arguments
+    /// * `label` - Component label as reported in [`ComponentAcState::label`].
+    ///
+    /// # Returns
+    /// `Some(state)` if a component with that label exists, otherwise `None`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # use num_complex::Complex64;
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth,
+    /// #     2,
+    /// #     FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 },
+    /// #     LcTopology::TSeriesFirst,
+    /// # )?;
+    /// let snap = filter.simulate_ac_hz(500.0, Complex64::new(10.0, 0.0))?;
+    /// let first = snap.components[0].label.clone();
+    /// assert_eq!(snap.component(&first).unwrap().label, first);
+    /// assert!(snap.component("does_not_exist").is_none());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn component(&self, label: &str) -> Option<&ComponentAcState> {
         self.components.iter().find(|c| c.label == label)
     }
 
-    /// Komplexes Spannungsübertragungsverhältnis $V_{\text{load}} / V_{\text{source}}$.
+    /// Complex voltage transfer ratio `V_load / V_source`.
+    ///
+    /// # Returns
+    /// The ratio, or `0` if the source voltage is (numerically) zero.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # use num_complex::Complex64;
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth,
+    /// #     2,
+    /// #     FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 },
+    /// #     LcTopology::TSeriesFirst,
+    /// # )?;
+    /// let snap = filter.simulate_ac_hz(500.0, Complex64::new(10.0, 0.0))?;
+    /// // A 2nd-order lowpass at 500 Hz (fc = 1 kHz) passes most of the signal.
+    /// let h = snap.transfer_ratio();
+    /// assert!(h.norm() > 0.9 && h.norm() < 1.2);
+    /// let zero = filter.simulate_ac_hz(500.0, Complex64::new(0.0, 0.0))?;
+    /// assert_eq!(zero.transfer_ratio(), Complex64::new(0.0, 0.0));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn transfer_ratio(&self) -> Complex64 {
         if self.v_source_rms.norm_sqr() <= 1e-60 {
             Complex64::new(0.0, 0.0)
@@ -168,7 +340,30 @@ impl BranchAcSnapshot {
         }
     }
 
-    /// Wirkungsgrad $\eta = P_{\text{load}} / P_{\text{in}}$ bezogen auf die Filter-Eingangsklemme (`0..=1`).
+    /// Efficiency `eta = P_load / P_in` referred to the filter input terminals.
+    ///
+    /// # Returns
+    /// A value clamped to `0..=1`; `0.0` if no input power is drawn.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # use num_complex::Complex64;
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth,
+    /// #     2,
+    /// #     FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 },
+    /// #     LcTopology::TSeriesFirst,
+    /// # )?;
+    /// let snap = filter.simulate_ac_hz(500.0, Complex64::new(10.0, 0.0))?;
+    /// let eta = snap.efficiency();
+    /// assert!((0.0..=1.0).contains(&eta));
+    /// // Lossless filter: nearly all input power reaches the load.
+    /// assert!(eta > 0.99);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn efficiency(&self) -> f64 {
         if self.p_in_watts > 0.0 {
             (self.p_load_watts / self.p_in_watts).clamp(0.0, 1.0)
@@ -178,8 +373,40 @@ impl BranchAcSnapshot {
     }
 }
 
-/// Löst einen Filterzweig für eine fest aufgeprägte Klemmenspannung `v_in_rms` ($\text{V}_{\text{rms}}$)
-/// direkt am Filtereingang (d. h. ohne $R_S$; verwendet vom parallelen Mehrwege-Bus-Solver).
+/// Solves one filter branch driven by an ideal terminal voltage `v_in_rms` directly at the
+/// filter input (no source resistance; used by the parallel multi-way bus solver).
+///
+/// # Arguments
+/// * `filter` - The filter branch to analyse.
+/// * `freq_hz` - Frequency in hertz (finite, `> 0`).
+/// * `v_in_rms` - Complex input terminal voltage in volts RMS (finite).
+///
+/// # Returns
+/// A [`BranchAcSnapshot`] with all stage, load and component quantities.
+///
+/// # Errors
+/// Returns an error for a non-finite or non-positive frequency, a non-finite voltage, or an
+/// ideal short circuit (`Z_in = 0`) across a non-zero voltage.
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+/// # use num_complex::Complex64;
+/// # let filter = LcFilter::design(
+/// #     FilterFamily::Butterworth,
+/// #     2,
+/// #     FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+/// #     TerminationSpec::VoltageSource { load_ohm: 8.0 },
+/// #     LcTopology::TSeriesFirst,
+/// # )?;
+/// use filter_design_lsp::solve_branch_at_bus_hz;
+/// let snap = solve_branch_at_bus_hz(&filter, 500.0, Complex64::new(10.0, 0.0))?;
+/// assert!((snap.v_in_rms - Complex64::new(10.0, 0.0)).norm() < 1e-12);
+/// assert_eq!(snap.p_source_resistor_watts, 0.0);
+/// assert!(solve_branch_at_bus_hz(&filter, 0.0, Complex64::new(10.0, 0.0)).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn solve_branch_at_bus_hz(
     filter: &LcFilter,
     freq_hz: f64,
@@ -216,8 +443,39 @@ pub fn solve_branch_at_bus_hz(
     )
 }
 
-/// Löst einen Filterzweig für eine Leerlauf-Quellenspannung (EMK) `v_source_rms` ($\text{V}_{\text{rms}}$)
-/// über den in `filter.termination` hinterlegten Quellenwiderstand $R_S$.
+/// Solves one filter branch driven by an open-circuit source voltage (EMF) `v_source_rms`
+/// through the source resistance `R_S` stored in `filter.termination`.
+///
+/// # Arguments
+/// * `filter` - The filter branch to analyse.
+/// * `freq_hz` - Frequency in hertz (finite, `> 0`).
+/// * `v_source_rms` - Complex source EMF in volts RMS (finite).
+///
+/// # Returns
+/// A [`BranchAcSnapshot`]; power balance holds: `p_in = p_load + p_loss_components`.
+///
+/// # Errors
+/// Returns an error for a non-finite or non-positive frequency or a non-finite voltage.
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+/// # use num_complex::Complex64;
+/// # let filter = LcFilter::design(
+/// #     FilterFamily::Butterworth,
+/// #     2,
+/// #     FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+/// #     TerminationSpec::VoltageSource { load_ohm: 8.0 },
+/// #     LcTopology::TSeriesFirst,
+/// # )?;
+/// use filter_design_lsp::solve_branch_from_source_hz;
+/// let snap = solve_branch_from_source_hz(&filter, 500.0, Complex64::new(10.0, 0.0))?;
+/// let p_sum = snap.p_load_watts + snap.p_loss_components_watts;
+/// assert!((snap.p_in_watts - p_sum).abs() / snap.p_in_watts < 1e-9);
+/// assert!(solve_branch_from_source_hz(&filter, -1.0, Complex64::new(10.0, 0.0)).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn solve_branch_from_source_hz(
     filter: &LcFilter,
     freq_hz: f64,
@@ -257,7 +515,40 @@ pub fn solve_branch_from_source_hz(
     )
 }
 
-/// Führt einen Frequenz-Sweep für ein einzelnes [`LcFilter`] über `freqs_hz` aus.
+/// Runs a frequency sweep of one [`LcFilter`] over `freqs_hz`.
+///
+/// # Arguments
+/// * `filter` - The filter branch to analyse.
+/// * `freqs_hz` - Frequencies in hertz (each finite and `> 0`).
+/// * `v_source_rms` - Complex source EMF in volts RMS.
+///
+/// # Returns
+/// One [`BranchAcSnapshot`] per frequency, in input order.
+///
+/// # Errors
+/// Fails on the first invalid frequency or voltage (see [`solve_branch_from_source_hz`]).
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+/// # use num_complex::Complex64;
+/// # let filter = LcFilter::design(
+/// #     FilterFamily::Butterworth,
+/// #     2,
+/// #     FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+/// #     TerminationSpec::VoltageSource { load_ohm: 8.0 },
+/// #     LcTopology::TSeriesFirst,
+/// # )?;
+/// use filter_design_lsp::simulate_branch_sweep;
+/// let freqs = [100.0, 1_000.0, 10_000.0];
+/// let sweep = simulate_branch_sweep(&filter, &freqs, Complex64::new(10.0, 0.0))?;
+/// assert_eq!(sweep.len(), 3);
+/// // Lowpass: the load voltage falls with frequency.
+/// assert!(sweep[0].v_load_rms.norm() > sweep[2].v_load_rms.norm());
+/// assert!(simulate_branch_sweep(&filter, &[0.0], Complex64::new(10.0, 0.0)).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn simulate_branch_sweep(
     filter: &LcFilter,
     freqs_hz: &[f64],
@@ -283,7 +574,7 @@ fn validate_inputs(freq_hz: f64, v_rms: Complex64) -> LspResult<()> {
     Ok(())
 }
 
-/// Pass 1: Berechnet rechts-nach-links alle Stufen- und Restimpedanzen.
+/// Pass 1: computes all stage and remaining-network impedances from right to left.
 fn backward_impedances(
     filter: &LcFilter,
     omega: f64,
@@ -325,7 +616,7 @@ fn backward_impedances(
     (z_load, z_stage, z_after, z_acc)
 }
 
-/// Pass 2: Propagiert Spannungen und Ströme links-nach-rechts auslöschungsfrei bis auf Bauteilebene.
+/// Pass 2: propagates voltages and currents from left to right down to component level without cancellation.
 #[allow(clippy::too_many_arguments)]
 fn forward_solve(
     filter: &LcFilter,
@@ -359,10 +650,10 @@ fn forward_solve(
                 let z_tot = zb + za;
                 let max_z = zb.norm().max(za.norm());
                 let (vb, vr) = if i_curr.norm_sqr() > 0.0 && z_tot.norm() <= 1e-8 * max_z {
-                    // Vermeidet Auslöschung nahe verlustfreier Serienresonanz.
+                    // Avoids cancellation near lossless series resonance.
                     (i_curr * zb, i_curr * za)
                 } else if z_tot.norm_sqr() > 1e-60 {
-                    // Auslöschungsfreier Spannungsteiler: vb + vr == v_left auf Maschinengenauigkeit.
+                    // Cancellation-free voltage divider: vb + vr == v_left to machine precision.
                     (v_curr * (zb / z_tot), v_curr * (za / z_tot))
                 } else {
                     (i_curr * zb, Complex64::new(0.0, 0.0))
@@ -372,7 +663,7 @@ fn forward_solve(
             }
             StagePlacement::Shunt => {
                 let (vb, vr, ib, ir) = if zb.norm_sqr() <= 1e-60 {
-                    // Exakter Shunt-Kurzschluss (z. B. verlustfreier Cauer-Seriensperrkreis auf Nullstelle).
+                    // Exact shunt short circuit (e.g. lossless Cauer series trap circuit at its transmission zero).
                     (
                         Complex64::new(0.0, 0.0),
                         Complex64::new(0.0, 0.0),
@@ -380,7 +671,7 @@ fn forward_solve(
                         Complex64::new(0.0, 0.0),
                     )
                 } else if za.norm_sqr() <= 1e-60 {
-                    // Kurzschluss weiter rechts im Zweig.
+                    // Short circuit further to the right in the branch.
                     (
                         Complex64::new(0.0, 0.0),
                         Complex64::new(0.0, 0.0),
@@ -388,7 +679,7 @@ fn forward_solve(
                         i_curr,
                     )
                 } else {
-                    // Erfasst auch innere Blind-Kreisströme bei Parallelresonanz (Y_stage + Y_after == 0).
+                    // Also captures internal reactive circulating currents at parallel resonance (Y_stage + Y_after == 0).
                     (v_curr, v_curr, v_curr / zb, v_curr / za)
                 };
                 decompose_two_terminal(&filter.stages[m].branch, omega, vb, ib, &mut components);
@@ -458,8 +749,8 @@ fn forward_solve(
     })
 }
 
-/// Zerlegt einen beliebigen [`TwoTerminal`]-Zweipol rekursiv in die Ströme und Spannungen
-/// aller enthaltenen Einzelbauteile.
+/// Recursively decomposes an arbitrary [`TwoTerminal`] one-port into the currents and voltages
+/// of all contained individual components.
 fn decompose_two_terminal(
     branch: &TwoTerminal,
     omega: f64,
@@ -500,7 +791,7 @@ fn decompose_two_terminal(
                 let v_child = if use_voltage_divider {
                     v_across * (zc / z_sum)
                 } else {
-                    // Insbesondere für kurzgeschlossene Cauer-Seriensperrkreise (v_across == 0, i_through != 0).
+                    // In particular for short-circuited Cauer series trap circuits (v_across == 0, i_through != 0).
                     i_through * zc
                 };
                 decompose_two_terminal(ch, omega, v_child, i_through, out);
@@ -537,7 +828,7 @@ fn decompose_two_terminal(
     }
 }
 
-/// Allokationsfreier Arbeitsspeicher für schnelle Bauteilstrom-Sweeps (z. B. FFT-Bins in `transient.rs`).
+/// Allocation-free working memory for fast component-current sweeps (e.g. FFT bins in `transient.rs`).
 #[derive(Debug, Default)]
 pub(crate) struct FastBranchScratch {
     z_stage: Vec<Complex64>,
@@ -545,12 +836,16 @@ pub(crate) struct FastBranchScratch {
     comp_currents: Vec<Complex64>,
 }
 
-/// Kompaktes AC-Zweigergebnis ohne Heap-/String-Allokationen (erlaubt auch exaktes DC `freq_hz == 0.0`).
+/// Compact AC branch result without heap/string allocations (also permits exact DC, `freq_hz == 0.0`).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FastBranchPort {
+    /// Input terminal voltage.
     pub v_in: Complex64,
+    /// Input current.
     pub i_in: Complex64,
+    /// Load voltage.
     pub v_load: Complex64,
+    /// Load current.
     pub i_load: Complex64,
 }
 
@@ -561,8 +856,8 @@ impl FastBranchScratch {
     }
 }
 
-/// Löst einen Zweig bei `freq_hz >= 0.0` aus einer Quellen-EMK `v_source_rms` (inkl. `R_S`),
-/// ohne `String`-Labels oder neue `Vec`s pro Frequenzpunkt zu allokieren.
+/// Solves a branch at `freq_hz >= 0.0` from a source EMF `v_source_rms` (incl. `R_S`),
+/// without allocating `String` labels or new `Vec`s per frequency point.
 pub(crate) fn solve_branch_from_source_fast(
     filter: &LcFilter,
     freq_hz: f64,
@@ -602,7 +897,7 @@ pub(crate) fn solve_branch_from_source_fast(
     ))
 }
 
-/// Berechnet die Zweig-Eingangsimpedanz bei `freq_hz >= 0.0` in den vorallokierten `scratch`.
+/// Computes the branch input impedance at `freq_hz >= 0.0` into the preallocated `scratch`.
 pub(crate) fn prepare_branch_at_bus_fast(
     filter: &LcFilter,
     freq_hz: f64,
@@ -612,8 +907,8 @@ pub(crate) fn prepare_branch_at_bus_fast(
     fill_backward_impedances(filter, omega, &mut scratch.z_stage, &mut scratch.z_after)
 }
 
-/// Propagiert nach [`prepare_branch_at_bus_fast`] die aufgeprägte Busspannung `v_in_rms` und `i_in_rms`
-/// ohne Heap-Allokationen bis in alle Bauteilströme.
+/// After [`prepare_branch_at_bus_fast`], propagates the impressed bus voltage `v_in_rms` and `i_in_rms`
+/// into all component currents without heap allocations.
 pub(crate) fn finish_branch_at_bus_fast(
     filter: &LcFilter,
     freq_hz: f64,
@@ -949,7 +1244,7 @@ mod tests {
         )
         .unwrap();
 
-        // Resonanzfrequenz des ersten Shunt-Seriensperrkreises bestimmen.
+        // Determine the resonant frequency of the first shunt series trap circuit.
         let mut trap_l = None;
         let mut trap_c = None;
         for st in &lp.stages {

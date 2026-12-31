@@ -1,5 +1,5 @@
-//! Deterministische Monte-Carlo-Toleranzanalyse und Bauteil-Sensitivitätsranking
-//! für parallele Mehrwege-Lautsprecher-Frequenzweichen.
+//! Deterministic Monte-Carlo tolerance analysis and component sensitivity ranking
+//! for parallel multi-way loudspeaker crossovers.
 
 use core::f64::consts::TAU;
 
@@ -13,29 +13,43 @@ use crate::sim::crossover::{
     MultiWayCrossover, eval_way_acoustic_pressure, validate_radiation_params,
 };
 
-/// Wahrscheinlichkeitsverteilung der relativen Bauteilabweichung innerhalb `[-tol, +tol]`.
+/// Probability distribution of the relative component deviation within `[-tol, +tol]`.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToleranceDistribution {
-    /// Gleichverteilung über `[-tol, +tol]`.
+    /// Uniform distribution over `[-tol, +tol]`.
     Uniform,
-    /// Auf `[-3σ, +3σ]` gestutzte Normalverteilung mit `σ = tol / 3`.
+    /// Normal distribution truncated to `[-3 sigma, +3 sigma]` with `sigma = tol / 3`.
     TruncatedGaussian3Sigma,
 }
 
-/// Relative Bauteil-Toleranzen getrennt nach Spulen, Kondensatoren und Widerständen.
+/// Relative component tolerances, separately for inductors, capacitors and resistors.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ToleranceSpec {
-    /// Relative Toleranz der Induktivitäten (`0.05` = $\pm 5\,\%$).
+    /// Relative inductor tolerance (`0.05` = +/-5 %).
     pub inductor_tol: f64,
-    /// Relative Toleranz der Kondensatoren (`0.05` = $\pm 5\,\%$).
+    /// Relative capacitor tolerance (`0.05` = +/-5 %).
     pub capacitor_tol: f64,
-    /// Relative Toleranz der Widerstände (`0.01` = $\pm 1\,\%$).
+    /// Relative resistor tolerance (`0.01` = +/-1 %).
     pub resistor_tol: f64,
 }
 
 impl ToleranceSpec {
-    /// Übernimmt die Nenn-Toleranz der angegebenen IEC-[`ESeries`] für alle Bauteilarten.
+    /// Uses the nominal tolerance of the given IEC [`ESeries`] for all component kinds.
+    ///
+    /// # Arguments
+    /// * `series` - E-series whose nominal tolerance is applied to `L`, `C` and `R`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{ESeries, ToleranceSpec};
+    /// let t = ToleranceSpec::from_eseries(ESeries::E24);
+    /// assert_eq!(t.inductor_tol, 0.05);
+    /// assert_eq!(t.capacitor_tol, 0.05);
+    /// assert_eq!(t.resistor_tol, 0.05);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn from_eseries(series: ESeries) -> Self {
         let t = series.nominal_tolerance();
         Self {
@@ -45,7 +59,24 @@ impl ToleranceSpec {
         }
     }
 
-    /// Erzeugt eine benutzerdefinierte Toleranzspezifikation (`0.0 <= tol < 1.0`).
+    /// Creates a custom tolerance specification.
+    ///
+    /// # Arguments
+    /// * `inductor_tol`, `capacitor_tol`, `resistor_tol` - Relative tolerances, each in `0.0..1.0`.
+    ///
+    /// # Errors
+    /// Returns [`LspError::InvalidComponentValue`] if any value is non-finite, negative or `>= 1`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::ToleranceSpec;
+    /// let t = ToleranceSpec::custom(0.05, 0.10, 0.01)?;
+    /// assert_eq!(t.capacitor_tol, 0.10);
+    /// assert!(ToleranceSpec::custom(1.0, 0.1, 0.01).is_err());
+    /// assert!(ToleranceSpec::custom(0.05, -0.1, 0.01).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn custom(inductor_tol: f64, capacitor_tol: f64, resistor_tol: f64) -> LspResult<Self> {
         for (name, v) in [
             ("inductor_tol", inductor_tol),
@@ -72,27 +103,46 @@ impl ToleranceSpec {
     }
 }
 
-/// Konfiguration einer deterministischen Monte-Carlo-Toleranzanalyse.
+/// Configuration of a deterministic Monte-Carlo tolerance analysis.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonteCarloConfig {
-    /// Auswerte-Frequenzraster in $\text{Hz}$.
+    /// Evaluation frequency grid in hertz (in a configuration: non-empty, each `> 0`).
     pub freqs_hz: Vec<f64>,
-    /// Anzahl der Zufalls-Realisierungen (`>= 1`).
+    /// Number of Monte-Carlo trials (random realisations; must be `>= 1` in a configuration).
     pub num_trials: usize,
-    /// Deterministischer PRNG-Seed (`SplitMix64`).
+    /// Seed of the deterministic `SplitMix64` PRNG.
     pub seed: u64,
-    /// Bauteil-Toleranzen für `L`, `C` und `R`.
+    /// Component tolerances for `L`, `C` and `R`.
     pub tolerances: ToleranceSpec,
-    /// Verteilungsmodell der Bauteilabweichungen.
+    /// Distribution model of the component deviations.
     pub distribution: ToleranceDistribution,
-    /// Vertikaler Abstrahlwinkel in Grad (genutzt, falls alle Zweige `acoustics` besitzen).
+    /// Vertical radiation angle in degrees (used when all ways have `acoustics`).
     pub angle_deg: f64,
-    /// Messabstand in Metern (genutzt, falls alle Zweige `acoustics` besitzen).
+    /// Measurement distance in metres (used when all ways have `acoustics`).
     pub distance_m: f64,
 }
 
 impl MonteCarloConfig {
-    /// Standard-Konfiguration abgeleitet aus einer IEC-[`ESeries`] (Gleichverteilung, Seed `0x5EED_C0DE`).
+    /// Default configuration derived from an IEC [`ESeries`]: truncated-Gaussian deviations,
+    /// seed `0x5EED_C0DE`, on-axis (`0 deg`) at `1 m`.
+    ///
+    /// # Arguments
+    /// * `freqs_hz` - Evaluation frequency grid in hertz.
+    /// * `series` - E-series providing the nominal tolerance.
+    /// * `num_trials` - Number of random realisations.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{ESeries, MonteCarloConfig, ToleranceDistribution};
+    /// let cfg = MonteCarloConfig::from_eseries(vec![100.0, 1_000.0], ESeries::E12, 32);
+    /// assert_eq!(cfg.num_trials, 32);
+    /// assert_eq!(cfg.seed, 0x5EED_C0DE);
+    /// assert_eq!(cfg.tolerances.inductor_tol, 0.10);
+    /// assert_eq!(cfg.distribution, ToleranceDistribution::TruncatedGaussian3Sigma);
+    /// assert_eq!(cfg.distance_m, 1.0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn from_eseries(freqs_hz: Vec<f64>, series: ESeries, num_trials: usize) -> Self {
         Self {
             freqs_hz,
@@ -106,83 +156,83 @@ impl MonteCarloConfig {
     }
 }
 
-/// Statistische Hüllkurve über dem Frequenzraster.
+/// Statistical envelope over the frequency grid (one value per frequency point).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BandEnvelope {
-    /// Nennwert (ohne Bauteilabweichung).
+    /// Nominal curve (no component deviation).
     pub nominal: Vec<f64>,
-    /// Punktweises Minimum über alle Durchläufe.
+    /// Point-wise minimum over all trials.
     pub min: Vec<f64>,
-    /// 5-%-Perzentil je Frequenzpunkt.
+    /// 5th percentile per frequency point.
     pub p05: Vec<f64>,
-    /// Median (50-%-Perzentil) je Frequenzpunkt.
+    /// Median (50th percentile) per frequency point.
     pub median: Vec<f64>,
-    /// 95-%-Perzentil je Frequenzpunkt.
+    /// 95th percentile per frequency point.
     pub p95: Vec<f64>,
-    /// Punktweises Maximum über alle Durchläufe.
+    /// Point-wise maximum over all trials.
     pub max: Vec<f64>,
 }
 
-/// Kompakte Skalar-Statistik über alle Monte-Carlo-Durchläufe.
+/// Compact scalar statistics over all Monte-Carlo trials.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScalarStats {
-    /// Nennwert.
+    /// Nominal value.
     pub nominal: f64,
     /// Minimum.
     pub min: f64,
-    /// 5-%-Perzentil.
+    /// 5th percentile.
     pub p05: f64,
-    /// Median (50-%-Perzentil).
+    /// Median (50th percentile).
     pub median: f64,
-    /// 95-%-Perzentil.
+    /// 95th percentile.
     pub p95: f64,
     /// Maximum.
     pub max: f64,
 }
 
-/// Deterministisches One-At-a-Time-Sensitivitätsmaß eines einzelnen Bauteils bei $\pm\text{tol}$.
+/// Deterministic one-at-a-time sensitivity of a single component at `+/- tol`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComponentSensitivity {
-    /// Index des Weichenzweigs.
+    /// Index of the crossover way.
     pub way: usize,
-    /// Name des Weichenzweigs.
+    /// Name of the crossover way.
     pub way_name: String,
-    /// Bauteil-Label.
+    /// Component label.
     pub label: String,
-    /// Bauteilart.
+    /// Component kind.
     pub kind: ComponentKind,
-    /// Nennwert in SI-Einheiten.
+    /// Nominal value in SI units (H, F or ohm).
     pub nominal_value: f64,
-    /// Verwendete relative Toleranz.
+    /// Relative tolerance used.
     pub tolerance: f64,
-    /// Maximale absolute Pegelabweichung in $\text{dB}$ bei $\pm\text{tol}$.
+    /// Maximum absolute response deviation in dB at `+/- tol`.
     pub max_response_dev_db: f64,
-    /// RMS-Pegelabweichung in $\text{dB}$ bei $\pm\text{tol}$.
+    /// RMS response deviation in dB at `+/- tol`.
     pub rms_response_dev_db: f64,
-    /// Maximale Absenkung des Impedanzminimums $Z_{\min}$ in $\Omega$ gegenüber dem Nennwert.
+    /// Maximum drop of the impedance minimum `Z_min` in ohms relative to nominal.
     pub z_min_drop_ohm: f64,
 }
 
-/// Gesamtergebnis einer Monte-Carlo-Toleranzanalyse.
+/// Overall result of a Monte-Carlo tolerance analysis.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MonteCarloResult {
-    /// Ausgewertete Frequenzen in $\text{Hz}$.
+    /// Evaluation frequency grid in hertz (in a configuration: non-empty, each `> 0`).
     pub freqs_hz: Vec<f64>,
-    /// Anzahl durchgeführter Ensembles.
+    /// Number of Monte-Carlo trials (random realisations; must be `>= 1` in a configuration).
     pub num_trials: usize,
-    /// `true`, wenn akustische SPL-Summen ausgewertet wurden (`acoustics` bei allen Zweigen gesetzt).
+    /// `true` if acoustic SPL sums were evaluated (all ways have `acoustics`).
     pub uses_acoustic_spl: bool,
-    /// Hüllkurve der Summenantwort in $\text{dB}$ (SPL oder elektrisch).
+    /// Envelope of the summed response in dB (SPL or electrical).
     pub response_db: BandEnvelope,
-    /// Hüllkurve der Gesamtimpedanz $|Z_{\text{total}}(f)|$ in $\Omega$.
+    /// Envelope of the total impedance magnitude in ohms.
     pub impedance_ohm: BandEnvelope,
-    /// Verteilung des globalen Impedanzminimums $Z_{\min}$ im Frequenzraster.
+    /// Distribution of the global impedance minimum over the grid, in ohms.
     pub z_min_ohm: ScalarStats,
-    /// Verteilung der Spitze-Spitze-Welligkeit (Ripple) im Frequenzraster.
+    /// Distribution of the peak-to-peak response ripple over the grid, in dB.
     pub ripple_pk_pk_db: ScalarStats,
-    /// Verteilung der maximalen absoluten Abweichung gegenüber der Nennkurve in $\text{dB}$.
+    /// Distribution of the maximum absolute deviation from the nominal curve, in dB.
     pub max_abs_deviation_db: ScalarStats,
-    /// Absteigend nach `max_response_dev_db` sortiertes Sensitivitätsranking.
+    /// Sensitivity ranking sorted by descending `max_response_dev_db`.
     pub sensitivity_ranking: Vec<ComponentSensitivity>,
 }
 
@@ -215,7 +265,7 @@ impl SplitMix64 {
         match dist {
             ToleranceDistribution::Uniform => (2.0 * self.next_uniform_01() - 1.0) * tol,
             ToleranceDistribution::TruncatedGaussian3Sigma => {
-                // Box-Muller mit Stutzung auf [-3, +3] Sigma.
+                // Box–Muller transform truncated to [-3, +3] sigma.
                 loop {
                     let u1 = self.next_uniform_01().max(1e-12);
                     let u2 = self.next_uniform_01();
@@ -413,7 +463,49 @@ fn summarize_band(nominal: Vec<f64>, cols: &mut [Vec<f64>]) -> BandEnvelope {
     }
 }
 
-/// Führt eine deterministische Monte-Carlo-Toleranzanalyse inkl. One-At-a-Time-Sensitivitätsranking aus.
+/// Runs a deterministic Monte-Carlo tolerance analysis including a one-at-a-time sensitivity ranking.
+///
+/// The same `seed` always yields identical results.
+///
+/// # Arguments
+/// * `xo` - The multi-way crossover to analyse.
+/// * `config` - Frequency grid, trial count, seed, tolerances and radiation parameters.
+///
+/// # Returns
+/// A [`MonteCarloResult`] with response/impedance envelopes, scalar statistics and the ranking.
+///
+/// # Errors
+/// Returns an error if `num_trials == 0`, the frequency grid is empty or contains invalid
+/// values, tolerances or radiation parameters are invalid, or an AC solve fails.
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::{CrossoverWay, FilterBand, FilterFamily, LcFilter, LcTopology, MultiWayCrossover, Polarity, TerminationSpec};
+/// # let way = |band| LcFilter::design(FilterFamily::Butterworth, 2, band, TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst);
+/// # let xo = MultiWayCrossover::new(
+/// #     2.83,
+/// #     0.0,
+/// #     vec![
+/// #         CrossoverWay::new("woofer", way(FilterBand::Lowpass { cutoff_hz: 1_000.0 })?, Polarity::Normal),
+/// #         CrossoverWay::new("tweeter", way(FilterBand::Highpass { cutoff_hz: 1_000.0 })?, Polarity::Normal),
+/// #     ],
+/// # )?;
+/// # use filter_design_lsp::{ESeries, MonteCarloConfig, log_freq_grid, run_monte_carlo};
+/// let freqs = log_freq_grid(100.0, 10_000.0, 16)?;
+/// let cfg = MonteCarloConfig::from_eseries(freqs.clone(), ESeries::E24, 12);
+/// let res = run_monte_carlo(&xo, &cfg)?;
+/// assert_eq!(res.num_trials, 12);
+/// assert_eq!(res.response_db.median.len(), freqs.len());
+/// assert!(!res.uses_acoustic_spl);
+/// assert!(!res.sensitivity_ranking.is_empty());
+/// // Envelope ordering and determinism.
+/// assert!(res.response_db.min.iter().zip(&res.response_db.max).all(|(a, b)| a <= b));
+/// assert_eq!(run_monte_carlo(&xo, &cfg)?, res);
+/// let bad = MonteCarloConfig::from_eseries(freqs, ESeries::E24, 0);
+/// assert!(run_monte_carlo(&xo, &bad).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn run_monte_carlo(
     xo: &MultiWayCrossover,
     config: &MonteCarloConfig,
@@ -429,7 +521,7 @@ pub fn run_monte_carlo(
         return Err(FilterError::SignalTooShort { len: n_f, min_len: 1 }.into());
     }
     validate_radiation_params(config.angle_deg, config.distance_m)?;
-    // Validiert Toleranzwerte erneut.
+    // Validates the tolerance values again.
     ToleranceSpec::custom(
         config.tolerances.inductor_tol,
         config.tolerances.capacitor_tol,
@@ -489,7 +581,7 @@ pub fn run_monte_carlo(
         max_devs.push(max_abs_dev);
     }
 
-    // Deterministisches One-At-a-Time-Sensitivitätsranking bei ±tol.
+    // Deterministic one-at-a-time sensitivity ranking at ±tol.
     let mut sensitivity_ranking = Vec::with_capacity(comps.len());
     for c in &comps {
         set_component_by_label(&mut work, c.way, &c.label, c.nominal);
@@ -572,14 +664,14 @@ mod tests {
         assert!(!r_e6_a.sensitivity_ranking.is_empty());
         assert!(r_e6_a.sensitivity_ranking[0].max_response_dev_db > 0.1);
 
-        // Sortierungs-Invarianten über alle Frequenzpunkte.
+        // Ordering invariants across all frequency points.
         for i in 0..r_e6_a.freqs_hz.len() {
             assert!(r_e6_a.response_db.min[i] <= r_e6_a.response_db.p05[i]);
             assert!(r_e6_a.response_db.p05[i] <= r_e6_a.response_db.median[i]);
             assert!(r_e6_a.response_db.median[i] <= r_e6_a.response_db.p95[i]);
             assert!(r_e6_a.response_db.p95[i] <= r_e6_a.response_db.max[i]);
         }
-        // Ranking ist absteigend sortiert.
+        // Ranking is sorted in descending order.
         for pair in r_e6_a.sensitivity_ranking.windows(2) {
             assert!(pair[0].max_response_dev_db >= pair[1].max_response_dev_db);
         }

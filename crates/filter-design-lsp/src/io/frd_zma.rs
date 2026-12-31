@@ -1,6 +1,19 @@
-//! Parser, Writer, logarithmische Interpolation und minimalphasige Phasenrekonstruktion
-//! für `.frd`- (SPL + Phase) und `.zma`-Messdateien (Impedanz + Phase), kompatibel zu
-//! REW, ARTA und VituixCAD.
+//! Parser, writer, logarithmic interpolation and minimum-phase reconstruction
+//! for `.frd` (SPL + phase) and `.zma` (impedance + phase) measurement files, compatible with
+//! REW, ARTA and VituixCAD.
+//!
+//! * [`FrdCurve`]: acoustic frequency response (frequency, SPL in dB, phase in degrees).
+//! * [`ZmaCurve`]: complex impedance (frequency, $|Z|$ in $\Omega$, phase in degrees).
+//! * [`reconstruct_minimum_phase_deg`]: Bode / Hilbert minimum-phase reconstruction.
+//!
+//! ```
+//! use filter_design_lsp::FrdCurve;
+//!
+//! let frd = FrdCurve::parse_str("* f spl phase\n100 80 0\n1000 90 -30\n")?;
+//! assert_eq!(frd.len(), 2);
+//! assert!((frd.spl_db_at_hz(316.227766) - 85.0).abs() < 1e-3);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use core::f64::consts::{LN_10, PI};
 use core::fmt;
@@ -13,44 +26,69 @@ use num_complex::Complex64;
 
 use crate::error::{LspError, LspResult};
 
-/// Gemessene komplexe Impedanz bei einer einzelnen Frequenz.
+/// Measured complex impedance at a single frequency.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImpedanceMeasurement {
-    /// Messfrequenz in $\text{Hz}$ ($> 0$).
+    /// Measurement frequency in $\text{Hz}$ ($> 0$).
     pub freq_hz: f64,
-    /// Komplexe Impedanz in $\Omega$.
+    /// Complex impedance in $\Omega$.
     pub z: Complex64,
 }
 
-/// Einzelner Stützpunkt einer `.frd`-Frequenzgangkurve (Schalldruckpegel + Phase).
+/// Single data point of an `.frd` frequency response curve (sound pressure level + phase).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrdPoint {
-    /// Messfrequenz in $\text{Hz}$ ($> 0$).
+    /// Measurement frequency in $\text{Hz}$ ($> 0$).
     pub freq_hz: f64,
-    /// Schalldruckpegel in $\text{dB SPL}$.
+    /// Sound pressure level in $\text{dB SPL}$.
     pub spl_db: f64,
-    /// Phase in Grad ($^\circ$).
+    /// Phase in degrees ($^\circ$).
     pub phase_deg: f64,
 }
 
-/// Einzelner Stützpunkt einer `.zma`-Impedanzkurve (Betrag + Phase).
+/// Single data point of a `.zma` impedance curve (magnitude + phase).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ZmaPoint {
-    /// Messfrequenz in $\text{Hz}$ ($> 0$).
+    /// Measurement frequency in $\text{Hz}$ ($> 0$).
     pub freq_hz: f64,
-    /// Impedanzbetrag $|Z|$ in $\Omega$ ($> 0$).
+    /// Impedance magnitude $|Z|$ in $\Omega$ ($> 0$).
     pub z_mag_ohm: f64,
-    /// Impedanzphase $\angle Z$ in Grad ($^\circ$).
+    /// Impedance phase $\angle Z$ in degrees ($^\circ$).
     pub phase_deg: f64,
 }
 
-/// Rekonstruiert den minimalphasigen Phasengang in Grad ($^\circ$) aus einem gegebenen
-/// Betragsfrequenzgang `mag_db` auf streng steigenden Frequenzen `freqs_hz`.
+/// Reconstructs the minimum-phase response in degrees ($^\circ$) from a given magnitude
+/// response `mag_db` on strictly increasing frequencies `freqs_hz`.
 ///
-/// Verwendet Bodes nichtsinguläres kontinuierliches Log-Frequenz-Hilbert-Integral
+/// Uses Bode's non-singular continuous log-frequency Hilbert integral
 /// $$\phi(u_0) = \frac{1}{\pi} \int_{-\infty}^{\infty} \frac{L(u) - L(u_0)}{\sinh(u - u_0)}\,du$$
-/// mit $u = \ln f$, $L(u) = \text{mag\_db} \cdot \frac{\ln 10}{20}$ und linearer
-/// Steigungs-Extrapolation außerhalb des Messbereichs.
+/// with $u = \ln f$, $L(u) = \text{mag\_db} \cdot \frac{\ln 10}{20}$ and linear
+/// slope extrapolation outside the measured range.
+///
+/// # Arguments
+/// * `freqs_hz` – strictly increasing frequencies in Hz (`> 0`).
+/// * `mag_db` – magnitude in dB at those frequencies (same length).
+///
+/// # Returns
+/// The minimum-phase angle in degrees for every input frequency.
+///
+/// # Errors
+/// An error if the slices differ in length, are too short, or the grid is not valid.
+///
+/// # Examples
+/// ```
+/// use filter_design_lsp::reconstruct_minimum_phase_deg;
+///
+/// // A flat magnitude response has zero minimum phase.
+/// let freqs: Vec<f64> = (0..20).map(|i| 100.0 * 1.3_f64.powi(i)).collect();
+/// let mag_db = vec![80.0; freqs.len()];
+/// let phase = reconstruct_minimum_phase_deg(&freqs, &mag_db)?;
+/// assert_eq!(phase.len(), freqs.len());
+/// assert!(phase.iter().all(|p| p.abs() < 1e-6));
+/// // Mismatched lengths are rejected.
+/// assert!(reconstruct_minimum_phase_deg(&freqs, &mag_db[..5]).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn reconstruct_minimum_phase_deg(freqs_hz: &[f64], mag_db: &[f64]) -> LspResult<Vec<f64>> {
     if freqs_hz.len() != mag_db.len() {
         return Err(FilterError::BufferLengthMismatch {
@@ -163,7 +201,7 @@ pub fn reconstruct_minimum_phase_deg(freqs_hz: &[f64], mag_db: &[f64]) -> LspRes
     Ok(phases_deg)
 }
 
-/// Ergebnis des gemeinsamen 2-/3-Spalten-Parsers für `.frd`- und `.zma`-Dateien.
+/// Result of the shared 2-/3-column parser for `.frd` and `.zma` files.
 struct ParsedCurveData {
     freqs_hz: Vec<f64>,
     mags: Vec<f64>,
@@ -199,7 +237,7 @@ fn parse_measurement_text(input: &str, positive_mag: bool) -> LspResult<ParsedCu
 
         let Ok(freq_hz) = tokens[0].parse::<f64>() else {
             if raw.is_empty() {
-                // Textuelle Kopfzeile vor den eigentlichen Messwerten überspringen.
+                // Skip the textual header line before the actual measurement values.
                 continue;
             }
             return Err(LspError::MeasurementParseError {
@@ -361,10 +399,20 @@ fn interpolate_log(ln_freqs: &[f64], values: &[f64], freq_hz: f64) -> f64 {
     values[i0] + frac * (values[i1] - values[i0])
 }
 
-/// Gemessene oder simulierte akustische Frequenzgangkurve (`.frd`: Frequenz, SPL in dB, Phase in Grad).
+/// Measured or simulated acoustic frequency response curve (`.frd`: frequency, SPL in dB,
+/// phase in degrees).
 ///
-/// Speichert zusätzlich die entfaltete Phase (`unwrapped_phase_deg`), damit die logarithmische
-/// Interpolation über `±180°`-Phasensprünge hinweg stetig bleibt.
+/// Additionally stores the unwrapped phase (`unwrapped_phase_deg`) so that logarithmic
+/// interpolation stays continuous across `±180°` phase jumps.
+///
+/// # Examples
+/// ```
+/// use filter_design_lsp::FrdCurve;
+///
+/// let frd = FrdCurve::new(vec![100.0, 10_000.0], vec![80.0, 90.0], None)?;
+/// assert!((frd.spl_db_at_hz(1000.0) - 85.0).abs() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrdCurve {
     freqs_hz: Vec<f64>,
@@ -376,10 +424,31 @@ pub struct FrdCurve {
 }
 
 impl FrdCurve {
-    /// Erzeugt eine validierte `.frd`-Kurve aus parallelen Vektoren.
+    /// Creates a validated `.frd` curve from parallel vectors.
     ///
-    /// Bei `phase_deg = None` wird `has_measured_phase = false` gesetzt und die Phase mit `0°`
-    /// vorbelegt (zur anschließenden Rekonstruktion über [`Self::with_minimum_phase`]).
+    /// If `phase_deg` is `None`, `has_measured_phase` is set to `false` and the phase is
+    /// initialised with `0°` (for subsequent reconstruction via [`Self::with_minimum_phase`]).
+    /// Points are sorted by frequency and duplicate frequencies are averaged.
+    ///
+    /// # Arguments
+    /// * `freqs_hz` – frequencies in Hz (finite, `> 0`).
+    /// * `spl_db` – levels in dB SPL (same length).
+    /// * `phase_deg` – optional phase in degrees (same length).
+    ///
+    /// # Errors
+    /// An error for mismatched lengths, non-finite or non-positive values, or fewer than two
+    /// distinct frequencies.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let frd = FrdCurve::new(vec![1000.0, 100.0], vec![90.0, 80.0], None)?;
+    /// assert_eq!(frd.freqs_hz(), &[100.0, 1000.0]); // sorted
+    /// assert!(!frd.has_measured_phase());
+    /// assert!(FrdCurve::new(vec![100.0, 200.0], vec![80.0], None).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn new(
         freqs_hz: Vec<f64>,
         spl_db: Vec<f64>,
@@ -443,7 +512,24 @@ impl FrdCurve {
         })
     }
 
-    /// Erzeugt eine `.frd`-Kurve aus einer Liste von [`FrdPoint`]-Stützstellen.
+    /// Creates an `.frd` curve from a list of [`FrdPoint`] data points.
+    ///
+    /// # Errors
+    /// Same as [`FrdCurve::new`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::{FrdCurve, FrdPoint};
+    ///
+    /// let pts = [
+    ///     FrdPoint { freq_hz: 100.0, spl_db: 80.0, phase_deg: 0.0 },
+    ///     FrdPoint { freq_hz: 1000.0, spl_db: 90.0, phase_deg: -45.0 },
+    /// ];
+    /// let frd = FrdCurve::from_points(&pts)?;
+    /// assert_eq!(frd.len(), 2);
+    /// assert!(frd.has_measured_phase());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn from_points(points: &[FrdPoint]) -> LspResult<Self> {
         let mut freqs = Vec::with_capacity(points.len());
         let mut spl = Vec::with_capacity(points.len());
@@ -456,7 +542,27 @@ impl FrdCurve {
         Self::new(freqs, spl, Some(phase))
     }
 
-    /// Parst einen `.frd`-Text (REW / ARTA / VituixCAD, 2 oder 3+ Spalten).
+    /// Parses `.frd` text (REW / ARTA / VituixCAD, 2 or 3+ columns).
+    ///
+    /// Lines starting with `*`, `#`, `;`, `!` or `//` are comments; a non-numeric header before the
+    /// data is skipped. Columns may be separated by whitespace, commas or semicolons.
+    ///
+    /// # Arguments
+    /// * `input` – the file contents.
+    ///
+    /// # Errors
+    /// [`LspError::MeasurementParseError`] for malformed rows, otherwise errors as in [`FrdCurve::new`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let frd = FrdCurve::parse_str("* Freq SPL Phase\n100 80 0\n1000 90 -30\n")?;
+    /// assert_eq!(frd.len(), 2);
+    /// assert!(frd.has_measured_phase());
+    /// assert!(FrdCurve::parse_str("100 80\n1000 abc\n").is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn parse_str(input: &str) -> LspResult<Self> {
         let parsed = parse_measurement_text(input, false)?;
         let (ln_freqs, unwrapped_phase_deg) =
@@ -471,8 +577,20 @@ impl FrdCurve {
         })
     }
 
-    /// Parst einen `.frd`-Text und rekonstruiert die Minimalphase, falls keine Phasenspalte
-    /// vorhanden ist.
+    /// Parses `.frd` text and reconstructs the minimum phase if no phase column is present.
+    ///
+    /// # Errors
+    /// Same as [`FrdCurve::parse_str`] plus errors of [`FrdCurve::with_minimum_phase`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let frd = FrdCurve::parse_str_with_min_phase_fallback("100 80\n1000 80\n10000 80\n")?;
+    /// assert!(frd.has_measured_phase()); // reconstructed
+    /// assert!(frd.phase_deg().iter().all(|p| p.abs() < 1e-6));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn parse_str_with_min_phase_fallback(input: &str) -> LspResult<Self> {
         let curve = Self::parse_str(input)?;
         if curve.has_measured_phase {
@@ -482,18 +600,67 @@ impl FrdCurve {
         }
     }
 
-    /// Liest eine `.frd`-Datei vom Dateisystem ein.
+    /// Reads an `.frd` file from the file system.
+    ///
+    /// # Arguments
+    /// * `path` – path of the file.
+    ///
+    /// # Errors
+    /// [`LspError::IoError`] if the file cannot be read, otherwise as in [`FrdCurve::parse_str`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let path = std::env::temp_dir().join("fdl_doc_read.frd");
+    /// std::fs::write(&path, "100 80 0\n1000 90 -30\n")?;
+    /// let frd = FrdCurve::read_file(&path)?;
+    /// assert_eq!(frd.len(), 2);
+    /// # std::fs::remove_file(&path).ok();
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn read_file(path: impl AsRef<Path>) -> LspResult<Self> {
         let content = fs::read_to_string(path).map_err(|e| LspError::IoError(e.to_string()))?;
         Self::parse_str(&content)
     }
 
-    /// Schreibt diese `.frd`-Kurve im portablen 3-Spalten-Textformat in eine Datei.
+    /// Writes this `.frd` curve to a file in the portable 3-column text format.
+    ///
+    /// # Arguments
+    /// * `path` – destination path.
+    ///
+    /// # Errors
+    /// [`LspError::IoError`] if the file cannot be written.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let path = std::env::temp_dir().join("fdl_doc_write.frd");
+    /// let frd = FrdCurve::new(vec![100.0, 1000.0], vec![80.0, 90.0], Some(vec![0.0, -30.0]))?;
+    /// frd.write_file(&path)?;
+    /// assert_eq!(FrdCurve::read_file(&path)?, frd);
+    /// # std::fs::remove_file(&path).ok();
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn write_file(&self, path: impl AsRef<Path>) -> LspResult<()> {
         fs::write(path, self.to_frd_string()).map_err(|e| LspError::IoError(e.to_string()))
     }
 
-    /// Serialisiert diese Kurve in einen `.frd`-Text (kompatibel zu REW / ARTA / VituixCAD).
+    /// Serialises this curve to `.frd` text (compatible with REW / ARTA / VituixCAD).
+    ///
+    /// The output has a `*` comment header followed by tab-separated `freq spl phase` rows.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let frd = FrdCurve::new(vec![100.0, 1000.0], vec![80.0, 90.0], Some(vec![0.0, -30.0]))?;
+    /// let text = frd.to_frd_string();
+    /// assert!(text.starts_with("* Freq(Hz)"));
+    /// assert_eq!(FrdCurve::parse_str(&text)?, frd);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn to_frd_string(&self) -> String {
         let mut out = String::with_capacity(self.freqs_hz.len() * 42 + 64);
         out.push_str("* Freq(Hz)\tSPL(dB)\tPhase(deg)\n");
@@ -508,65 +675,181 @@ impl FrdCurve {
         out
     }
 
-    /// Anzahl der Stützstellen.
+    /// Number of data points.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let frd = FrdCurve::new(vec![100.0, 200.0, 300.0], vec![1.0, 2.0, 3.0], None)?;
+    /// assert_eq!(frd.len(), 3);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn len(&self) -> usize {
         self.freqs_hz.len()
     }
 
-    /// Gibt `true` zurück, wenn keine Stützstellen enthalten sind.
+    /// Returns `true` if the curve contains no data points (never the case for a validated curve).
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let frd = FrdCurve::new(vec![100.0, 200.0], vec![1.0, 2.0], None)?;
+    /// assert!(!frd.is_empty());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.freqs_hz.is_empty()
     }
 
-    /// Sortierte Frequenzen in $\text{Hz}$.
+    /// Sorted frequencies in $\text{Hz}$.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let frd = FrdCurve::new(vec![200.0, 100.0], vec![2.0, 1.0], None)?;
+    /// assert_eq!(frd.freqs_hz(), &[100.0, 200.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn freqs_hz(&self) -> &[f64] {
         &self.freqs_hz
     }
 
-    /// Schalldruckpegel in $\text{dB SPL}$.
+    /// Sound pressure levels in $\text{dB SPL}$ (ordered like [`Self::freqs_hz`]).
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let frd = FrdCurve::new(vec![100.0, 200.0], vec![80.0, 85.0], None)?;
+    /// assert_eq!(frd.spl_db(), &[80.0, 85.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn spl_db(&self) -> &[f64] {
         &self.spl_db
     }
 
-    /// Gespeicherte (ggf. gewrappte) Phasenwerte in Grad ($^\circ$).
+    /// Stored (possibly wrapped) phase values in degrees ($^\circ$).
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let frd = FrdCurve::new(vec![100.0, 200.0], vec![80.0, 85.0], Some(vec![10.0, 20.0]))?;
+    /// assert_eq!(frd.phase_deg(), &[10.0, 20.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn phase_deg(&self) -> &[f64] {
         &self.phase_deg
     }
 
-    /// Entfaltete Phasenwerte in Grad ($^\circ$).
+    /// Unwrapped phase values in degrees ($^\circ$), continuous across `±180°` jumps.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let frd = FrdCurve::new(
+    ///     vec![100.0, 200.0, 300.0],
+    ///     vec![0.0; 3],
+    ///     Some(vec![170.0, -170.0, -150.0]),
+    /// )?;
+    /// assert_eq!(frd.unwrapped_phase_deg(), &[170.0, 190.0, 210.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn unwrapped_phase_deg(&self) -> &[f64] {
         &self.unwrapped_phase_deg
     }
 
-    /// Gibt `true` zurück, wenn echte Phasenmesswerte vorlagen (bzw. rekonstruiert wurden).
+    /// Returns `true` if real phase measurements were present (or were reconstructed).
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let no_phase = FrdCurve::new(vec![100.0, 200.0], vec![1.0, 2.0], None)?;
+    /// assert!(!no_phase.has_measured_phase());
+    /// assert!(no_phase.with_minimum_phase()?.has_measured_phase());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn has_measured_phase(&self) -> bool {
         self.has_measured_phase
     }
 
-    /// Abgedeckter Frequenzbereich `(f_min_hz, f_max_hz)`.
+    /// Covered frequency range `(f_min_hz, f_max_hz)`.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let frd = FrdCurve::new(vec![20.0, 20_000.0], vec![1.0, 2.0], None)?;
+    /// assert_eq!(frd.freq_range_hz(), (20.0, 20_000.0));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn freq_range_hz(&self) -> (f64, f64) {
         (self.freqs_hz[0], self.freqs_hz[self.freqs_hz.len() - 1])
     }
 
-    /// Logarithmisch interpolierter Schalldruckpegel in $\text{dB SPL}$ (Randwerte geklemmt).
+    /// Logarithmically interpolated sound pressure level in $\text{dB SPL}$ (clamped at the edges).
+    ///
+    /// # Arguments
+    /// * `freq_hz` – query frequency in Hz.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let frd = FrdCurve::new(vec![100.0, 10_000.0], vec![80.0, 90.0], None)?;
+    /// assert!((frd.spl_db_at_hz(1000.0) - 85.0).abs() < 1e-9);
+    /// assert_eq!(frd.spl_db_at_hz(1.0), 80.0); // clamped
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn spl_db_at_hz(&self, freq_hz: f64) -> f64 {
         interpolate_log(&self.ln_freqs, &self.spl_db, freq_hz)
     }
 
-    /// Logarithmisch interpolierte, entfaltete Phase in Grad ($^\circ$, Randwerte geklemmt).
+    /// Logarithmically interpolated unwrapped phase in degrees ($^\circ$, clamped at the edges).
+    ///
+    /// # Arguments
+    /// * `freq_hz` – query frequency in Hz.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let frd = FrdCurve::new(vec![100.0, 10_000.0], vec![0.0, 0.0], Some(vec![0.0, -90.0]))?;
+    /// assert!((frd.phase_deg_at_hz(1000.0) + 45.0).abs() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn phase_deg_at_hz(&self, freq_hz: f64) -> f64 {
         interpolate_log(&self.ln_freqs, &self.unwrapped_phase_deg, freq_hz)
     }
 
-    /// Gibt `Some((spl_db, phase_deg))` zurück, sofern `freq_hz` innerhalb von `[f_min, f_max]` liegt.
+    /// Returns `Some((spl_db, phase_deg))` if `freq_hz` lies within `[f_min, f_max]`, else `None`.
+    ///
+    /// # Arguments
+    /// * `freq_hz` – query frequency in Hz.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let frd = FrdCurve::new(vec![100.0, 10_000.0], vec![80.0, 90.0], Some(vec![0.0, -90.0]))?;
+    /// let (spl, phase) = frd.try_eval_hz(1000.0).unwrap();
+    /// assert!((spl - 85.0).abs() < 1e-9 && (phase + 45.0).abs() < 1e-9);
+    /// assert!(frd.try_eval_hz(50.0).is_none());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn try_eval_hz(&self, freq_hz: f64) -> Option<(f64, f64)> {
         let (f_min, f_max) = self.freq_range_hz();
         if !freq_hz.is_finite() || freq_hz < f_min || freq_hz > f_max {
@@ -575,15 +858,45 @@ impl FrdCurve {
         Some((self.spl_db_at_hz(freq_hz), self.phase_deg_at_hz(freq_hz)))
     }
 
-    /// Komplexe Übertragungsfunktion relativ zu `ref_spl_db`:
+    /// Complex transfer function relative to `ref_spl_db`:
     /// $$H(f) = 10^{(\text{SPL}(f) - \text{SPL}_{\text{ref}})/20}\,e^{j\phi(f)}.$$
+    ///
+    /// # Arguments
+    /// * `freq_hz` – query frequency in Hz.
+    /// * `ref_spl_db` – reference level in dB SPL that corresponds to unity gain.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let frd = FrdCurve::new(vec![100.0, 1000.0], vec![86.0, 86.0], Some(vec![90.0, 90.0]))?;
+    /// let h = frd.response_at_hz(500.0, 80.0);
+    /// assert!((h.norm() - 10f64.powf(6.0 / 20.0)).abs() < 1e-9);
+    /// assert!((h.arg().to_degrees() - 90.0).abs() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn response_at_hz(&self, freq_hz: f64, ref_spl_db: f64) -> Complex64 {
         let mag = 10.0_f64.powf((self.spl_db_at_hz(freq_hz) - ref_spl_db) / 20.0);
         let phase_rad = self.phase_deg_at_hz(freq_hz).to_radians();
         Complex64::from_polar(mag, phase_rad)
     }
 
-    /// Gibt eine Kopie dieser Kurve mit minimalphasig rekonstruierter Phase zurück.
+    /// Returns a copy of this curve with a minimum-phase reconstructed phase response.
+    ///
+    /// # Errors
+    /// Errors of [`reconstruct_minimum_phase_deg`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let freqs: Vec<f64> = (0..20).map(|i| 100.0 * 1.3_f64.powi(i)).collect();
+    /// let flat = FrdCurve::new(freqs.clone(), vec![80.0; 20], None)?;
+    /// let mp = flat.with_minimum_phase()?;
+    /// assert!(mp.has_measured_phase());
+    /// assert!(mp.phase_deg().iter().all(|p| p.abs() < 1e-6));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn with_minimum_phase(&self) -> LspResult<Self> {
         let phase = reconstruct_minimum_phase_deg(&self.freqs_hz, &self.spl_db)?;
         let (ln_freqs, unwrapped_phase_deg) = build_unwrapped_and_ln(&self.freqs_hz, &phase);
@@ -597,7 +910,24 @@ impl FrdCurve {
         })
     }
 
-    /// Verschiebt den Schalldruckpegel um `delta_db`.
+    /// Shifts the sound pressure level by `delta_db`, returning a new curve.
+    ///
+    /// # Arguments
+    /// * `delta_db` – offset in dB (finite).
+    ///
+    /// # Errors
+    /// [`LspError::InvalidComponentValue`] if `delta_db` is not finite.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let frd = FrdCurve::new(vec![100.0, 200.0], vec![80.0, 85.0], None)?;
+    /// let louder = frd.with_spl_offset_db(3.0)?;
+    /// assert_eq!(louder.spl_db(), &[83.0, 88.0]);
+    /// assert!(frd.with_spl_offset_db(f64::NAN).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn with_spl_offset_db(&self, delta_db: f64) -> LspResult<Self> {
         if !delta_db.is_finite() {
             return Err(LspError::InvalidComponentValue {
@@ -615,7 +945,25 @@ impl FrdCurve {
         })
     }
 
-    /// Addiert eine reine Laufzeitverzögerung `delay_s` in Sekunden ($\Delta\phi = -360^\circ f \tau$).
+    /// Adds a pure time delay `delay_s` in seconds ($\Delta\phi = -360^\circ f \tau$),
+    /// returning a new curve.
+    ///
+    /// # Arguments
+    /// * `delay_s` – delay in seconds (finite; negative values advance the signal).
+    ///
+    /// # Errors
+    /// [`LspError::InvalidComponentValue`] if `delay_s` is not finite.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::FrdCurve;
+    ///
+    /// let frd = FrdCurve::new(vec![100.0, 200.0], vec![80.0, 80.0], Some(vec![0.0, 0.0]))?;
+    /// let delayed = frd.with_delay_seconds(1e-3)?;
+    /// assert!((delayed.phase_deg()[0] + 36.0).abs() < 1e-9);
+    /// assert!((delayed.phase_deg()[1] + 72.0).abs() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn with_delay_seconds(&self, delay_s: f64) -> LspResult<Self> {
         if !delay_s.is_finite() {
             return Err(LspError::InvalidComponentValue {
@@ -655,9 +1003,20 @@ impl fmt::Display for FrdCurve {
     }
 }
 
-/// Gemessene oder simulierte komplexe Impedanzkurve (`.zma`: Frequenz, $|Z|$ in $\Omega$, Phase in Grad).
+/// Measured or simulated complex impedance curve (`.zma`: frequency, $|Z|$ in $\Omega$,
+/// phase in degrees).
 ///
-/// Interpoliert $\ln |Z|$ und die entfaltete Phase linear über $\ln f$.
+/// Interpolates $\ln |Z|$ and the unwrapped phase linearly over $\ln f$.
+///
+/// # Examples
+/// ```
+/// use filter_design_lsp::ZmaCurve;
+///
+/// let zma = ZmaCurve::new(vec![100.0, 10_000.0], vec![4.0, 16.0], Some(vec![0.0, 0.0]))?;
+/// // Log-log interpolation: the geometric mean of 4 and 16 is 8.
+/// assert!((zma.z_mag_ohm_at_hz(1000.0) - 8.0).abs() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct ZmaCurve {
     freqs_hz: Vec<f64>,
@@ -670,7 +1029,28 @@ pub struct ZmaCurve {
 }
 
 impl ZmaCurve {
-    /// Erzeugt eine validierte `.zma`-Kurve aus parallelen Vektoren.
+    /// Creates a validated `.zma` curve from parallel vectors.
+    ///
+    /// If `phase_deg` is `None`, `has_measured_phase` is `false` and the phase is initialised with
+    /// `0°`. Points are sorted by frequency and duplicate frequencies are averaged.
+    ///
+    /// # Arguments
+    /// * `freqs_hz` – frequencies in Hz (finite, `> 0`).
+    /// * `z_mag_ohm` – impedance magnitudes in $\Omega$ (finite, `> 0`).
+    /// * `phase_deg` – optional impedance phase in degrees.
+    ///
+    /// # Errors
+    /// An error for mismatched lengths, invalid values, or fewer than two distinct frequencies.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let zma = ZmaCurve::new(vec![20.0, 200.0], vec![6.0, 8.0], None)?;
+    /// assert_eq!(zma.len(), 2);
+    /// assert!(ZmaCurve::new(vec![20.0, 200.0], vec![6.0, -8.0], None).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn new(
         freqs_hz: Vec<f64>,
         z_mag_ohm: Vec<f64>,
@@ -736,7 +1116,23 @@ impl ZmaCurve {
         })
     }
 
-    /// Erzeugt eine `.zma`-Kurve aus einer Liste von [`ZmaPoint`]-Stützstellen.
+    /// Creates a `.zma` curve from a list of [`ZmaPoint`] data points.
+    ///
+    /// # Errors
+    /// Same as [`ZmaCurve::new`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::{ZmaCurve, ZmaPoint};
+    ///
+    /// let pts = [
+    ///     ZmaPoint { freq_hz: 20.0, z_mag_ohm: 6.0, phase_deg: 0.0 },
+    ///     ZmaPoint { freq_hz: 200.0, z_mag_ohm: 8.0, phase_deg: 20.0 },
+    /// ];
+    /// let zma = ZmaCurve::from_points(&pts)?;
+    /// assert_eq!(zma.z_mag_ohm(), &[6.0, 8.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn from_points(points: &[ZmaPoint]) -> LspResult<Self> {
         let mut freqs = Vec::with_capacity(points.len());
         let mut mags = Vec::with_capacity(points.len());
@@ -749,7 +1145,25 @@ impl ZmaCurve {
         Self::new(freqs, mags, Some(phases))
     }
 
-    /// Erzeugt eine `.zma`-Kurve aus komplexen [`ImpedanceMeasurement`]-Werten.
+    /// Creates a `.zma` curve from complex [`ImpedanceMeasurement`] values.
+    ///
+    /// # Errors
+    /// Same as [`ZmaCurve::new`] (e.g. for a zero impedance).
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::{ImpedanceMeasurement, ZmaCurve};
+    /// use num_complex::Complex64;
+    ///
+    /// let meas = [
+    ///     ImpedanceMeasurement { freq_hz: 100.0, z: Complex64::new(8.0, 0.0) },
+    ///     ImpedanceMeasurement { freq_hz: 1000.0, z: Complex64::new(0.0, 4.0) },
+    /// ];
+    /// let zma = ZmaCurve::from_measurements(&meas)?;
+    /// assert!((zma.z_mag_ohm()[1] - 4.0).abs() < 1e-12);
+    /// assert!((zma.phase_deg()[1] - 90.0).abs() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn from_measurements(meas: &[ImpedanceMeasurement]) -> LspResult<Self> {
         let mut freqs = Vec::with_capacity(meas.len());
         let mut mags = Vec::with_capacity(meas.len());
@@ -762,7 +1176,19 @@ impl ZmaCurve {
         Self::new(freqs, mags, Some(phases))
     }
 
-    /// Wandelt diese `.zma`-Kurve in komplexe [`ImpedanceMeasurement`]-Werte um.
+    /// Converts this `.zma` curve into complex [`ImpedanceMeasurement`] values.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let zma = ZmaCurve::new(vec![100.0, 1000.0], vec![8.0, 4.0], Some(vec![0.0, 90.0]))?;
+    /// let meas = zma.to_measurements();
+    /// assert_eq!(meas.len(), 2);
+    /// assert!((meas[0].z.re - 8.0).abs() < 1e-12);
+    /// assert!((meas[1].z.im - 4.0).abs() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn to_measurements(&self) -> Vec<ImpedanceMeasurement> {
         self.freqs_hz
             .iter()
@@ -775,7 +1201,26 @@ impl ZmaCurve {
             .collect()
     }
 
-    /// Parst einen `.zma`-Text (REW / ARTA / VituixCAD, 2 oder 3+ Spalten).
+    /// Parses `.zma` text (REW / ARTA / VituixCAD, 2 or 3+ columns).
+    ///
+    /// Comment lines (`*`, `#`, `;`, `!`, `//`) and a non-numeric header are skipped. Impedance
+    /// magnitudes must be positive.
+    ///
+    /// # Arguments
+    /// * `input` – the file contents.
+    ///
+    /// # Errors
+    /// [`LspError::MeasurementParseError`] for malformed rows, otherwise errors as in [`ZmaCurve::new`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let zma = ZmaCurve::parse_str("* Freq Z Phase\n20 6.0 0\n200 8.0 20\n")?;
+    /// assert_eq!(zma.len(), 2);
+    /// assert!(ZmaCurve::parse_str("20 0.0\n200 8.0\n").is_err()); // |Z| must be > 0
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn parse_str(input: &str) -> LspResult<Self> {
         let parsed = parse_measurement_text(input, true)?;
         let (ln_freqs, unwrapped_phase_deg) =
@@ -792,8 +1237,20 @@ impl ZmaCurve {
         })
     }
 
-    /// Parst einen `.zma`-Text und rekonstruiert die Minimalphase, falls keine Phasenspalte
-    /// vorhanden ist.
+    /// Parses `.zma` text and reconstructs the minimum phase if no phase column is present.
+    ///
+    /// # Errors
+    /// Same as [`ZmaCurve::parse_str`] plus errors of [`ZmaCurve::with_minimum_phase`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let zma = ZmaCurve::parse_str_with_min_phase_fallback("100 8\n1000 8\n10000 8\n")?;
+    /// assert!(zma.has_measured_phase());
+    /// assert!(zma.phase_deg().iter().all(|p| p.abs() < 1e-6));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn parse_str_with_min_phase_fallback(input: &str) -> LspResult<Self> {
         let curve = Self::parse_str(input)?;
         if curve.has_measured_phase {
@@ -803,18 +1260,64 @@ impl ZmaCurve {
         }
     }
 
-    /// Liest eine `.zma`-Datei vom Dateisystem ein.
+    /// Reads a `.zma` file from the file system.
+    ///
+    /// # Arguments
+    /// * `path` – path of the file.
+    ///
+    /// # Errors
+    /// [`LspError::IoError`] if the file cannot be read, otherwise as in [`ZmaCurve::parse_str`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let path = std::env::temp_dir().join("fdl_doc_read.zma");
+    /// std::fs::write(&path, "20 6.0 0\n200 8.0 20\n")?;
+    /// assert_eq!(ZmaCurve::read_file(&path)?.len(), 2);
+    /// # std::fs::remove_file(&path).ok();
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn read_file(path: impl AsRef<Path>) -> LspResult<Self> {
         let content = fs::read_to_string(path).map_err(|e| LspError::IoError(e.to_string()))?;
         Self::parse_str(&content)
     }
 
-    /// Schreibt diese `.zma`-Kurve im portablen 3-Spalten-Textformat in eine Datei.
+    /// Writes this `.zma` curve to a file in the portable 3-column text format.
+    ///
+    /// # Arguments
+    /// * `path` – destination path.
+    ///
+    /// # Errors
+    /// [`LspError::IoError`] if the file cannot be written.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let path = std::env::temp_dir().join("fdl_doc_write.zma");
+    /// let zma = ZmaCurve::new(vec![20.0, 200.0], vec![6.0, 8.0], Some(vec![0.0, 20.0]))?;
+    /// zma.write_file(&path)?;
+    /// assert_eq!(ZmaCurve::read_file(&path)?, zma);
+    /// # std::fs::remove_file(&path).ok();
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn write_file(&self, path: impl AsRef<Path>) -> LspResult<()> {
         fs::write(path, self.to_zma_string()).map_err(|e| LspError::IoError(e.to_string()))
     }
 
-    /// Serialisiert diese Kurve in einen `.zma`-Text (kompatibel zu REW / ARTA / VituixCAD).
+    /// Serialises this curve to `.zma` text (compatible with REW / ARTA / VituixCAD).
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let zma = ZmaCurve::new(vec![20.0, 200.0], vec![6.0, 8.0], Some(vec![0.0, 20.0]))?;
+    /// let text = zma.to_zma_string();
+    /// assert!(text.starts_with("* Freq(Hz)"));
+    /// assert_eq!(ZmaCurve::parse_str(&text)?, zma);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn to_zma_string(&self) -> String {
         let mut out = String::with_capacity(self.freqs_hz.len() * 42 + 64);
         out.push_str("* Freq(Hz)\tImpedance(Ohm)\tPhase(deg)\n");
@@ -829,65 +1332,181 @@ impl ZmaCurve {
         out
     }
 
-    /// Anzahl der Stützstellen.
+    /// Number of data points.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let zma = ZmaCurve::new(vec![20.0, 200.0, 2000.0], vec![6.0, 8.0, 10.0], None)?;
+    /// assert_eq!(zma.len(), 3);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn len(&self) -> usize {
         self.freqs_hz.len()
     }
 
-    /// Gibt `true` zurück, wenn keine Stützstellen enthalten sind.
+    /// Returns `true` if the curve contains no data points (never the case for a validated curve).
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let zma = ZmaCurve::new(vec![20.0, 200.0], vec![6.0, 8.0], None)?;
+    /// assert!(!zma.is_empty());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.freqs_hz.is_empty()
     }
 
-    /// Sortierte Frequenzen in $\text{Hz}$.
+    /// Sorted frequencies in $\text{Hz}$.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let zma = ZmaCurve::new(vec![200.0, 20.0], vec![8.0, 6.0], None)?;
+    /// assert_eq!(zma.freqs_hz(), &[20.0, 200.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn freqs_hz(&self) -> &[f64] {
         &self.freqs_hz
     }
 
-    /// Impedanzbeträge $|Z|$ in $\Omega$.
+    /// Impedance magnitudes $|Z|$ in $\Omega$.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let zma = ZmaCurve::new(vec![20.0, 200.0], vec![6.0, 8.0], None)?;
+    /// assert_eq!(zma.z_mag_ohm(), &[6.0, 8.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn z_mag_ohm(&self) -> &[f64] {
         &self.z_mag_ohm
     }
 
-    /// Gespeicherte Phasenwerte in Grad ($^\circ$).
+    /// Stored phase values in degrees ($^\circ$).
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let zma = ZmaCurve::new(vec![20.0, 200.0], vec![6.0, 8.0], Some(vec![5.0, 15.0]))?;
+    /// assert_eq!(zma.phase_deg(), &[5.0, 15.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn phase_deg(&self) -> &[f64] {
         &self.phase_deg
     }
 
-    /// Entfaltete Phasenwerte in Grad ($^\circ$).
+    /// Unwrapped phase values in degrees ($^\circ$).
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let zma = ZmaCurve::new(
+    ///     vec![100.0, 200.0, 300.0],
+    ///     vec![8.0; 3],
+    ///     Some(vec![170.0, -170.0, -150.0]),
+    /// )?;
+    /// assert_eq!(zma.unwrapped_phase_deg(), &[170.0, 190.0, 210.0]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn unwrapped_phase_deg(&self) -> &[f64] {
         &self.unwrapped_phase_deg
     }
 
-    /// Gibt `true` zurück, wenn echte Phasenmesswerte vorlagen (bzw. rekonstruiert wurden).
+    /// Returns `true` if real phase measurements were present (or were reconstructed).
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let zma = ZmaCurve::new(vec![20.0, 200.0], vec![6.0, 8.0], None)?;
+    /// assert!(!zma.has_measured_phase());
+    /// assert!(zma.with_minimum_phase()?.has_measured_phase());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn has_measured_phase(&self) -> bool {
         self.has_measured_phase
     }
 
-    /// Abgedeckter Frequenzbereich `(f_min_hz, f_max_hz)`.
+    /// Covered frequency range `(f_min_hz, f_max_hz)`.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let zma = ZmaCurve::new(vec![20.0, 20_000.0], vec![6.0, 20.0], None)?;
+    /// assert_eq!(zma.freq_range_hz(), (20.0, 20_000.0));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[inline]
     pub fn freq_range_hz(&self) -> (f64, f64) {
         (self.freqs_hz[0], self.freqs_hz[self.freqs_hz.len() - 1])
     }
 
-    /// Log-log-interpolierter Impedanzbetrag $|Z|$ in $\Omega$ (Randwerte geklemmt).
+    /// Log-log interpolated impedance magnitude $|Z|$ in $\Omega$ (clamped at the edges).
+    ///
+    /// # Arguments
+    /// * `freq_hz` – query frequency in Hz.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let zma = ZmaCurve::new(vec![100.0, 10_000.0], vec![4.0, 16.0], None)?;
+    /// assert!((zma.z_mag_ohm_at_hz(1000.0) - 8.0).abs() < 1e-9);
+    /// assert_eq!(zma.z_mag_ohm_at_hz(1.0), 4.0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn z_mag_ohm_at_hz(&self, freq_hz: f64) -> f64 {
         interpolate_log(&self.ln_freqs, &self.ln_z_mag, freq_hz).exp()
     }
 
-    /// Logarithmisch interpolierte, entfaltete Phase in Grad ($^\circ$, Randwerte geklemmt).
+    /// Logarithmically interpolated unwrapped phase in degrees ($^\circ$, clamped at the edges).
+    ///
+    /// # Arguments
+    /// * `freq_hz` – query frequency in Hz.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let zma = ZmaCurve::new(vec![100.0, 10_000.0], vec![8.0, 8.0], Some(vec![0.0, 60.0]))?;
+    /// assert!((zma.phase_deg_at_hz(1000.0) - 30.0).abs() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn phase_deg_at_hz(&self, freq_hz: f64) -> f64 {
         interpolate_log(&self.ln_freqs, &self.unwrapped_phase_deg, freq_hz)
     }
 
-    /// Gibt `Some((z_mag_ohm, phase_deg))` zurück, sofern `freq_hz` innerhalb von `[f_min, f_max]` liegt.
+    /// Returns `Some((z_mag_ohm, phase_deg))` if `freq_hz` lies within `[f_min, f_max]`, else `None`.
+    ///
+    /// # Arguments
+    /// * `freq_hz` – query frequency in Hz.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let zma = ZmaCurve::new(vec![100.0, 10_000.0], vec![4.0, 16.0], Some(vec![0.0, 60.0]))?;
+    /// let (mag, phase) = zma.try_eval_hz(1000.0).unwrap();
+    /// assert!((mag - 8.0).abs() < 1e-9 && (phase - 30.0).abs() < 1e-9);
+    /// assert!(zma.try_eval_hz(20_000.0).is_none());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn try_eval_hz(&self, freq_hz: f64) -> Option<(f64, f64)> {
         let (f_min, f_max) = self.freq_range_hz();
         if !freq_hz.is_finite() || freq_hz < f_min || freq_hz > f_max {
@@ -896,14 +1515,43 @@ impl ZmaCurve {
         Some((self.z_mag_ohm_at_hz(freq_hz), self.phase_deg_at_hz(freq_hz)))
     }
 
-    /// Komplexe Impedanz $Z(f) = |Z(f)|\,e^{j\phi(f)}$ in $\Omega$.
+    /// Complex impedance $Z(f) = |Z(f)|\,e^{j\phi(f)}$ in $\Omega$.
+    ///
+    /// # Arguments
+    /// * `freq_hz` – query frequency in Hz.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let zma = ZmaCurve::new(vec![100.0, 1000.0], vec![8.0, 8.0], Some(vec![90.0, 90.0]))?;
+    /// let z = zma.impedance_at_hz(300.0);
+    /// assert!(z.re.abs() < 1e-9);
+    /// assert!((z.im - 8.0).abs() < 1e-9);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn impedance_at_hz(&self, freq_hz: f64) -> Complex64 {
         let mag = self.z_mag_ohm_at_hz(freq_hz);
         let phase_rad = self.phase_deg_at_hz(freq_hz).to_radians();
         Complex64::from_polar(mag, phase_rad)
     }
 
-    /// Gibt eine Kopie dieser Impedanzkurve mit minimalphasig rekonstruierter Phase zurück.
+    /// Returns a copy of this impedance curve with a minimum-phase reconstructed phase.
+    ///
+    /// # Errors
+    /// Errors of [`reconstruct_minimum_phase_deg`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::ZmaCurve;
+    ///
+    /// let freqs: Vec<f64> = (0..20).map(|i| 100.0 * 1.3_f64.powi(i)).collect();
+    /// let flat = ZmaCurve::new(freqs, vec![8.0; 20], None)?;
+    /// let mp = flat.with_minimum_phase()?;
+    /// assert!(mp.has_measured_phase());
+    /// assert!(mp.phase_deg().iter().all(|p| p.abs() < 1e-6));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn with_minimum_phase(&self) -> LspResult<Self> {
         let mag_db: Vec<f64> = self.z_mag_ohm.iter().map(|&z| mag_to_db(z)).collect();
         let phase = reconstruct_minimum_phase_deg(&self.freqs_hz, &mag_db)?;
@@ -954,7 +1602,7 @@ Freq(Hz) SPL(dB) Phase(deg)\n\
         let frd = FrdCurve::parse_str(frd_text).unwrap();
         assert_eq!(frd.len(), 3);
         assert!(frd.has_measured_phase());
-        // Stetige Interpolation über die ±180°-Grenze: bei sqrt(20*40) ≈ 28.284 Hz liegt -180°.
+        // Continuous interpolation across the ±180° boundary: at sqrt(20*40) ≈ 28.284 Hz the phase is -180°.
         let mid_f = (20.0_f64 * 40.0).sqrt();
         let mid_ph = frd.phase_deg_at_hz(mid_f);
         assert!(
@@ -968,7 +1616,7 @@ Freq(Hz) SPL(dB) Phase(deg)\n\
         assert_eq!(frd_rt.len(), frd.len());
         assert!((frd_rt.spl_db_at_hz(mid_f) - 83.75).abs() < 1e-5);
 
-        // 2-Spalten-.zma mit Minimalphasen-Fallback.
+        // Two-column .zma with minimum-phase fallback.
         let zma_2col = "// ARTA Magnitude only\n100.0 6.5\n1000.0 8.2\n10000.0 18.0\n";
         let zma_no_ph = ZmaCurve::parse_str(zma_2col).unwrap();
         assert!(!zma_no_ph.has_measured_phase());
@@ -988,7 +1636,7 @@ Freq(Hz) SPL(dB) Phase(deg)\n\
         assert_eq!(frd_file.len(), 3);
         assert_eq!(zma_file.len(), 3);
 
-        // Fehlerfälle: inkonsistente Spaltenanzahl und ungültige Zeile nach Datenbeginn.
+        // Error cases: inconsistent column count and invalid line after the start of the data.
         assert!(matches!(
             FrdCurve::parse_str("100 85 0\n200 86\n"),
             Err(LspError::MeasurementParseError { line: 2, .. })
@@ -1005,7 +1653,7 @@ Freq(Hz) SPL(dB) Phase(deg)\n\
 
     #[test]
     fn minimum_phase_reconstruction_matches_butterworth_and_driver() {
-        // 1) Analytischer Butterworth-Tiefpass 2. Ordnung bei 1 kHz.
+        // 1) Analytical 2nd-order Butterworth low-pass at 1 kHz.
         let zpk = design_analog_zpk(
             FilterFamily::Butterworth,
             2,
@@ -1034,7 +1682,7 @@ Freq(Hz) SPL(dB) Phase(deg)\n\
         );
 
         // 2) Analytische Lautsprecher-Treiberimpedanz (minimalphasige passive Zweipolfunktion).
-        // Start bei 1 Hz (weit unterhalb f_s = 42 Hz), damit die asymptotische Tiefton-Steigung ≈ 0 ist.
+        // Start at 1 Hz (far below f_s = 42 Hz) so that the asymptotic low-frequency slope is ≈ 0.
         let res = DriverResonance::from_thiele_small(6.2, 42.0, 4.0, 0.42).unwrap();
         let drv = SpeakerDriverLoad::new(6.2, 0.9e-3, Some(res)).unwrap();
         let z_freqs = log_freq_grid(1.0, 200_000.0, 400).unwrap();

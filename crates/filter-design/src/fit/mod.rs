@@ -1,13 +1,14 @@
-//! Digitale Optimierung und Extremwertsuche auf Basis von [`chifit`] (Feature `fitting`).
+//! Numerical optimisation and extremum search built on [`chifit`] (cargo feature `fitting`).
 //!
-//! * [`extrema`]: Exakte 1D-Extremwertsuche (Gitter + Brent) in $\ln f$ für beliebige Frequenzkurven.
-//! * [`eq_fit`]: Parametrisches digitales Biquad-EQ-Fitting (beliebige Bandanzahl, gemischte
-//!   Topologien aus `GlobalGain`, `LowShelf`, `Peaking` und `HighShelf`, Box-Constraints).
+//! * [`extrema`]: exact 1D extremum search (coarse grid + Brent refinement) in $\ln f$ for
+//!   arbitrary frequency curves.
+//! * [`eq_fit`]: parametric digital biquad EQ fitting (arbitrary number of bands, mixed
+//!   topologies of `GlobalGain`, `LowShelf`, `Peaking` and `HighShelf` sections, box constraints).
 //!
-//! LC- und Lautsprecher-spezifische Optimierung (Treiber-Impedanzfit, Zobel-Tuning und
-//! 3-Wege-Weichen-Nachoptimierung) befindet sich im Begleit-Crate `filter_design_lsp`.
+//! LC- and loudspeaker-specific optimisation (driver impedance fit, Zobel tuning and
+//! three-way crossover post-optimisation) lives in the companion crate `filter_design_lsp`.
 //!
-//! # Beispiel (1D-Extremwertsuche mit Brent-Verfeinerung)
+//! # Example (1D extremum search with Brent refinement)
 //!
 //! ```rust
 //! use filter_design::find_min_over_freq;
@@ -20,8 +21,8 @@
 //! # }
 //! ```
 
-/// Routet eine zur Laufzeit bekannte Parameteranzahl `n` ($1 \le n \le 16$) auf
-/// [`run_weighted_lm`] mit stack-allokiertem `SVector<f64, N>`.
+/// Dispatches a run-time parameter count `n` ($1 \le n \le 16$) to
+/// [`run_weighted_lm`] with a stack-allocated `SVector<f64, N>`.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! dispatch_weighted_lm {
@@ -68,38 +69,98 @@ pub use extrema::{
     Extremum, ResponseRipple, find_max_over_freq, find_min_over_freq, find_ripple_over_freq,
 };
 
-/// Dynamisches (von `const N` entkoppeltes) Ergebnis eines gewichteten Levenberg-Marquardt-Fits.
+/// Dynamic result of a weighted Levenberg–Marquardt fit, decoupled from the compile-time `const N`.
 #[doc(hidden)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct FitOutcome {
-    /// Optimierte Parameter (im Parameterraum des Modells, z. B. $\theta = \ln x$).
+    /// Optimised parameters (in the model's parameter space, e.g. $\theta = \ln x$).
     pub params: Vec<f64>,
-    /// $1\sigma$-Standardfehler der Parameter (falls die Statistik berechenbar war).
+    /// $1\sigma$ standard errors of the parameters (if the statistics could be computed).
     pub std_errors: Option<Vec<f64>>,
-    /// Kovarianzmatrix (zeilen-/spaltenweise, $N \times N$, symmetrisch).
+    /// Covariance matrix (flattened, $N \times N$, symmetric).
     pub covariance: Option<Vec<f64>>,
-    /// Reduziertes $\chi^2_\nu$ (falls berechenbar).
+    /// Reduced $\chi^2_\nu$ (if computable).
     pub reduced_chi_squared: Option<f64>,
-    /// Freiheitsgrade $N_{\text{data}} - N_{\text{params}}$.
+    /// Degrees of freedom $N_{\text{data}} - N_{\text{params}}$.
     pub dof: usize,
-    /// `true`, falls der Solver ein reguläres Konvergenzkriterium erreicht hat.
+    /// `true` if the solver met a regular convergence criterion.
     pub converged: bool,
-    /// Anzahl der Modellauswertungen des Solvers.
+    /// Number of model evaluations performed by the solver.
     pub evaluations: usize,
 }
 
-/// Trait für gewichtete Levenberg-Marquardt-Modelle mit dynamischer Parameteranzahl
-/// (hebt das `const N <= 16`-Limit von [`dispatch_weighted_lm!`] auf).
+/// Trait for weighted Levenberg–Marquardt models with a run-time parameter count
+/// (lifts the `const N <= 16` limit of [`dispatch_weighted_lm!`]).
+///
+/// # Example
+///
+/// ```rust
+/// use filter_design::fit::DynamicFitModel;
+///
+/// struct Line;
+/// impl DynamicFitModel<f64> for Line {
+///     fn num_params(&self) -> usize { 2 }
+///     fn eval(&self, x: &f64, p: &[f64]) -> f64 { p[0] * x + p[1] }
+/// }
+///
+/// assert_eq!(Line.num_params(), 2);
+/// assert_eq!(Line.eval(&2.0, &[3.0, 1.0]), 7.0);
+/// ```
 pub trait DynamicFitModel<X = f64> {
-    /// Anzahl der freien Modellparameter.
+    /// Number of free model parameters.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # use filter_design::fit::DynamicFitModel;
+    /// # struct Line;
+    /// # impl DynamicFitModel<f64> for Line {
+    /// #     fn num_params(&self) -> usize { 2 }
+    /// #     fn eval(&self, x: &f64, p: &[f64]) -> f64 { p[0] * x + p[1] }
+    /// # }
+    /// assert_eq!(Line.num_params(), 2);
+    /// ```
     fn num_params(&self) -> usize;
 
-    /// Wertet das Modell $f(x, p)$ für den Datenpunkt `x` aus.
+    /// Evaluates the model $f(x, p)$ at the data point `x`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # use filter_design::fit::DynamicFitModel;
+    /// # struct Line;
+    /// # impl DynamicFitModel<f64> for Line {
+    /// #     fn num_params(&self) -> usize { 2 }
+    /// #     fn eval(&self, x: &f64, p: &[f64]) -> f64 { p[0] * x + p[1] }
+    /// # }
+    /// assert_eq!(Line.eval(&1.0, &[2.0, 0.5]), 2.5);
+    /// ```
     fn eval(&self, x: &X, params: &[f64]) -> f64;
 
-    /// Berechnet eine ungewichtete Zeile der Jacobi-Matrix in `out_row` (`len == num_params()`).
+    /// Computes one unweighted row of the Jacobian into `out_row` (`len == num_params()`).
     ///
-    /// Die Default-Implementierung verwendet zentrale finite Differenzen mit adaptiver Schrittweite.
+    /// The default implementation uses central finite differences with an adaptive step size.
+    ///
+    /// # Returns
+    ///
+    /// `Some(())` on success; `None` if the slice lengths do not match
+    /// [`num_params`](Self::num_params) or a non-finite value occurred.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// # use filter_design::fit::DynamicFitModel;
+    /// # struct Line;
+    /// # impl DynamicFitModel<f64> for Line {
+    /// #     fn num_params(&self) -> usize { 2 }
+    /// #     fn eval(&self, x: &f64, p: &[f64]) -> f64 { p[0] * x + p[1] }
+    /// # }
+    /// let mut row = [0.0; 2];
+    /// assert!(Line.jacobian_row(&3.0, &[1.0, 1.0], &mut row).is_some());
+    /// assert!((row[0] - 3.0).abs() < 1e-6 && (row[1] - 1.0).abs() < 1e-6);
+    /// // Wrong output length is rejected.
+    /// assert!(Line.jacobian_row(&3.0, &[1.0, 1.0], &mut [0.0; 3]).is_none());
+    /// ```
     fn jacobian_row(&self, x: &X, params: &[f64], out_row: &mut [f64]) -> Option<()> {
         const H: f64 = 1e-6;
         let n = self.num_params();
@@ -189,7 +250,50 @@ where
     }
 }
 
-/// Führt einen gewichteten Levenberg-Marquardt-Fit mit beliebiger dynamischer Parameteranzahl aus.
+/// Runs a weighted Levenberg–Marquardt fit with an arbitrary run-time parameter count.
+///
+/// # Arguments
+///
+/// * `model` – model implementing [`DynamicFitModel`].
+/// * `x`, `y` – abscissae and measured values (equal length).
+/// * `sigma` – per-point standard deviations (finite, $> 0$), same length as `y`.
+/// * `init` – initial parameter vector (length `model.num_params()`).
+/// * `patience` – solver patience (evaluation budget factor).
+///
+/// # Returns
+///
+/// A [`FitOutcome`] with parameters and, when computable, uncertainty statistics.
+///
+/// # Errors
+///
+/// [`FilterError::OptimizationFailed`] for zero parameters, a wrong `init` length, non-finite
+/// data or a non-finite solution; [`FilterError::BufferLengthMismatch`] for inconsistent
+/// lengths; [`FilterError::InvalidParameter`] for an invalid `sigma`.
+///
+/// # Example
+///
+/// ```rust
+/// use filter_design::fit::{run_dynamic_weighted_lm, DynamicFitModel};
+///
+/// struct Line;
+/// impl DynamicFitModel<f64> for Line {
+///     fn num_params(&self) -> usize { 2 }
+///     fn eval(&self, x: &f64, p: &[f64]) -> f64 { p[0] * x + p[1] }
+/// }
+///
+/// # fn main() -> filter_design::FilterResult<()> {
+/// let x: Vec<f64> = (0..10).map(f64::from).collect();
+/// let y: Vec<f64> = x.iter().map(|v| 2.0 * v + 1.0).collect();
+/// let out = run_dynamic_weighted_lm(Line, x, y, vec![1.0; 10], &[1.0, 0.0], 100)?;
+/// assert!((out.params[0] - 2.0).abs() < 1e-6);
+/// assert!((out.params[1] - 1.0).abs() < 1e-6);
+/// assert_eq!(out.dof, 8);
+/// // Mismatched start vector is rejected.
+/// let bad = run_dynamic_weighted_lm(Line, vec![0.0], vec![0.0], vec![1.0], &[1.0], 10);
+/// assert!(bad.is_err());
+/// # Ok(())
+/// # }
+/// ```
 pub fn run_dynamic_weighted_lm<M, X>(
     model: M,
     x: Vec<X>,
@@ -299,13 +403,45 @@ where
     })
 }
 
-/// Wandelt beliebige `chifit`-Fehler in [`FilterError::OptimizationFailed`] um.
+/// Converts any `chifit` error into [`FilterError::OptimizationFailed`], prefixed with `context`.
+///
+/// # Example
+///
+/// ```rust
+/// let e = filter_design::fit::fit_err("setup", "boom");
+/// assert!(e.to_string().contains("boom"));
+/// ```
 #[doc(hidden)]
 pub fn fit_err<E: core::fmt::Display>(context: &str, err: E) -> FilterError {
     FilterError::OptimizationFailed(format!("{context}: {err}"))
 }
 
-/// Führt einen gewichteten Levenberg-Marquardt-Fit mit `N` Parametern aus.
+/// Runs a weighted Levenberg–Marquardt fit with `N` compile-time parameters.
+///
+/// # Errors
+///
+/// [`FilterError::OptimizationFailed`] if `init.len() != N`, the problem cannot be set up, or
+/// the solver returns non-finite parameters.
+///
+/// # Example
+///
+/// ```rust
+/// use filter_design::fit::run_weighted_lm;
+/// use chifit::FitModel;
+/// use chifit::nalgebra::SVector;
+///
+/// struct Scale;
+/// impl FitModel<f64, 1> for Scale {
+///     fn eval(&self, x: &f64, p: &SVector<f64, 1>) -> f64 { p[0] * x }
+/// }
+///
+/// let x = vec![1.0, 2.0, 3.0, 4.0];
+/// let y = vec![3.0, 6.0, 9.0, 12.0];
+/// let out = run_weighted_lm::<_, _, 1>(Scale, x, y, vec![1.0; 4], &[1.0], 100).unwrap();
+/// assert!((out.params[0] - 3.0).abs() < 1e-6);
+/// // Wrong start-vector length is an error.
+/// assert!(run_weighted_lm::<_, _, 1>(Scale, vec![1.0], vec![1.0], vec![1.0], &[1.0, 2.0], 10).is_err());
+/// ```
 #[doc(hidden)]
 pub fn run_weighted_lm<M, X, const N: usize>(
     model: M,

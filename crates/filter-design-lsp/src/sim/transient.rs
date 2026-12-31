@@ -1,10 +1,10 @@
-//! Zeitbereichs-Stromsimulation via hermitescher FFT-Faltung (Radix-2 & Bluestein Chirp-Z).
+//! Time-domain current simulation via Hermitian FFT convolution (radix-2 & Bluestein chirp-z).
 //!
-//! Transformiert beliebige abgetastete Eingangsspannungen $v_{\text{amp}}(t)$ in den
-//! Frequenzbereich, multipliziert sie exakt mit den komplexen Übertragungsfunktionen und
-//! Übertragungsadmittanzen aus dem AC-Netzwerk-Solver (inklusive frequenzabhängiger
-//! Spulengüte $Q_L(\omega)$ und Treiberimpedanz $Z_{\text{driver}}(j\omega)$) und
-//! transformiert alle gewünschten Kanal- und Bauteilströme in den Zeitbereich zurück.
+//! Transforms arbitrary sampled input voltages $v_{\text{amp}}(t)$ into the
+//! frequency domain, multiplies them exactly with the complex transfer functions and
+//! transfer admittances from the AC network solver (including frequency-dependent
+//! coil quality factor $Q_L(\omega)$ and driver impedance $Z_{\text{driver}}(j\omega)$) and
+//! transforms all requested channel and component currents back into the time domain.
 
 use core::f64::consts::{PI, TAU};
 use filter_design::FilterError;
@@ -18,17 +18,34 @@ use crate::sim::ac_branch::{
 };
 use crate::sim::crossover::MultiWayCrossover;
 
-/// Konfiguration der FFT-basierten Zeitbereichs-Simulation.
+/// Configuration of the FFT-based time-domain simulation (sample rate and zero padding).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TransientConfig {
-    /// Abtastrate $f_s$ in $\text{Hz}$ ($> 0$).
+    /// Sample rate `f_s` in hertz (`> 0`).
     pub sample_rate_hz: f64,
-    /// Anzahl angehängter Null-Samples zur Vermeidung zyklischer Wrap-Around-Artefakte.
+    /// Number of zero samples appended to avoid cyclic wrap-around of the filter ring-down.
     pub ringdown_pad_samples: usize,
 }
 
 impl TransientConfig {
-    /// Standard-Konfiguration mit `100 ms` Ausschwing-Padding.
+    /// Default configuration with `100 ms` of ring-down zero padding.
+    ///
+    /// # Arguments
+    /// * `sample_rate_hz` - Sample rate in hertz (finite, `> 0`).
+    ///
+    /// # Errors
+    /// Returns an error if the sample rate is not finite or not positive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::TransientConfig;
+    /// let cfg = TransientConfig::new(48_000.0)?;
+    /// assert_eq!(cfg.sample_rate_hz, 48_000.0);
+    /// assert_eq!(cfg.ringdown_pad_samples, 4_800);
+    /// assert!(TransientConfig::new(0.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn new(sample_rate_hz: f64) -> LspResult<Self> {
         validate_sample_rate(sample_rate_hz)?;
         Ok(Self {
@@ -37,7 +54,24 @@ impl TransientConfig {
         })
     }
 
-    /// Periodische Konfiguration ohne Null-Padding (exakt für stationäre ganzperiodische Signale).
+    /// Periodic configuration without zero padding (exact for steady-state signals that contain
+    /// a whole number of periods).
+    ///
+    /// # Arguments
+    /// * `sample_rate_hz` - Sample rate in hertz (finite, `> 0`).
+    ///
+    /// # Errors
+    /// Returns an error if the sample rate is not finite or not positive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::TransientConfig;
+    /// let cfg = TransientConfig::periodic(48_000.0)?;
+    /// assert_eq!(cfg.ringdown_pad_samples, 0);
+    /// assert!(TransientConfig::periodic(f64::NAN).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn periodic(sample_rate_hz: f64) -> LspResult<Self> {
         validate_sample_rate(sample_rate_hz)?;
         Ok(Self {
@@ -46,34 +80,71 @@ impl TransientConfig {
         })
     }
 
-    /// Überschreibt die Anzahl der Ausschwing-Padding-Samples.
+    /// Overrides the number of ring-down padding samples (builder style).
+    ///
+    /// # Arguments
+    /// * `pad_samples` - Number of zero samples appended to the input signal.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::TransientConfig;
+    /// let cfg = TransientConfig::new(48_000.0)?.with_ringdown_pad(256);
+    /// assert_eq!(cfg.ringdown_pad_samples, 256);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn with_ringdown_pad(mut self, pad_samples: usize) -> Self {
         self.ringdown_pad_samples = pad_samples;
         self
     }
 }
 
-/// Zeitbereichs-Ergebnis eines einzelnen Filterzweigs.
+/// Time-domain result of a single filter branch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BranchTransientResult {
-    /// Bezeichnung des Zweigs.
+    /// Name of the branch.
     pub name: String,
-    /// Zeitachse in Sekunden ($\text{s}$).
+    /// Time axis in seconds.
     pub time_s: Vec<f64>,
-    /// Eingangsspannung am Zweig in $\text{V}$.
+    /// Branch input voltage in volts.
     pub v_in: Vec<f64>,
-    /// Eingangsstrom in den Zweig in $\text{A}$.
+    /// Current into the branch in amperes.
     pub i_in: Vec<f64>,
-    /// Lastspannung in $\text{V}$.
+    /// Load voltage in volts.
     pub v_load: Vec<f64>,
-    /// Laststrom in $\text{A}$.
+    /// Load current in amperes.
     pub i_load: Vec<f64>,
-    /// Zeitverläufe aller internen Bauteilströme `(label, samples_amp)`.
+    /// Waveforms of all internal component currents as `(label, samples_in_amperes)`.
     pub component_currents: Vec<(String, Vec<f64>)>,
 }
 
 impl BranchTransientResult {
-    /// Gibt den Stromverlauf eines bestimmten Bauteils anhand seines Labels zurück.
+    /// Returns the current waveform of a component by label.
+    ///
+    /// # Arguments
+    /// * `label` - Component label (see `LcFilter::component_labels`).
+    ///
+    /// # Returns
+    /// `Some(samples)` in amperes, or `None` for an unknown label.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{
+    ///     FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec, TransientConfig,
+    ///     simulate_branch_transient, sine_wave,
+    /// };
+    /// let filter = LcFilter::design(
+    ///     FilterFamily::Butterworth, 2, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    ///     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// )?;
+    /// let v = sine_wave(100.0, 1.0, 480, 48_000.0)?;
+    /// let res = simulate_branch_transient(&filter, &v, TransientConfig::periodic(48_000.0)?)?;
+    /// let label = res.component_currents[0].0.clone();
+    /// assert_eq!(res.component_current(&label).unwrap().len(), 480);
+    /// assert!(res.component_current("nope").is_none());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn component_current(&self, label: &str) -> Option<&[f64]> {
         self.component_currents
             .iter()
@@ -82,22 +153,56 @@ impl BranchTransientResult {
     }
 }
 
-/// Systemweites Zeitbereichs-Ergebnis einer parallelen [`MultiWayCrossover`].
+/// System-wide time-domain result of a parallel [`MultiWayCrossover`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrossoverTransientResult {
-    /// Zeitachse in Sekunden ($\text{s}$).
+    /// Time axis in seconds.
     pub time_s: Vec<f64>,
-    /// Eingangsspannung (Verstärker-EMK) in $\text{V}$.
+    /// Amplifier open-circuit voltage (EMF) in volts.
     pub v_amp: Vec<f64>,
-    /// Klemmenspannung am gemeinsamen Weichen-Bus in $\text{V}$.
+    /// Terminal voltage on the common crossover bus in volts.
     pub v_bus: Vec<f64>,
-    /// Verstärker-Gesamtstrom in $\text{A}$.
+    /// Total amplifier current in amperes.
     pub i_amp: Vec<f64>,
-    /// Zeitbereichs-Ergebnisse der einzelnen parallelen Zweige.
+    /// Time-domain results of the individual parallel branches.
     pub ways: Vec<BranchTransientResult>,
 }
 
-/// Simuliert die zeitabhängigen Ströme und Spannungen eines einzelnen [`LcFilter`].
+/// Simulates the time-domain currents and voltages of a single [`LcFilter`] via FFT convolution
+/// with the exact complex transfer functions (including frequency-dependent losses).
+///
+/// # Arguments
+/// * `filter` - The filter branch to simulate.
+/// * `v_source` - Sampled source voltage in volts.
+/// * `config` - Sample rate and zero padding, see [`TransientConfig`].
+///
+/// # Returns
+/// A [`BranchTransientResult`] whose vectors have the same length as `v_source`.
+///
+/// # Errors
+/// Returns an error for an empty signal, an invalid sample rate or a failing AC solve.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design_lsp::{
+///     FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec, TransientConfig,
+///     simulate_branch_transient, sine_wave,
+/// };
+/// let filter = LcFilter::design(
+///     FilterFamily::Butterworth, 2, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+///     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+/// )?;
+/// // 10 full periods of a 100 Hz, 1 V sine: periodic (unpadded) steady state.
+/// let v = sine_wave(100.0, 1.0, 4_800, 48_000.0)?;
+/// let res = simulate_branch_transient(&filter, &v, TransientConfig::periodic(48_000.0)?)?;
+/// assert_eq!(res.i_load.len(), v.len());
+/// let peak = res.i_load.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+/// // ~ 1 V / 8 ohm in the passband.
+/// assert!((peak - 0.125).abs() < 0.01);
+/// assert!(simulate_branch_transient(&filter, &[], TransientConfig::periodic(48_000.0)?).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn simulate_branch_transient(
     filter: &LcFilter,
     v_source: &[f64],
@@ -138,14 +243,14 @@ pub fn simulate_branch_transient(
     let mut s_i_in = vec![Complex64::new(0.0, 0.0); n_fft];
     let mut s_v_load = vec![Complex64::new(0.0, 0.0); n_fft];
     let mut s_i_load = vec![Complex64::new(0.0, 0.0); n_fft];
-    // Speichert nur die (half + 1) nicht-redundanten hermiteschen Frequenzbins je Bauteil
-    // und transformiert anschließend über einen einzigen wiederverwendeten n_fft-Puffer zurück.
+    // Stores only the (half + 1) non-redundant Hermitian frequency bins per component
+    // and then transforms back through a single reused n_fft buffer.
     let n_bins = half + 1;
     let mut s_comp_half: Vec<Vec<Complex64>> = (0..n_comp)
         .map(|_| vec![Complex64::new(0.0, 0.0); n_bins])
         .collect();
 
-    // Exakter DC-Bin (f = 0 Hz, rein reell).
+    // Exact DC bin (f = 0 Hz, purely real).
     let x0 = x_spec[0].re;
     s_v_in[0] = Complex64::new(dc_port.v_in.re * x0, 0.0);
     s_i_in[0] = Complex64::new(dc_port.i_in.re * x0, 0.0);
@@ -155,7 +260,7 @@ pub fn simulate_branch_transient(
         s_comp_half[k][0] = Complex64::new(ic.re * x0, 0.0);
     }
 
-    // Positive Frequenzen ohne String-/Vec-Allokationen pro Bin.
+    // Positive frequencies without String/Vec allocations per bin.
     for (m, &xm) in x_spec.iter().enumerate().take(pos_end).skip(1) {
         let f = (m as f64) * fs / (n_fft as f64);
         let port = solve_branch_from_source_fast(filter, f, Complex64::new(1.0, 0.0), &mut scratch)?;
@@ -170,7 +275,7 @@ pub fn simulate_branch_transient(
         }
     }
 
-    // Nyquist-Bin (rein reell, nur bei gerader FFT-Länge).
+    // Nyquist bin (purely real, only for even FFT length).
     if has_nyquist {
         let nyq_port = solve_branch_from_source_fast(
             filter,
@@ -194,7 +299,7 @@ pub fn simulate_branch_transient(
     let v_load = ifft_real_truncated(&mut s_v_load, len);
     let i_load = ifft_real_truncated(&mut s_i_load, len);
 
-    // s_v_in als wiederverwendbarer n_fft-IFFT-Puffer für sämtliche Bauteilströme.
+    // s_v_in serves as a reusable n_fft IFFT buffer for all component currents.
     let mut component_currents = Vec::with_capacity(n_comp);
     for (label, half_bins) in comp_labels.into_iter().zip(s_comp_half) {
         component_currents.push((
@@ -215,8 +320,42 @@ pub fn simulate_branch_transient(
 }
 
 impl MultiWayCrossover {
-    /// Simuliert zeitabhängige Ströme und Spannungen aller parallelen Weichenzweige und Bauteile
-    /// für eine beliebige abgetastete Verstärkerspannung `v_amp` ($\text{V}$).
+    /// Simulates the time-dependent currents and voltages of all parallel crossover branches and
+    /// components for an arbitrary sampled amplifier voltage `v_amp`.
+    ///
+    /// # Arguments
+    /// * `v_amp` - Sampled amplifier EMF in volts.
+    /// * `config` - Sample rate and zero padding, see [`TransientConfig`].
+    ///
+    /// # Returns
+    /// A [`CrossoverTransientResult`] with bus, amplifier and per-way waveforms.
+    ///
+    /// # Errors
+    /// Returns an error for an empty signal, an invalid sample rate or a failing AC solve.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{CrossoverWay, FilterBand, FilterFamily, LcFilter, LcTopology, MultiWayCrossover, Polarity, TerminationSpec};
+    /// # let way = |band| LcFilter::design(FilterFamily::Butterworth, 2, band, TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst);
+    /// # let xo = MultiWayCrossover::new(
+    /// #     2.83,
+    /// #     0.0,
+    /// #     vec![
+    /// #         CrossoverWay::new("woofer", way(FilterBand::Lowpass { cutoff_hz: 1_000.0 })?, Polarity::Normal),
+    /// #         CrossoverWay::new("tweeter", way(FilterBand::Highpass { cutoff_hz: 1_000.0 })?, Polarity::Normal),
+    /// #     ],
+    /// # )?;
+    /// # use filter_design_lsp::{TransientConfig, sine_wave};
+    /// let v = sine_wave(100.0, 2.0, 4_800, 48_000.0)?;
+    /// let res = xo.simulate_transient(&v, TransientConfig::periodic(48_000.0)?)?;
+    /// assert_eq!(res.ways.len(), 2);
+    /// assert_eq!(res.i_amp.len(), v.len());
+    /// // Ideal amplifier (0 ohm): the bus follows the amplifier voltage.
+    /// assert!(res.v_bus.iter().zip(&v).all(|(b, a)| (b - a).abs() < 1e-6));
+    /// assert!(xo.simulate_transient(&[], TransientConfig::periodic(48_000.0)?).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn simulate_transient(
         &self,
         v_amp: &[f64],
@@ -285,7 +424,7 @@ impl MultiWayCrossover {
             s_way_comp.push(comps);
         }
 
-        // Gemeinsamer allokationsfreier Einheits-EMK-Solver (V_amp = 1 V) für beliebige Frequenz f >= 0.
+        // Shared allocation-free unit-EMF solver (V_amp = 1 V) for any frequency f >= 0.
         let solve_unit_crossover_bin = |f: f64,
                                         scratches: &mut [FastBranchScratch],
                                         z_pairs: &mut [(Complex64, Complex64)],
@@ -353,7 +492,7 @@ impl MultiWayCrossover {
             Ok((v_bus, i_amp))
         };
 
-        // Exakter DC-Bin (f = 0 Hz, rein reell).
+        // Exact DC bin (f = 0 Hz, purely real).
         let (dc_v_bus, dc_i_amp) = solve_unit_crossover_bin(
             0.0,
             &mut way_scratches,
@@ -373,7 +512,7 @@ impl MultiWayCrossover {
             }
         }
 
-        // Positive Frequenzen (allokationsfrei pro Bin).
+        // Positive frequencies (allocation-free per bin).
         for (m, &xm) in x_spec.iter().enumerate().take(pos_end).skip(1) {
             let f = (m as f64) * fs / (n_fft as f64);
             let (v_bus_u, i_amp_u) = solve_unit_crossover_bin(
@@ -397,7 +536,7 @@ impl MultiWayCrossover {
             }
         }
 
-        // Nyquist-Bin (rein reell, nur bei gerader FFT-Länge).
+        // Nyquist bin (purely real, only for even FFT length).
         if has_nyquist {
             let (nyq_v_bus, nyq_i_amp) = solve_unit_crossover_bin(
                 0.5 * fs,
@@ -423,7 +562,7 @@ impl MultiWayCrossover {
         let v_bus = ifft_real_truncated(&mut s_v_bus, len);
         let i_amp = ifft_real_truncated(&mut s_i_amp, len);
 
-        // s_v_bus dient als einziger wiederverwendbarer n_fft-IFFT-Arbeitspuffer für alle Zweig- und Bauteilkanäle.
+        // s_v_bus serves as the single reusable n_fft IFFT work buffer for all branch and component channels.
         let mut ways = Vec::with_capacity(n_ways);
         for (w, (labels, comp_bins)) in way_comp_labels.into_iter().zip(s_way_comp).enumerate() {
             let v_in = ifft_from_half_spectrum(&s_way_v_in[w], &mut s_v_bus, len);
@@ -458,7 +597,30 @@ impl MultiWayCrossover {
     }
 }
 
-/// Erzeugt eine reine stationäre Sinusschwingung $v(t) = \hat{V} \sin(2\pi f_0 t)$.
+/// Generates a stationary sine `v(t) = peak_volt * sin(2 pi f0 t)`.
+///
+/// # Arguments
+/// * `freq_hz` - Frequency in hertz (`0 < f < fs/2`).
+/// * `peak_volt` - Peak amplitude in volts (`>= 0`).
+/// * `num_samples` - Number of samples (`>= 1`).
+/// * `sample_rate_hz` - Sample rate in hertz (`> 0`).
+///
+/// # Errors
+/// Returns an error for an invalid sample rate, a frequency outside `(0, fs/2)`, a negative
+/// or non-finite amplitude, or zero samples.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design_lsp::sine_wave;
+/// let v = sine_wave(1_000.0, 2.0, 48, 48_000.0)?;
+/// assert_eq!(v.len(), 48);
+/// assert_eq!(v[0], 0.0);
+/// // 48 samples = exactly one period; quarter period is the peak.
+/// assert!((v[12] - 2.0).abs() < 1e-12);
+/// assert!(sine_wave(30_000.0, 1.0, 48, 48_000.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn sine_wave(
     freq_hz: f64,
     peak_volt: f64,
@@ -489,7 +651,31 @@ pub fn sine_wave(
         .collect())
 }
 
-/// Erzeugt einen Sinus-Burst mit glatter Hann-Hüllkurve an den Rändern (jeweils bis zu einer Periode).
+/// Generates a sine burst with a smooth Hann fade-in/out (up to one period each) followed by silence.
+///
+/// # Arguments
+/// * `freq_hz` - Frequency in hertz (`0 < f < fs/2`).
+/// * `peak_volt` - Peak amplitude in volts (`>= 0`).
+/// * `burst_cycles` - Number of sine periods in the burst.
+/// * `total_samples` - Total output length (`>= 1`); the tail is zero-filled.
+/// * `sample_rate_hz` - Sample rate in hertz (`> 0`).
+///
+/// # Errors
+/// Returns an error for an invalid sample rate, a frequency outside `(0, fs/2)`, a negative
+/// or non-finite amplitude, or zero samples.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design_lsp::sine_burst;
+/// let v = sine_burst(1_000.0, 1.0, 5, 480, 48_000.0)?;
+/// assert_eq!(v.len(), 480);
+/// // 5 cycles at 1 kHz / 48 kHz = 240 samples; the rest is silence.
+/// assert!(v[240..].iter().all(|&x| x == 0.0));
+/// assert!(v.iter().all(|x| x.abs() <= 1.0 + 1e-12));
+/// assert!(sine_burst(1_000.0, 1.0, 5, 0, 48_000.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn sine_burst(
     freq_hz: f64,
     peak_volt: f64,
@@ -537,7 +723,30 @@ pub fn sine_burst(
     Ok(out)
 }
 
-/// Erzeugt einen logarithmischen Sinus-Sweep (Chirp) von `f_start_hz` bis `f_end_hz`.
+/// Generates a logarithmic sine sweep (chirp) from `f_start_hz` to `f_end_hz`.
+///
+/// # Arguments
+/// * `f_start_hz` - Start frequency in hertz (`> 0`, `< f_end_hz`).
+/// * `f_end_hz` - End frequency in hertz (`< fs/2`).
+/// * `peak_volt` - Peak amplitude in volts (`>= 0`).
+/// * `num_samples` - Number of samples (`>= 2`).
+/// * `sample_rate_hz` - Sample rate in hertz (`> 0`).
+///
+/// # Errors
+/// Returns an error for an invalid sample rate, invalid band edges, a negative or non-finite
+/// amplitude, or fewer than two samples.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design_lsp::log_chirp;
+/// let v = log_chirp(20.0, 20_000.0, 1.5, 4_800, 48_000.0)?;
+/// assert_eq!(v.len(), 4_800);
+/// assert!(v.iter().all(|x| x.abs() <= 1.5 + 1e-12));
+/// // Start must be below end.
+/// assert!(log_chirp(2_000.0, 20.0, 1.0, 4_800, 48_000.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn log_chirp(
     f_start_hz: f64,
     f_end_hz: f64,
@@ -597,8 +806,8 @@ fn ifft_real_truncated(spec: &mut [Complex64], len: usize) -> Vec<f64> {
     spec.iter().take(len).map(|c| c.re).collect()
 }
 
-/// Rekonstruiert das volle hermitesche Spektrum in `work` (`len == n_fft`) aus `half_bins`
-/// (`len == n_fft / 2 + 1`) und führt die IFFT ohne neuen Spektrumspuffer aus.
+/// Reconstructs the full Hermitian spectrum in `work` (`len == n_fft`) from `half_bins`
+/// (`len == n_fft / 2 + 1`) and runs the IFFT without a new spectrum buffer.
 fn ifft_from_half_spectrum(
     half_bins: &[Complex64],
     work: &mut [Complex64],
@@ -619,7 +828,7 @@ fn ifft_from_half_spectrum(
     ifft_real_truncated(work, len)
 }
 
-/// Exakte FFT/IFFT beliebiger Länge `n`: Radix-2 für Zweierpotenzen, Bluestein Chirp-Z sonst.
+/// Exact FFT/IFFT of arbitrary length `n`: radix-2 for powers of two, Bluestein chirp-z otherwise.
 fn fft_in_place(buf: &mut [Complex64], inverse: bool) {
     let n = buf.len();
     if n <= 1 {
@@ -632,7 +841,7 @@ fn fft_in_place(buf: &mut [Complex64], inverse: bool) {
     }
 }
 
-/// Exakte Bluestein-Chirp-Z-Transformation für beliebige Nicht-Zweierpotenz-Längen `n`.
+/// Exact Bluestein chirp-z transform for arbitrary non-power-of-two lengths `n`.
 fn fft_bluestein_in_place(buf: &mut [Complex64], inverse: bool) {
     let n = buf.len();
     let m = (2 * n - 1).next_power_of_two();
@@ -670,12 +879,12 @@ fn fft_bluestein_in_place(buf: &mut [Complex64], inverse: bool) {
     }
 }
 
-/// Iterativer Radix-2 Cooley-Tukey FFT-/IFFT-Kern für Zweierpotenz-Längen `n >= 2`.
+/// Iterative radix-2 Cooley–Tukey FFT/IFFT kernel for power-of-two lengths `n >= 2`.
 fn fft_radix2_in_place(buf: &mut [Complex64], inverse: bool) {
     let n = buf.len();
     debug_assert!(n >= 2 && n.is_power_of_two());
 
-    // Bit-Reversal-Permutation.
+    // Bit-reversal permutation.
     let mut j = 0usize;
     for i in 1..n {
         let mut bit = n >> 1;
@@ -874,14 +1083,14 @@ mod tests {
             let tr = xo.simulate_transient(&v_in, cfg).unwrap();
             let ac = xo.solve_ac_hz(f0).unwrap();
 
-            // Sample-genaues KCL über den gesamten Zeitbereich.
+            // Sample-accurate KCL over the entire time range.
             for n in 0..num_samples {
                 let i_sum: f64 = tr.ways.iter().map(|w| w.i_in[n]).sum();
                 assert!((tr.i_amp[n] - i_sum).abs() < 1e-11);
             }
 
-            // Eingeschwungenes Mittelfenster [0.06 s, 0.18 s] (exakt 30 bzw. 240 volle Perioden).
-            // Messung über RMS * sqrt(2) vermeidet diskrete Abtast-Picket-Fence-Fehler.
+            // Settled middle window [0.06 s, 0.18 s] (exactly 30 resp. 240 full periods).
+            // Measuring via RMS * sqrt(2) avoids discrete-sampling picket-fence errors.
             let i0 = (0.06 * fs) as usize;
             let i1 = (0.18 * fs) as usize;
             let rms_to_peak = |slice: &[f64]| -> f64 {

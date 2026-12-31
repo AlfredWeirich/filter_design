@@ -1,6 +1,6 @@
-//! Kontinuierliche LTI-Zeitbereichsantwort (Impuls- und Sprungantwort) für [`AnalogZpk`]
-//! mittels balancierter kaskadierter Zustandsraum-Realisierung und `[10/10]`-Padé-
-//! Matrixexponential (Van-Loan-Methode).
+//! Continuous LTI time-domain response (impulse and step response) for [`AnalogZpk`]
+//! using a balanced, cascaded state-space realisation and the `[10/10]` Padé
+//! matrix exponential (Van-Loan method).
 
 use core::f64::consts::TAU;
 use num_complex::Complex64;
@@ -10,7 +10,7 @@ use crate::error::{FilterError, FilterResult};
 use crate::prelude::*;
 use crate::zpk::{AnalogZpk, split_conjugate_pairs};
 
-/// Dichte quadratische Matrix (zeilenweise gespeichert).
+/// Dense square matrix (stored row-major).
 #[derive(Debug, Clone)]
 struct Mat {
     n: usize,
@@ -93,7 +93,7 @@ impl Mat {
     }
 }
 
-/// Löst `lhs * X = rhs` (beide `n × n`) mittels Gauß-Elimination und Spaltenpivotisierung.
+/// Solves `lhs * X = rhs` (both `n × n`) using Gaussian elimination with partial (column) pivoting.
 fn solve_mat_system(mut lhs: Mat, mut rhs: Mat) -> FilterResult<Mat> {
     let n = lhs.n;
     for k in 0..n {
@@ -153,8 +153,8 @@ fn solve_mat_system(mut lhs: Mat, mut rhs: Mat) -> FilterResult<Mat> {
     Ok(out)
 }
 
-/// Berechnet das Matrixexponential $\exp(M)$ mittels `[10/10]`-Padé-Approximation
-/// und Scaling-and-Squaring (`theta = 0.25`).
+/// Computes the matrix exponential $\exp(M)$ using the `[10/10]` Padé approximation
+/// and scaling-and-squaring (`theta = 0.25`).
 fn expm_pade10(mat: &Mat) -> FilterResult<Mat> {
     let n = mat.n;
     if n == 0 {
@@ -182,7 +182,7 @@ fn expm_pade10(mat: &Mat) -> FilterResult<Mat> {
         *v *= scale;
     }
 
-    // Padé-[10/10]-Koeffizienten: c_0 = 1, c_k = c_{k-1} * (11 - k) / (k * (21 - k)).
+    // Padé [10/10] coefficients: c_0 = 1, c_k = c_{k-1} * (11 - k) / (k * (21 - k)).
     let mut c = [0.0_f64; 11];
     c[0] = 1.0;
     for k in 1..=10 {
@@ -227,7 +227,7 @@ fn expm_pade10(mat: &Mat) -> FilterResult<Mat> {
     Ok(e)
 }
 
-/// Einzelne reelle 1.- oder 2.-Ordnungs-Zustandsraumsektion.
+/// Single real first- or second-order state-space section.
 enum RealSection {
     Order1 { alpha0: f64, beta0: f64, beta1: f64 },
     Order2 {
@@ -239,7 +239,7 @@ enum RealSection {
     },
 }
 
-/// Kontinuierliches kaskadiertes Zustandsraummodell `(A, B, C, D)`.
+/// Continuous cascaded state-space model `(A, B, C, D)`.
 struct StateSpace {
     n: usize,
     a: Mat,
@@ -265,7 +265,7 @@ impl StateSpace {
         let (mut c_poles, mut r_poles) = split_conjugate_pairs(poles)?;
         let (mut c_zeros, mut r_zeros) = split_conjugate_pairs(zpk.zeros())?;
 
-        // Pole so gruppieren, dass alle komplexen Nullstellenpaare auf Sektionen 2. Ordnung fallen.
+        // Group poles so that all complex conjugate pairs end up in second-order sections.
         let mut sections: Vec<RealSection> = Vec::new();
         c_poles.sort_by(|a, b| a.norm().total_cmp(&b.norm()));
         r_poles.sort_by(|a, b| a.abs().total_cmp(&b.abs()));
@@ -321,7 +321,7 @@ impl StateSpace {
         };
         let sign = zpk.gain().signum();
 
-        // Kaskadierte, frequenzbalancierte Zustandsraum-Verknüpfung.
+        // Cascaded, frequency-balanced state-space interconnection.
         let mut a = Mat::zeros(n);
         let mut b = vec![0.0_f64; n];
         let mut c = vec![0.0_f64; n];
@@ -365,13 +365,13 @@ impl StateSpace {
                 }
             };
 
-            // Diagonale Block-Platzierung.
+            // Diagonal block placement.
             for r in 0..dim {
                 for col in 0..dim {
                     a.set(offset + r, offset + col, a_s[r * dim + col]);
                 }
             }
-            // Kopplung vom vorherigen Ausgang y_prev = C * x_prev + D * u.
+            // Coupling from the previous output y_prev = C * x_prev + D * u.
             if idx == 0 {
                 b[offset..(offset + dim)].copy_from_slice(&b_s[..dim]);
                 c[offset..(offset + dim)].copy_from_slice(&c_s[..dim]);
@@ -397,7 +397,7 @@ impl StateSpace {
         Ok(Self { n, a, b, c, d })
     }
 
-    /// Baut die erweiterte Van-Loan-Matrix `[[A, B], [0, 0]] * dt`.
+    /// Builds the augmented Van-Loan matrix `[[A, B], [0, 0]] * dt`.
     fn augmented_scaled(&self, dt: f64) -> Mat {
         let m = self.n + 1;
         let mut out = Mat::zeros(m);
@@ -450,7 +450,7 @@ fn pick_analog_zero_quad(
     (1.0, 0.0, 0.0)
 }
 
-/// Berechnet ein automatisches lineares Zeitraster `[0 ..= t_end]` für `AnalogZpk`.
+/// Computes an automatic linear time grid `[0 ..= t_end]` for an `AnalogZpk`.
 pub(crate) fn default_time_grid(poles: &[Complex64], num_points: usize) -> Vec<f64> {
     if num_points == 0 {
         return Vec::new();
@@ -515,7 +515,7 @@ fn is_non_decreasing(times_s: &[f64]) -> bool {
     times_s.windows(2).all(|w| w[1] >= w[0])
 }
 
-/// Berechnet die kontinuierliche Impulsantwort $h(t) = C e^{At} B$ an den Zeitpunkten `times_s`.
+/// Computes the continuous impulse response $h(t) = C e^{At} B$ at the time points `times_s`.
 pub(crate) fn analog_impulse_response_at(
     zpk: &AnalogZpk,
     times_s: &[f64],
@@ -598,7 +598,7 @@ pub(crate) fn analog_impulse_response_at(
     Ok(out)
 }
 
-/// Berechnet die kontinuierliche Einheitssprungantwort $s(t)$ an den Zeitpunkten `times_s`.
+/// Computes the continuous unit step response $s(t)$ at the time points `times_s`.
 pub(crate) fn analog_step_response_at(
     zpk: &AnalogZpk,
     times_s: &[f64],

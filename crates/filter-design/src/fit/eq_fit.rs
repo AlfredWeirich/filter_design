@@ -1,10 +1,10 @@
-//! Parametrisches digitales EQ-Fitting v2:
-//! * Unbegrenzte Bandanzahl über den dynamischen `DVector`-Levenberg-Marquardt-Löser
-//! * Gemischte Topologien aus optionalem `GlobalGain`, `LowShelf`, beliebig vielen `Peaking`-
-//!   Sektionen und `HighShelf` (RBJ-Audio-EQ-Cookbook)
-//! * Glatte Logit-/Tanh-Box-Constraints für $f_0 \in [f_{\min}, f_{\max} < f_s / 2]$,
-//!   $Q \in [Q_{\min}, Q_{\max}]$ und $|G_{\text{dB}}| < G_{\max}$
-//! * Direkte Rückgabe als stabiles [`SosFilter`] sowie automatische Startwertschätzung ([`fit_eq_auto`])
+//! Parametric digital EQ fitting (v2):
+//! * Unlimited number of bands via the dynamic `DVector` Levenberg–Marquardt solver
+//! * Mixed topologies of an optional `GlobalGain`, a `LowShelf`, any number of `Peaking`
+//!   sections and a `HighShelf` (RBJ Audio EQ Cookbook)
+//! * Smooth logit/tanh box constraints for $f_0 \in [f_{\min}, f_{\max} < f_s / 2]$,
+//!   $Q \in [Q_{\min}, Q_{\max}]$ and $|G_{\text{dB}}| < G_{\max}$
+//! * Direct return as a stable [`SosFilter`] plus automatic seed estimation ([`fit_eq_auto`])
 
 use core::f64::consts::{FRAC_1_SQRT_2, TAU};
 use num_complex::Complex64;
@@ -13,49 +13,69 @@ use crate::digital::{Biquad, SosFilter};
 use crate::error::{FilterError, FilterResult};
 use crate::fit::{DynamicFitModel, run_dynamic_weighted_lm};
 
-/// Art eines parametrischen EQ-Bands.
+/// Kind of a parametric EQ band.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EqSectionKind {
-    /// Glocken-/Peaking-Filter.
+    /// Bell / peaking filter.
     Peaking,
-    /// Tiefen-Kuhschwanzfilter (*Low Shelf*).
+    /// Low-shelf filter.
     LowShelf,
-    /// Höhen-Kuhschwanzfilter (*High Shelf*).
+    /// High-shelf filter.
     HighShelf,
 }
 
-/// Ein parametrischer Peaking-EQ-Abschnitt (Abwärtskompatibilität für [`fit_parametric_eq`]).
+/// A parametric peaking EQ section (kept for backward compatibility with [`fit_parametric_eq`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EqSection {
-    /// Mittenfrequenz $f_0$ in $\text{Hz}$ ($0 < f_0 < f_s/2$).
+    /// Centre frequency $f_0$ in $\text{Hz}$ ($0 < f_0 < f_s/2$).
     pub f0_hz: f64,
-    /// Güte $Q > 0$.
+    /// Quality factor $Q > 0$.
     pub q: f64,
-    /// Pegelanhebung bzw. -absenkung $G$ in $\text{dB}$.
+    /// Boost or cut $G$ in $\text{dB}$.
     pub gain_db: f64,
 }
 
 impl EqSection {
-    /// Erzeugt den zugehörigen Peaking-Biquad für die Abtastrate `sample_rate_hz`.
+    /// Builds the corresponding peaking biquad for the sample rate `sample_rate_hz`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the validation errors of [`Biquad::peaking`] (e.g. $f_0 \ge f_s/2$).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use filter_design::fit::EqSection;
+    /// use std::f64::consts::TAU;
+    ///
+    /// # fn main() -> filter_design::FilterResult<()> {
+    /// let s = EqSection { f0_hz: 1_000.0, q: 2.0, gain_db: 6.0 };
+    /// let bq = s.to_biquad(48_000.0)?;
+    /// let h = bq.freq_response(TAU * 1_000.0 / 48_000.0);
+    /// assert!((20.0 * h.norm().log10() - 6.0).abs() < 1e-9);
+    /// assert!(s.to_biquad(1_000.0).is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn to_biquad(&self, sample_rate_hz: f64) -> FilterResult<Biquad> {
         Biquad::peaking(self.f0_hz, self.q, self.gain_db, sample_rate_hz)
     }
 }
 
-/// Verallgemeinertes EQ-Band mit wählbarer Sektionstopologie ([`EqSectionKind`]).
+/// Generalised EQ band with selectable section topology ([`EqSectionKind`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EqBand {
-    /// Filtertyp (`Peaking`, `LowShelf`, `HighShelf`).
+    /// Filter type (`Peaking`, `LowShelf`, `HighShelf`).
     pub kind: EqSectionKind,
-    /// Mitten- bzw. Eckfrequenz $f_0$ in $\text{Hz}$.
+    /// Centre or corner frequency $f_0$ in $\text{Hz}$.
     pub f0_hz: f64,
-    /// Güte $Q > 0$.
+    /// Quality factor $Q > 0$.
     pub q: f64,
-    /// Verstärkung $G$ in $\text{dB}$.
+    /// Gain $G$ in $\text{dB}$.
     pub gain_db: f64,
 }
 
@@ -66,7 +86,17 @@ impl From<EqSection> for EqBand {
 }
 
 impl EqBand {
-    /// Erzeugt ein Peaking-EQ-Band.
+    /// Creates a peaking EQ band.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use filter_design::fit::{EqBand, EqSectionKind};
+    ///
+    /// let b = EqBand::peaking(1_000.0, 0.7, 3.0);
+    /// assert_eq!(b.kind, EqSectionKind::Peaking);
+    /// assert_eq!((b.f0_hz, b.q, b.gain_db), (1_000.0, 0.7, 3.0));
+    /// ```
     #[inline]
     pub fn peaking(f0_hz: f64, q: f64, gain_db: f64) -> Self {
         Self {
@@ -77,7 +107,17 @@ impl EqBand {
         }
     }
 
-    /// Erzeugt ein Low-Shelf-EQ-Band.
+    /// Creates a low-shelf EQ band.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use filter_design::fit::{EqBand, EqSectionKind};
+    ///
+    /// let b = EqBand::low_shelf(1_000.0, 0.7, 3.0);
+    /// assert_eq!(b.kind, EqSectionKind::LowShelf);
+    /// assert_eq!((b.f0_hz, b.q, b.gain_db), (1_000.0, 0.7, 3.0));
+    /// ```
     #[inline]
     pub fn low_shelf(f0_hz: f64, q: f64, gain_db: f64) -> Self {
         Self {
@@ -88,7 +128,17 @@ impl EqBand {
         }
     }
 
-    /// Erzeugt ein High-Shelf-EQ-Band.
+    /// Creates a high-shelf EQ band.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use filter_design::fit::{EqBand, EqSectionKind};
+    ///
+    /// let b = EqBand::high_shelf(1_000.0, 0.7, 3.0);
+    /// assert_eq!(b.kind, EqSectionKind::HighShelf);
+    /// assert_eq!((b.f0_hz, b.q, b.gain_db), (1_000.0, 0.7, 3.0));
+    /// ```
     #[inline]
     pub fn high_shelf(f0_hz: f64, q: f64, gain_db: f64) -> Self {
         Self {
@@ -99,7 +149,25 @@ impl EqBand {
         }
     }
 
-    /// Erzeugt den zugehörigen RBJ-Biquad für die Abtastrate `sample_rate_hz`.
+    /// Builds the corresponding RBJ biquad for the sample rate `sample_rate_hz`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the validation errors of the underlying [`Biquad`] constructor.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use filter_design::fit::EqBand;
+    ///
+    /// # fn main() -> filter_design::FilterResult<()> {
+    /// let bq = EqBand::low_shelf(200.0, 0.7, 6.0).to_biquad(48_000.0)?;
+    /// assert!(bq.is_stable());
+    /// // A low shelf boosts DC by its gain.
+    /// assert!((20.0 * bq.dc_gain().log10() - 6.0).abs() < 1e-9);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn to_biquad(&self, sample_rate_hz: f64) -> FilterResult<Biquad> {
         match self.kind {
             EqSectionKind::Peaking => {
@@ -115,18 +183,29 @@ impl EqBand {
     }
 }
 
-/// Vollständige Starttopologie für [`fit_eq_topology`].
+/// Complete starting topology for [`fit_eq_topology`].
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EqTopology {
-    /// Optionaler freier Gesamtpegel (Pre-Gain) in $\text{dB}$.
+    /// Optional free overall level (pre-gain) in $\text{dB}$.
     pub global_gain_db: Option<f64>,
-    /// Liste der parametrischen EQ-Bänder.
+    /// List of parametric EQ bands.
     pub bands: Vec<EqBand>,
 }
 
 impl EqTopology {
-    /// Erzeugt eine reine Peaking-Topologie ohne Global-Gain.
+    /// Creates a peaking-only topology without global gain.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use filter_design::fit::{EqSection, EqSectionKind, EqTopology};
+    ///
+    /// let t = EqTopology::peaking_only(&[EqSection { f0_hz: 500.0, q: 1.0, gain_db: 2.0 }]);
+    /// assert!(t.global_gain_db.is_none());
+    /// assert_eq!(t.bands.len(), 1);
+    /// assert_eq!(t.bands[0].kind, EqSectionKind::Peaking);
+    /// ```
     pub fn peaking_only(sections: &[EqSection]) -> Self {
         Self {
             global_gain_db: None,
@@ -134,7 +213,17 @@ impl EqTopology {
         }
     }
 
-    /// Erzeugt eine gemischte Topologie ohne Global-Gain.
+    /// Creates a mixed topology without global gain.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use filter_design::fit::{EqBand, EqTopology};
+    ///
+    /// let t = EqTopology::from_bands(vec![EqBand::low_shelf(100.0, 0.7, 1.0), EqBand::peaking(1e3, 1.0, 2.0)]);
+    /// assert_eq!(t.bands.len(), 2);
+    /// assert!(t.global_gain_db.is_none());
+    /// ```
     pub fn from_bands(bands: Vec<EqBand>) -> Self {
         Self {
             global_gain_db: None,
@@ -142,14 +231,52 @@ impl EqTopology {
         }
     }
 
-    /// Aktiviert die Optimierung eines globalen Pegelversatzes (`global_gain_db`).
+    /// Enables optimisation of a global level offset (`global_gain_db`) starting at `initial_gain_db`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use filter_design::fit::EqTopology;
+    ///
+    /// let t = EqTopology::from_bands(vec![]).with_global_gain(-1.5);
+    /// assert_eq!(t.global_gain_db, Some(-1.5));
+    /// ```
     pub fn with_global_gain(mut self, initial_gain_db: f64) -> Self {
         self.global_gain_db = Some(initial_gain_db);
         self
     }
 
-    /// Schätzt automatisch physikalisch sinnvolle Startwerte (optional Global-Gain,
-    /// Low-/High-Shelf und greedy gewählte Peaking-Bänder) aus der Zielkurve.
+    /// Automatically estimates physically sensible starting values (optional global gain,
+    /// low/high shelf and greedily chosen peaking bands) from the target curve.
+    ///
+    /// # Arguments
+    ///
+    /// * `freqs_hz`, `target_db` – frequency grid and target magnitude (equal length).
+    /// * `num_peaking_bands` – number of peaking bands to seed.
+    /// * `with_shelves` – also seed a low and a high shelf.
+    /// * `fit_global_gain` – include a global gain estimate (mean of the target).
+    /// * `config` – fit configuration providing bounds and sample rate.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the inputs are invalid (length mismatch, non-finite target,
+    /// invalid sample rate or bounds, ...).
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use filter_design::{log_freq_grid, fit::{EqFitConfig, EqTopology}};
+    ///
+    /// # fn main() -> filter_design::FilterResult<()> {
+    /// let freqs = log_freq_grid(20.0, 20_000.0, 40)?;
+    /// let target: Vec<f64> = freqs.iter().map(|f| if (*f - 1_000.0).abs() < 300.0 { 4.0 } else { 0.0 }).collect();
+    /// let t = EqTopology::auto_seed(&freqs, &target, 2, true, true, EqFitConfig::new(48_000.0))?;
+    /// assert_eq!(t.bands.len(), 4); // 2 peaking + 2 shelves
+    /// assert!(t.global_gain_db.is_some());
+    /// assert!(EqTopology::auto_seed(&freqs, &target[1..], 2, true, true, EqFitConfig::new(48_000.0)).is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn auto_seed(
         freqs_hz: &[f64],
         target_db: &[f64],
@@ -197,8 +324,8 @@ impl EqTopology {
             })
             .collect();
 
-        // Beide Shelves vorab schätzen und abziehen, damit Peaking-Bänder nicht
-        // an die Frequenzgrenzen gezogen werden, um eine Shelf-Flanke nachzubilden.
+        // Estimate and subtract both shelves up front so that peaking bands are not
+        // pulled to the frequency limits to imitate a shelf slope.
         let shelves = if with_shelves {
             let end_span = (n / 16).clamp(1, (n / 4).max(1));
             let ls_f0 = (f_lo.powf(0.88) * f_hi.powf(0.12)).clamp(config.f_min_hz, config.f_max_hz);
@@ -254,7 +381,7 @@ impl EqTopology {
             } else {
                 let f = freqs_hz[best_i].clamp(config.f_min_hz, config.f_max_hz);
                 let g = residual[best_i].clamp(-0.8 * config.max_gain_db, 0.8 * config.max_gain_db);
-                // Halbwertsbreite in Oktaven um den Peak für eine stabile Q-Schätzung.
+                // Half-width in octaves around the peak for a stable Q estimate.
                 let half_lvl = 0.5 * residual[best_i];
                 let sign = residual[best_i].signum();
                 let mut f_left = freqs_hz[0];
@@ -301,31 +428,42 @@ impl EqTopology {
     }
 }
 
-/// Konfiguration des EQ-Fits mit Box-Constraints.
+/// Configuration of the EQ fit with box constraints.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EqFitConfig {
-    /// Abtastrate $f_s$ in $\text{Hz}$.
+    /// Sample rate $f_s$ in $\text{Hz}$.
     pub sample_rate_hz: f64,
-    /// Angenommene Messunsicherheit des Zielgangs in $\text{dB}$.
+    /// Assumed measurement uncertainty of the target response in $\text{dB}$.
     pub sigma_db: f64,
-    /// Geduld des Levenberg-Marquardt-Solvers.
+    /// Patience of the Levenberg–Marquardt solver.
     pub patience: usize,
-    /// Untere Frequenzgrenze $f_{\min}$ für alle EQ-Bänder in $\text{Hz}$.
+    /// Lower frequency bound $f_{\min}$ for all EQ bands in $\text{Hz}$.
     pub f_min_hz: f64,
-    /// Obere Frequenzgrenze $f_{\max} < f_s / 2$ für alle EQ-Bänder in $\text{Hz}$.
+    /// Upper frequency bound $f_{\max} < f_s / 2$ for all EQ bands in $\text{Hz}$.
     pub f_max_hz: f64,
-    /// Untere Gütegrenze $Q_{\min} > 0$.
+    /// Lower quality-factor bound $Q_{\min} > 0$.
     pub q_min: f64,
-    /// Obere Gütegrenze $Q_{\max} > Q_{\min}$.
+    /// Upper quality-factor bound $Q_{\max} > Q_{\min}$.
     pub q_max: f64,
-    /// Maximale absolute Bandverstärkung $G_{\max}$ in $\text{dB}$.
+    /// Maximum absolute band gain $G_{\max}$ in $\text{dB}$.
     pub max_gain_db: f64,
 }
 
 impl EqFitConfig {
-    /// Standardkonfiguration (`sigma_db = 0.1`, `patience = 300`, sichere Box-Constraints)
-    /// für die Abtastrate `sample_rate_hz`.
+    /// Default configuration (`sigma_db = 0.1`, `patience = 300`, safe box constraints)
+    /// for the sample rate `sample_rate_hz`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use filter_design::fit::EqFitConfig;
+    ///
+    /// let c = EqFitConfig::new(48_000.0);
+    /// assert_eq!(c.sigma_db, 0.1);
+    /// assert_eq!(c.patience, 300);
+    /// assert!(c.f_max_hz < 24_000.0);
+    /// ```
     pub fn new(sample_rate_hz: f64) -> Self {
         let f_min_hz = (10.0_f64.min(0.001 * sample_rate_hz)).max(1e-3);
         let f_max_hz = 0.495 * sample_rate_hz;
@@ -341,21 +479,48 @@ impl EqFitConfig {
         }
     }
 
-    /// Setzt die Messunsicherheit `sigma_db`.
+    /// Sets the measurement uncertainty `sigma_db`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use filter_design::fit::EqFitConfig;
+    ///
+    /// let c = EqFitConfig::new(48_000.0).with_sigma_db(0.5);
+    /// assert_eq!(c.sigma_db, 0.5);
+    /// ```
     #[inline]
     pub fn with_sigma_db(mut self, sigma_db: f64) -> Self {
         self.sigma_db = sigma_db;
         self
     }
 
-    /// Setzt die Solver-Geduld `patience`.
+    /// Sets the solver patience `patience`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use filter_design::fit::EqFitConfig;
+    ///
+    /// let c = EqFitConfig::new(48_000.0).with_patience(50);
+    /// assert_eq!(c.patience, 50);
+    /// ```
     #[inline]
     pub fn with_patience(mut self, patience: usize) -> Self {
         self.patience = patience;
         self
     }
 
-    /// Setzt die Frequenz-Box-Constraints `[f_min_hz, f_max_hz]`.
+    /// Sets the frequency box constraints `[f_min_hz, f_max_hz]`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use filter_design::fit::EqFitConfig;
+    ///
+    /// let c = EqFitConfig::new(48_000.0).with_freq_bounds(20.0, 20_000.0);
+    /// assert_eq!((c.f_min_hz, c.f_max_hz), (20.0, 20_000.0));
+    /// ```
     #[inline]
     pub fn with_freq_bounds(mut self, f_min_hz: f64, f_max_hz: f64) -> Self {
         self.f_min_hz = f_min_hz;
@@ -363,7 +528,16 @@ impl EqFitConfig {
         self
     }
 
-    /// Setzt die Güte-Box-Constraints `[q_min, q_max]`.
+    /// Sets the quality-factor box constraints `[q_min, q_max]`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use filter_design::fit::EqFitConfig;
+    ///
+    /// let c = EqFitConfig::new(48_000.0).with_q_bounds(0.3, 10.0);
+    /// assert_eq!((c.q_min, c.q_max), (0.3, 10.0));
+    /// ```
     #[inline]
     pub fn with_q_bounds(mut self, q_min: f64, q_max: f64) -> Self {
         self.q_min = q_min;
@@ -371,7 +545,16 @@ impl EqFitConfig {
         self
     }
 
-    /// Setzt die maximale absolute Bandverstärkung `max_gain_db`.
+    /// Sets the maximum absolute band gain `max_gain_db`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use filter_design::fit::EqFitConfig;
+    ///
+    /// let c = EqFitConfig::new(48_000.0).with_max_gain_db(12.0);
+    /// assert_eq!(c.max_gain_db, 12.0);
+    /// ```
     #[inline]
     pub fn with_max_gain_db(mut self, max_gain_db: f64) -> Self {
         self.max_gain_db = max_gain_db;
@@ -379,27 +562,27 @@ impl EqFitConfig {
     }
 }
 
-/// Ergebnis des parametrischen EQ-Fits.
+/// Result of the parametric EQ fit.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EqFitResult {
-    /// Gefittete Peaking-Sektionen (bei gemischten Topologien nur die `Peaking`-Bänder).
+    /// Fitted peaking sections (for mixed topologies only the `Peaking` bands).
     pub sections: Vec<EqSection>,
-    /// Vollständige Liste aller gefitteten EQ-Bänder in Topologie-Reihenfolge.
+    /// Complete list of all fitted EQ bands in topology order.
     pub bands: Vec<EqBand>,
-    /// Gefitteter Global-Gain in $\text{dB}$ (`0.0`, falls nicht aktiviert).
+    /// Fitted global gain in $\text{dB}$ (`0.0` if not enabled).
     pub global_gain_db: f64,
-    /// Zugehörige digitale Biquads (ohne `global_gain_db` eingerechnet).
+    /// Corresponding digital biquads (`global_gain_db` not included).
     pub biquads: Vec<Biquad>,
-    /// Direkt einsetzbare, stabile [`SosFilter`]-Kaskade inkl. eingerechnetem `global_gain_db`.
+    /// Ready-to-use, stable [`SosFilter`] cascade including `global_gain_db`.
     pub sos: SosFilter,
-    /// Effektivwert des Restfehlers in $\text{dB}$.
+    /// RMS of the residual error in $\text{dB}$.
     pub rms_error_db: f64,
-    /// Maximaler absoluter Restfehler in $\text{dB}$.
+    /// Maximum absolute residual error in $\text{dB}$.
     pub max_abs_error_db: f64,
-    /// Reduziertes $\chi^2_\nu$ (falls berechenbar).
+    /// Reduced $\chi^2_\nu$ (if computable).
     pub reduced_chi_squared: Option<f64>,
-    /// `true`, falls der Solver regulär konvergiert ist.
+    /// `true` if the solver converged regularly.
     pub converged: bool,
 }
 
@@ -441,7 +624,7 @@ fn inv_gain(gain_db: f64, max_gain_db: f64) -> f64 {
     max_gain_db * ratio.atanh()
 }
 
-/// RBJ-Koeffizienten normiert auf `a0 = 1.0` für `Peaking`, `LowShelf` und `HighShelf`.
+/// RBJ coefficients normalised to `a0 = 1.0` for `Peaking`, `LowShelf` and `HighShelf`.
 fn rbj_coeffs(kind: EqSectionKind, f0: f64, q: f64, gain_db: f64, fs: f64) -> ([f64; 3], [f64; 3]) {
     let a_lin = 10.0_f64.powf(gain_db / 40.0);
     let w0 = TAU * f0 / fs;
@@ -555,8 +738,8 @@ impl DynamicFitModel<(Complex64, Complex64)> for EqDynamicModel {
         total
     }
 
-    /// Separable schnelle Jacobi-Zeile: jedes Band wird isoliert differenziert
-    /// (reduziert Biquad-Auswertungen um den Faktor `num_bands`).
+    /// Separable fast Jacobian row: each band is differentiated in isolation
+    /// (reduces biquad evaluations by a factor of `num_bands`).
     fn jacobian_row(
         &self,
         z: &(Complex64, Complex64),
@@ -694,8 +877,36 @@ fn validate_inputs(freqs_hz: &[f64], target_db: &[f64], config: EqFitConfig) -> 
     Ok(())
 }
 
-/// Fittet beliebig viele reine Peaking-Sektionen an `target_db` bei `freqs_hz`
-/// (kein 5-Sektionen-Limit mehr).
+/// Fits any number of pure peaking sections to `target_db` at `freqs_hz`
+/// (no 5-section limit any more).
+///
+/// # Errors
+///
+/// Returns an error if `initial` is empty or for any error of [`fit_eq_topology`].
+///
+/// # Example
+///
+/// ```rust
+/// use filter_design::{log_freq_grid, fit::*};
+/// use std::f64::consts::TAU;
+///
+/// # fn main() -> filter_design::FilterResult<()> {
+/// let fs = 48_000.0;
+/// let truth = EqSection { f0_hz: 1_000.0, q: 2.0, gain_db: 6.0 };
+/// let bq = truth.to_biquad(fs)?;
+/// let freqs = log_freq_grid(50.0, 15_000.0, 40)?;
+/// let target: Vec<f64> = freqs
+///     .iter()
+///     .map(|&f| 20.0 * bq.freq_response(TAU * f / fs).norm().log10())
+///     .collect();
+/// let start = [EqSection { f0_hz: 900.0, q: 1.5, gain_db: 4.0 }];
+/// let fit = fit_parametric_eq(&freqs, &target, &start, EqFitConfig::new(fs))?;
+/// assert!(fit.rms_error_db < 0.05);
+/// assert!(fit.sos.is_stable());
+/// assert!(fit_parametric_eq(&freqs, &target, &[], EqFitConfig::new(fs)).is_err());
+/// # Ok(())
+/// # }
+/// ```
 pub fn fit_parametric_eq(
     freqs_hz: &[f64],
     target_db: &[f64],
@@ -711,8 +922,52 @@ pub fn fit_parametric_eq(
     fit_eq_topology(freqs_hz, target_db, &topo, config)
 }
 
-/// Fittet eine gemischte EQ-Topologie ([`EqTopology`]: optional `GlobalGain`, `LowShelf`,
-/// beliebig viele `Peaking`-Bänder und `HighShelf`) mit glatten Box-Constraints.
+/// Fits a mixed EQ topology ([`EqTopology`]: optional `GlobalGain`, `LowShelf`, any number of
+/// `Peaking` bands and `HighShelf`) with smooth box constraints.
+///
+/// # Arguments
+///
+/// * `freqs_hz`, `target_db` – frequency grid and target magnitude in $\text{dB}$ (equal length,
+///   more points than parameters).
+/// * `initial` – starting topology; all `f0_hz`, `q`, `gain_db` must be valid.
+/// * `config` – sample rate, uncertainty, solver patience and box constraints.
+///
+/// # Returns
+///
+/// An [`EqFitResult`] with fitted bands, biquads, a stable [`SosFilter`] and error metrics.
+///
+/// # Errors
+///
+/// Fails on invalid inputs (length mismatch, invalid config, band parameters outside the valid
+/// range), an empty topology, too few data points, solver failure or an unstable result
+/// ([`FilterError::UnstableFilter`]).
+///
+/// # Example
+///
+/// ```rust
+/// use filter_design::{log_freq_grid, fit::*};
+/// use std::f64::consts::TAU;
+///
+/// # fn main() -> filter_design::FilterResult<()> {
+/// let fs = 48_000.0;
+/// let bq = EqBand::peaking(2_000.0, 1.5, -5.0).to_biquad(fs)?;
+/// let freqs = log_freq_grid(50.0, 15_000.0, 40)?;
+/// let target: Vec<f64> = freqs
+///     .iter()
+///     .map(|&f| 3.0 + 20.0 * bq.freq_response(TAU * f / fs).norm().log10())
+///     .collect();
+/// let topo = EqTopology::from_bands(vec![EqBand::peaking(1_800.0, 1.2, -3.0)])
+///     .with_global_gain(2.0);
+/// let fit = fit_eq_topology(&freqs, &target, &topo, EqFitConfig::new(fs))?;
+/// assert!(fit.rms_error_db < 0.05);
+/// assert!((fit.global_gain_db - 3.0).abs() < 0.1);
+/// assert_eq!(fit.bands.len(), 1);
+/// // An empty topology is rejected.
+/// let empty = EqTopology::from_bands(vec![]);
+/// assert!(fit_eq_topology(&freqs, &target, &empty, EqFitConfig::new(fs)).is_err());
+/// # Ok(())
+/// # }
+/// ```
 pub fn fit_eq_topology(
     freqs_hz: &[f64],
     target_db: &[f64],
@@ -891,8 +1146,42 @@ pub fn fit_eq_topology(
     })
 }
 
-/// Fittet automatisch eine EQ-Topologie mit greedy geschätzten Startwerten ([`EqTopology::auto_seed`])
-/// und einem optionalen Ausreißer-Nachjustierungsschritt bei hohem Restfehler.
+/// Automatically fits an EQ topology using greedily estimated seeds ([`EqTopology::auto_seed`])
+/// and an optional outlier re-adjustment step when the residual error remains high.
+///
+/// # Arguments
+///
+/// * `freqs_hz`, `target_db` – frequency grid and target magnitude in $\text{dB}$.
+/// * `num_peaking_bands` – number of peaking bands.
+/// * `with_shelves` – include a low and a high shelf.
+/// * `fit_global_gain` – include a free global gain.
+/// * `config` – fit configuration.
+///
+/// # Errors
+///
+/// Same as [`EqTopology::auto_seed`] and [`fit_eq_topology`].
+///
+/// # Example
+///
+/// ```rust
+/// use filter_design::{log_freq_grid, fit::*};
+/// use std::f64::consts::TAU;
+///
+/// # fn main() -> filter_design::FilterResult<()> {
+/// let fs = 48_000.0;
+/// let bq = EqBand::peaking(1_000.0, 2.0, 6.0).to_biquad(fs)?;
+/// let freqs = log_freq_grid(50.0, 15_000.0, 40)?;
+/// let target: Vec<f64> = freqs
+///     .iter()
+///     .map(|&f| 20.0 * bq.freq_response(TAU * f / fs).norm().log10())
+///     .collect();
+/// let fit = fit_eq_auto(&freqs, &target, 1, false, false, EqFitConfig::new(fs))?;
+/// assert!(fit.rms_error_db < 0.1);
+/// assert!(fit.sos.is_stable());
+/// assert!(fit_eq_auto(&freqs, &target[1..], 1, false, false, EqFitConfig::new(fs)).is_err());
+/// # Ok(())
+/// # }
+/// ```
 pub fn fit_eq_auto(
     freqs_hz: &[f64],
     target_db: &[f64],
@@ -911,8 +1200,8 @@ pub fn fit_eq_auto(
     )?;
     let mut best = fit_eq_topology(freqs_hz, target_db, &seed, config)?;
 
-    // Bis zu zwei Nachjustierungsrunden: stark überlappende Peaking-Bänder zusammenführen
-    // oder das energieärmste Band an die Stelle des größten Restfehlers verlagern.
+    // Up to two refinement rounds: merge strongly overlapping peaking bands
+    // or move the lowest-energy band to the location of the largest residual error.
     if num_peaking_bands >= 2 && best.rms_error_db > 0.02 {
         let fs = config.sample_rate_hz;
         let n = freqs_hz.len();
@@ -977,7 +1266,7 @@ pub fn fit_eq_auto(
                     .total_cmp(&refined_bands[ib].f0_hz)
             });
 
-            // Prüfen, ob zwei benachbarte Peaking-Bänder stark überlappen (< 0,28 Oktaven).
+            // Check whether two adjacent peaking bands overlap strongly (< 0.28 octaves).
             let mut close_pair: Option<(f64, usize, usize)> = None;
             for pair in peaking_indices.windows(2) {
                 let ia = pair[0];
@@ -1150,7 +1439,7 @@ mod tests {
 
         let cfg = EqFitConfig::new(fs).with_patience(400);
 
-        // A) Direkte Topologie (31 Parameter -> weit über altem 16-Parameter-Limit).
+        // A) Direct topology (31 parameters -> far above the old 16-parameter limit).
         let init_topo = EqTopology::from_bands(
             truth_bands
                 .iter()
@@ -1171,7 +1460,7 @@ mod tests {
             assert!(b.q >= cfg.q_min && b.q <= cfg.q_max);
             assert!(b.gain_db.abs() <= cfg.max_gain_db);
         }
-        // SOS stimmt exakt mit dem Fit-Modell überein.
+        // The SOS matches the fit model exactly.
         for (&f, &t) in freqs.iter().zip(&target_db) {
             let sos_db = res_topo.sos.magnitude_db_hz(f, fs).unwrap();
             let mut pred = res_topo.global_gain_db;
@@ -1182,7 +1471,7 @@ mod tests {
             assert!((sos_db - pred).abs() < 1e-10, "f={f}, sos={sos_db}, pred={pred}, t={t}");
         }
 
-        // B) Vollautomatisches Seeding (fit_eq_auto) auf der 10-Band-Zielkurve.
+        // B) Fully automatic seeding (fit_eq_auto) on the 10-band target curve.
         let res_auto = fit_eq_auto(&freqs, &target_db, 8, true, true, cfg).unwrap();
         assert!(
             res_auto.rms_error_db < 0.15,
@@ -1191,7 +1480,7 @@ mod tests {
         );
         assert!(res_auto.sos.is_stable());
 
-        // C) 12 reine Peaking-Sektionen über abwärtskompatibles fit_parametric_eq.
+        // C) 12 pure peaking sections via the backward-compatible fit_parametric_eq.
         let pk12_init: Vec<EqSection> = (0..12)
             .map(|i| EqSection {
                 f0_hz: 40.0 * (400.0_f64).powf(i as f64 / 11.0),

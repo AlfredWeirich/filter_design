@@ -20,10 +20,15 @@
 //! Ideal-vs-E24 component deviation table.
 //!
 //! # Usage
-//! - Interactive window: `cargo run -p filter_design_lsp --example 01_lc_losses_and_eseries`
-//! - Open in browser:    `cargo run -p filter_design_lsp --example 01_lc_losses_and_eseries -- --browser`
-//! - Save static HTML:   `cargo run -p filter_design_lsp --example 01_lc_losses_and_eseries -- --save-html <path>`
-//! - Save SVG schematic: `cargo run -p filter_design_lsp --example 01_lc_losses_and_eseries -- --save-svg <path>`
+//! - Interactive window: `cargo run --release -p filter_design_lsp --example 01_lc_losses_and_eseries --features schematic`
+//! - Open in browser:    `cargo run --release -p filter_design_lsp --example 01_lc_losses_and_eseries --features schematic -- --browser`
+//! - Save static HTML:   `cargo run --release -p filter_design_lsp --example 01_lc_losses_and_eseries --features schematic -- --save-html <path>`
+//! - Save SVG schematic: `cargo run --release -p filter_design_lsp --example 01_lc_losses_and_eseries --features schematic -- --save-svg <path>`
+//!
+//! # Expected Output
+//! The terminal shows an ASCII schematic and bill of materials plus numeric comparison tables
+//! (see the `println!` calls below), then the 2x3 dashboard is opened or exported. `--save-html`
+//! and `--save-svg` print a `Saved ...: <path>` confirmation line instead of opening a window.
 
 use std::error::Error;
 

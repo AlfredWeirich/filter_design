@@ -1,16 +1,18 @@
-//! Nichtlineare Optimierung, Treiber-Identifikation und Extremwertsuche für passive LC-Filter
-//! und Lautsprecherweichen auf Basis von [`chifit`] (Feature `fitting`).
+//! Nonlinear optimisation, driver identification and extremum search for passive LC filters and
+//! loudspeaker crossovers (feature `fitting`). Submodules: [`extrema`], [`driver_id`], [`crossover_opt`].
 //!
-//! * [`extrema`]: Exakte 1D-Extremwertsuche (Gitter + Brent) für $Z_{\min}$, $I_{\max}$, $P_{\text{loss},\max}$ und Ripple.
-//! * [`driver_id`]: Multi-Channel-Impedanzfit (Re/Im) eines Lautsprecher-Treibers und Zobel-Tuning.
-//! * [`crossover_opt`]: Nachoptimierung realer 3-Wege-Weichen (E-Reihen-Retuning, Impedanz-Boden).
+//! Built on [`chifit`].
 //!
-//! # Log-Reparametrisierung
-//! Alle Bauteilwerte werden intern als $\theta = \ln x$ optimiert ($x = e^{\theta} > 0$). Dadurch bleiben
-//! $R$, $L$, $C$ strikt positiv und Größenordnungsunterschiede von mehreren Dekaden werden auf
-//! vergleichbare relative Änderungen abgebildet.
+//! * [`extrema`]: exact 1D extremum search (grid + Brent) for $Z_{\min}$, $I_{\max}$, $P_{\text{loss},\max}$ and ripple.
+//! * [`driver_id`]: multi-channel (Re/Im) impedance fit of a loudspeaker driver and Zobel tuning.
+//! * [`crossover_opt`]: post-optimisation of real 3-way crossovers (E-series retuning, impedance floor).
 //!
-//! # Beispiel (Zobel-Tuning auf realem Tieftöner)
+//! # Log reparametrisation
+//! All component values are optimised internally as $\theta = \ln x$ ($x = e^{\theta} > 0$). This keeps
+//! $R$, $L$, $C$ strictly positive and maps magnitude differences of several decades onto
+//! comparable relative changes.
+//!
+//! # Example (Zobel tuning on a real woofer)
 //!
 //! ```rust
 //! use filter_design_lsp::{SpeakerDriverLoad, tune_zobel};

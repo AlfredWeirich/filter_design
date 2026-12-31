@@ -1,69 +1,101 @@
-//! Domänenspezifische Fehlertypen für passive LC-Synthese, Lautsprecherweichen,
-//! Netzwerk-Simulation und Optimierung in `filter_design_lsp`.
+//! Domain-specific error types for passive LC synthesis, loudspeaker crossovers,
+//! network simulation and optimization in `filter_design_lsp`.
 
 use filter_design::FilterError;
 use thiserror::Error;
 
-/// Einheitlicher Ergebnistyp für sämtliche Operationen in `filter_design_lsp`.
+/// Unified result type for all operations in `filter_design_lsp`.
+///
+/// # Examples
+/// ```
+/// use filter_design_lsp::{ESeries, LspResult};
+///
+/// fn round(value: f64) -> LspResult<f64> {
+///     ESeries::E12.quantize(value)
+/// }
+/// assert!(round(4.6e-3).is_ok());
+/// assert!(round(-1.0).is_err());
+/// ```
 pub type LspResult<T> = Result<T, LspError>;
 
-/// Fehler bei der passiven LC-Synthese, Bauteil-Validierung, Simulation oder Optimierung.
+/// Error during passive LC synthesis, component validation, simulation or optimization.
+///
+/// # Examples
+/// ```
+/// use filter_design_lsp::{ESeries, LspError};
+///
+/// let err = ESeries::E12.quantize(0.0).unwrap_err();
+/// assert!(matches!(err, LspError::InvalidComponentValue { .. }));
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum LspError {
-    /// Durchgereichter DSP-/Mathematikfehler aus dem Basis-Crate [`filter_design`].
+    /// DSP/math error passed through from the base crate [`filter_design`].
     #[error(transparent)]
     Dsp(FilterError),
 
-    /// Ein physikalischer Bauteil-, Abschluss- oder Simulationsparameter ist ungültig.
+    /// A physical component, termination or simulation parameter is invalid.
     #[error("Ungültiger Bauteil-/Parameterwert {name} = {value}")]
     InvalidComponentValue {
-        /// Name des betroffenen Parameters.
+        /// Name of the affected parameter.
         name: &'static str,
-        /// Übergebener ungültiger Wert.
+        /// The invalid value that was supplied.
         value: f64,
     },
 
-    /// Die passive Netzwerksynthese oder AC-/Transient-Auswertung ist fehlgeschlagen.
+    /// Passive network synthesis or AC/transient evaluation failed.
     #[error("Passive Synthese / Simulation fehlgeschlagen: {0}")]
     SynthesisFailed(String),
 
-    /// Fehler während einer nichtlinearen Parameter-Optimierung.
+    /// Error during a nonlinear parameter optimization.
     #[error("Optimierung fehlgeschlagen: {0}")]
     OptimizationFailed(String),
 
-    /// Der angegebene Weichenzweig-Index liegt außerhalb von `0..num_ways`.
+    /// The given crossover-way index is outside `0..num_ways`.
     #[error("Zweig-Index {index} liegt außerhalb von 0..{num_ways}")]
     WayIndexOutOfBounds {
-        /// Übergebener Index.
+        /// The index that was supplied.
         index: usize,
-        /// Tatsächliche Anzahl der Zweige.
+        /// Actual number of ways.
         num_ways: usize,
     },
 
-    /// Ein angefordertes Bauteil-Label existiert im angegebenen Zweig nicht.
+    /// A requested component label does not exist in the given way.
     #[error("Bauteil mit Label '{0}' wurde nicht gefunden")]
     ComponentNotFound(String),
 
-    /// Beim Kaskadieren zweier Filter ist mindestens ein Bauteil-Label doppelt vorhanden.
+    /// At least one component label occurs twice after cascading two filters.
     #[error("Doppeltes Bauteil-Label '{0}' nach Filter-Kaskadierung")]
     DuplicateComponentLabel(String),
 
-    /// Fehler beim Lesen oder Schreiben einer Datei.
+    /// Error while reading or writing a file.
     #[error("Datei-Ein-/Ausgabefehler: {0}")]
     IoError(String),
 
-    /// Format- oder Wertefehler beim Einlesen einer `.frd`- oder `.zma`-Messdatei.
+    /// Format or value error while parsing a `.frd` or `.zma` measurement file.
     #[error("Formatfehler in Messdatei (Zeile {line}): {message}")]
     MeasurementParseError {
-        /// Einbasierte Zeilennummer in der Eingabedatei.
+        /// One-based line number in the input file.
         line: usize,
-        /// Beschreibung des Formatfehlers.
+        /// Description of the format error.
         message: String,
     },
 }
 
 impl From<FilterError> for LspError {
+    /// Converts a base-crate [`FilterError`], mapping `OptimizationFailed` to
+    /// [`LspError::OptimizationFailed`] and wrapping every other error in [`LspError::Dsp`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_lsp::{FilterError, LspError};
+    ///
+    /// let e: LspError = FilterError::OptimizationFailed("diverged".to_owned()).into();
+    /// assert_eq!(e, LspError::OptimizationFailed("diverged".to_owned()));
+    ///
+    /// let e: LspError = FilterError::InvalidQualityFactor(-1.0).into();
+    /// assert!(matches!(e, LspError::Dsp(_)));
+    /// ```
     fn from(err: FilterError) -> Self {
         match err {
             FilterError::OptimizationFailed(msg) => Self::OptimizationFailed(msg),

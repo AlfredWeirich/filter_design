@@ -1,7 +1,7 @@
-//! Identifikation von Lautsprecher-Treibern aus gemessenen komplexen Impedanzkurven
-//! (gekoppelter Real-/Imaginärteil-Fit, gewichtet) sowie Tuning des RC-Zobel-Glieds.
+//! Loudspeaker driver identification from measured complex impedance curves (5-, 6- and 7-parameter
+//! models, weighted real/imaginary least squares with $1\sigma$ statistics) and RC Zobel tuning.
 //!
-//! Modell: $Z(j\omega) = R_e + j\omega L_e + \left(\frac{1}{R_{\text{es}}} + j\omega C_{\text{mes}} + \frac{1}{j\omega L_{\text{ces}}}\right)^{-1}$.
+//! Model: $Z(j\omega) = R_e + j\omega L_e + \left(\frac{1}{R_{\text{es}}} + j\omega C_{\text{mes}} + \frac{1}{j\omega L_{\text{ces}}}\right)^{-1}$.
 
 use core::f64::consts::{FRAC_PI_2, TAU};
 use chifit::nalgebra::SVector;
@@ -16,7 +16,7 @@ use crate::io::ZmaCurve;
 pub use crate::io::ImpedanceMeasurement;
 use crate::lc::{DriverResonance, SpeakerDriverLoad, VoiceCoilHfModel};
 
-/// Messkanal einer komplexen Impedanz: Real- oder Imaginärteil bei Kreisfrequenz $\omega$ ($\text{rad/s}$).
+/// Measurement channel of a complex impedance: real or imaginary part at angular frequency $\omega$ ($\text{rad/s}$).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ImpedanceChannel {
     /// $\operatorname{Re}\{Z(\omega)\}$ in $\Omega$.
@@ -25,30 +25,30 @@ pub enum ImpedanceChannel {
     Imag(f64),
 }
 
-/// Auswahl des Hochfrequenz-Schwingspulenmodells für den Impedanzfit.
+/// Selection of the high-frequency voice-coil model used for the impedance fit.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriverHfFitKind {
     /// 5 Parameter: `[R_e, L_e, R_es, L_ces, C_mes]`.
     Simple,
-    /// 6 Parameter (Leach-Semi-Induktivität): `[R_e, K_e, n_e, R_es, L_ces, C_mes]`.
+    /// 6 parameters (Leach semi-inductance): `[R_e, K_e, n_e, R_es, L_ces, C_mes]`.
     Leach,
-    /// 7 Parameter (kausales Wirbelstromnetzwerk $L_2 \parallel R_2$): `[R_e, L_e, R_es, L_ces, C_mes, L_2, R_2]`.
+    /// 7 parameters (causal eddy-current network $L_2 \parallel R_2$): `[R_e, L_e, R_es, L_ces, C_mes, L_2, R_2]`.
     EddyLr2,
 }
 
-/// Ergebnis eines erweiterten 5-, 6- oder 7-Parameter-Treiber-Impedanzfits.
+/// Result of an extended 5-, 6- or 7-parameter driver impedance fit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExtendedDriverFitResult {
     /// Identifiziertes Treibermodell inkl. [`VoiceCoilHfModel`].
     pub driver: SpeakerDriverLoad,
     /// Verwendete HF-Modellklasse.
     pub model_kind: DriverHfFitKind,
-    /// Namen der gefitteten Parameter in derselben Reihenfolge wie `param_values`.
+    /// Names of the fitted parameters, in the same order as `param_values`.
     pub param_names: Vec<&'static str>,
     /// Optimierte Parameterwerte in SI-Einheiten.
     pub param_values: Vec<f64>,
-    /// $1\sigma$-Standardfehler der Parameter in SI-Einheiten.
+    /// $1\sigma$ standard errors of the parameters in SI units.
     pub std_errors: Vec<f64>,
     /// Relative $1\sigma$-Fehler.
     pub rel_std_errors: Vec<f64>,
@@ -56,14 +56,35 @@ pub struct ExtendedDriverFitResult {
     pub reduced_chi_squared: f64,
     /// Freiheitsgrade.
     pub dof: usize,
-    /// `true`, wenn der Solver regulär konvergiert ist.
+    /// `true` if the solver converged regularly.
     pub converged: bool,
-    /// Anzahl der Modellauswertungen.
+    /// Number of model evaluations.
     pub evaluations: usize,
 }
 
 impl ExtendedDriverFitResult {
     /// Mechanische Resonanzfrequenz $f_s = 1 / (2\pi\sqrt{L_{\text{ces}} C_{\text{mes}}})$ in $\text{Hz}$.
+    ///
+    /// # Returns
+    /// `Some(f_s)`, or `None` if the driver has no mechanical resonance.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::*;
+    /// # let res = DriverResonance::from_thiele_small(6.2, 38.0, 4.2, 0.38)?;
+    /// # let drv = SpeakerDriverLoad::new(6.2, 1.2e-3, Some(res))?;
+    /// # let meas: Vec<ImpedanceMeasurement> = (0..60).map(|i| {
+    /// #     let f = 10.0 * 2_000.0_f64.powf(i as f64 / 59.0);
+    /// #     ImpedanceMeasurement { freq_hz: f, z: drv.impedance(std::f64::consts::TAU * f) }
+    /// # }).collect();
+    /// let kind = DriverHfFitKind::Simple;
+    /// let guess = guess_driver_model_from_measurement(&meas, kind)?;
+    /// let fit = fit_driver_impedance_model(&meas, &guess, kind, DriverFitConfig::default())?;
+    /// let fs = fit.resonance_frequency_hz().unwrap();
+    /// assert!((fs - 38.0).abs() < 0.5);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn resonance_frequency_hz(&self) -> Option<f64> {
         self.driver
             .resonance
@@ -71,12 +92,12 @@ impl ExtendedDriverFitResult {
     }
 }
 
-/// Konfiguration des Treiber-Impedanzfits.
+/// Configuration of the driver impedance fit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DriverFitConfig {
     /// Relative Messunsicherheit $\sigma = \text{rel\_sigma} \cdot |Z|$ (z. B. `0.015` = 1,5 %).
     pub rel_sigma: f64,
-    /// Geduld des Levenberg-Marquardt-Solvers.
+    /// Patience of the Levenberg-Marquardt solver.
     pub patience: usize,
 }
 
@@ -89,27 +110,49 @@ impl Default for DriverFitConfig {
     }
 }
 
-/// Ergebnis des 5-Parameter-Treiberfits.
+/// Result of the 5-parameter driver fit.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DriverFitResult {
     /// Identifiziertes Treibermodell.
     pub driver: SpeakerDriverLoad,
-    /// $1\sigma$-Standardfehler der Parameter `[R_e, L_e, R_es, L_ces, C_mes]` in SI-Einheiten.
+    /// $1\sigma$ standard errors of the parameters `[R_e, L_e, R_es, L_ces, C_mes]` in SI units.
     pub std_errors: [f64; 5],
-    /// Relative $1\sigma$-Fehler (Standardabweichung der Log-Parameter).
+    /// Relative $1\sigma$ errors (standard deviation of the log parameters).
     pub rel_std_errors: [f64; 5],
     /// Reduziertes $\chi^2_\nu$.
     pub reduced_chi_squared: f64,
     /// Freiheitsgrade.
     pub dof: usize,
-    /// `true`, wenn der Solver regulär konvergiert ist.
+    /// `true` if the solver converged regularly.
     pub converged: bool,
-    /// Anzahl der Modellauswertungen.
+    /// Number of model evaluations.
     pub evaluations: usize,
 }
 
 impl DriverFitResult {
     /// Parametervektor `[R_e, L_e, R_es, L_ces, C_mes]` in SI-Einheiten.
+    ///
+    /// # Returns
+    /// `[R_e, L_e, R_es, L_ces, C_mes]`; the resonance entries are `NaN` if the driver has none.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::*;
+    /// # use num_complex::Complex64;
+    /// # let res = DriverResonance::from_thiele_small(6.2, 38.0, 4.2, 0.38)?;
+    /// # let drv = SpeakerDriverLoad::new(6.2, 1.2e-3, Some(res))?;
+    /// # let meas: Vec<ImpedanceMeasurement> = (0..60).map(|i| {
+    /// #     let f = 10.0 * 2_000.0_f64.powf(i as f64 / 59.0);
+    /// #     ImpedanceMeasurement { freq_hz: f, z: drv.impedance(std::f64::consts::TAU * f) }
+    /// # }).collect();
+    /// let guess = guess_driver_from_measurement(&meas)?;
+    /// let fit = fit_driver_impedance(&meas, &guess, DriverFitConfig::default())?;
+    /// let p = fit.params();
+    /// assert_eq!(p.len(), 5);
+    /// assert!((p[0] - fit.driver.re_ohm).abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn params(&self) -> [f64; 5] {
         let res = self.driver.resonance.unwrap_or(DriverResonance {
             r_es_ohm: f64::NAN,
@@ -126,6 +169,26 @@ impl DriverFitResult {
     }
 
     /// Mechanische Resonanzfrequenz $f_s = 1 / (2\pi\sqrt{L_{\text{ces}} C_{\text{mes}}})$ in $\text{Hz}$.
+    ///
+    /// # Returns
+    /// `Some(f_s)`, or `None` if the driver has no mechanical resonance.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::*;
+    /// # let res = DriverResonance::from_thiele_small(6.2, 38.0, 4.2, 0.38)?;
+    /// # let drv = SpeakerDriverLoad::new(6.2, 1.2e-3, Some(res))?;
+    /// # let meas: Vec<ImpedanceMeasurement> = (0..60).map(|i| {
+    /// #     let f = 10.0 * 2_000.0_f64.powf(i as f64 / 59.0);
+    /// #     ImpedanceMeasurement { freq_hz: f, z: drv.impedance(std::f64::consts::TAU * f) }
+    /// # }).collect();
+    /// # let guess = guess_driver_from_measurement(&meas)?;
+    /// # let fit = fit_driver_impedance(&meas, &guess, DriverFitConfig::default())?;
+    /// let fs = fit.resonance_frequency_hz().unwrap();
+    /// assert!((fs - 38.0).abs() < 0.5);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn resonance_frequency_hz(&self) -> Option<f64> {
         self.driver
             .resonance
@@ -258,12 +321,38 @@ fn validate_measurements(meas: &[ImpedanceMeasurement], min_len: usize) -> LspRe
     Ok(())
 }
 
-/// Schätzt aus einer Impedanzmessung robuste Startwerte für [`fit_driver_impedance`].
+/// Estimates robust start values from an impedance measurement for [`fit_driver_impedance`].
 ///
-/// * $R_e$: Minimum von $\operatorname{Re}\{Z\}$,
-/// * $f_s$ und $R_{\text{es}}$: Maximum von $\operatorname{Re}\{Z\}$,
-/// * $L_e$: Imaginärteil am höchsten Messpunkt,
-/// * $Q_{ms}$: Halbwertsbreite der Resonanzüberhöhung.
+/// * $R_e$: minimum of $\operatorname{Re}\{Z\}$,
+/// * $f_s$ and $R_{\text{es}}$: maximum of $\operatorname{Re}\{Z\}$,
+/// * $L_e$: imaginary part at the highest measurement point,
+/// * $Q_{ms}$: half-power width of the resonance peak.
+///
+/// # Arguments
+/// * `meas` – measured complex impedance points (`freq_hz > 0`, finite `z`).
+///
+/// # Returns
+/// A [`SpeakerDriverLoad`] with resonance parameters, usable as `initial` for [`fit_driver_impedance`].
+///
+/// # Errors
+/// Returns an [`LspError`] if there are fewer than 8 valid points or no resonance peak is found.
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::*;
+/// # use num_complex::Complex64;
+/// # let res = DriverResonance::from_thiele_small(6.2, 38.0, 4.2, 0.38)?;
+/// # let drv = SpeakerDriverLoad::new(6.2, 1.2e-3, Some(res))?;
+/// # let meas: Vec<ImpedanceMeasurement> = (0..60).map(|i| {
+/// #     let f = 10.0 * 2_000.0_f64.powf(i as f64 / 59.0);
+/// #     ImpedanceMeasurement { freq_hz: f, z: drv.impedance(std::f64::consts::TAU * f) }
+/// # }).collect();
+/// let guess = guess_driver_from_measurement(&meas)?;
+/// assert!((guess.re_ohm - 6.2).abs() < 0.6);
+/// assert!(guess.resonance.is_some());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn guess_driver_from_measurement(
     meas: &[ImpedanceMeasurement],
 ) -> LspResult<SpeakerDriverLoad> {
@@ -287,7 +376,7 @@ pub fn guess_driver_from_measurement(
     let le = (hf.z.im / (TAU * hf.freq_hz)).max(1e-6);
     let res = (peak.z.re - re).max(0.2 * re);
 
-    // Halbwertsbreite von |Z - R_e - jωL_e| um die Resonanz.
+    // Half-power width of |Z - R_e - jωL_e| around the resonance.
     let mut curve: Vec<(f64, f64)> = meas
         .iter()
         .map(|m| {
@@ -330,11 +419,42 @@ pub fn guess_driver_from_measurement(
     SpeakerDriverLoad::new(re, le, Some(resonance))
 }
 
-/// Identifiziert $[R_e, L_e, R_{\text{es}}, L_{\text{ces}}, C_{\text{mes}}]$ aus einer gemessenen
-/// Impedanzkurve (gekoppelter Real-/Imaginärteil-WLS-Fit mit $1\sigma$-Statistik).
+/// Identifies $[R_e, L_e, R_{\text{es}}, L_{\text{ces}}, C_{\text{mes}}]$ from a measured
+/// impedance curve (coupled real/imaginary-part WLS fit with $1\sigma$ statistics).
 ///
-/// `initial` liefert die Startwerte (siehe [`guess_driver_from_measurement`]) und muss eine
-/// mechanische Resonanz enthalten.
+/// `initial` provides the start values (see [`guess_driver_from_measurement`]) and must contain
+/// a mechanical resonance.
+///
+/// # Arguments
+/// * `meas` – measured complex impedance points (`freq_hz > 0`, finite `z`).
+/// * `initial` – start values (must contain a mechanical resonance).
+/// * `config` – measurement uncertainty and solver patience.
+///
+/// # Returns
+/// A [`DriverFitResult`] with the identified driver, $1\sigma$ errors and $\chi^2_\nu$.
+///
+/// # Errors
+/// Returns an [`LspError`] for too few points, invalid `rel_sigma`, a missing resonance in
+/// `initial`, or solver failure.
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::*;
+/// # use num_complex::Complex64;
+/// # let res = DriverResonance::from_thiele_small(6.2, 38.0, 4.2, 0.38)?;
+/// # let drv = SpeakerDriverLoad::new(6.2, 1.2e-3, Some(res))?;
+/// # let meas: Vec<ImpedanceMeasurement> = (0..60).map(|i| {
+/// #     let f = 10.0 * 2_000.0_f64.powf(i as f64 / 59.0);
+/// #     ImpedanceMeasurement { freq_hz: f, z: drv.impedance(std::f64::consts::TAU * f) }
+/// # }).collect();
+/// let guess = guess_driver_from_measurement(&meas)?;
+/// let fit = fit_driver_impedance(&meas, &guess, DriverFitConfig::default())?;
+/// assert!((fit.driver.re_ohm - 6.2).abs() < 0.05);
+/// assert!((fit.resonance_frequency_hz().unwrap() - 38.0).abs() < 0.5);
+/// assert_eq!(fit.dof, 2 * 60 - 5);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn fit_driver_impedance(
     meas: &[ImpedanceMeasurement],
     initial: &SpeakerDriverLoad,
@@ -406,7 +526,34 @@ pub fn fit_driver_impedance(
     })
 }
 
-/// Schätzt robuste Startwerte für eine beliebige [`DriverHfFitKind`]-Modellklasse.
+/// Estimates robust start values for an arbitrary [`DriverHfFitKind`] model class.
+///
+/// # Arguments
+/// * `meas` – measured complex impedance points (`freq_hz > 0`, finite `z`).
+/// * `kind` – high-frequency voice-coil model class the start values are prepared for.
+///
+/// # Returns
+/// A [`SpeakerDriverLoad`] whose HF model matches `kind`.
+///
+/// # Errors
+/// Returns an [`LspError`] as for [`guess_driver_from_measurement`], or if the HF estimate fails.
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::*;
+/// # use num_complex::Complex64;
+/// # let res = DriverResonance::from_thiele_small(6.2, 38.0, 4.2, 0.38)?;
+/// # let drv = SpeakerDriverLoad::new(6.2, 1.2e-3, Some(res))?;
+/// # let meas: Vec<ImpedanceMeasurement> = (0..60).map(|i| {
+/// #     let f = 10.0 * 2_000.0_f64.powf(i as f64 / 59.0);
+/// #     ImpedanceMeasurement { freq_hz: f, z: drv.impedance(std::f64::consts::TAU * f) }
+/// # }).collect();
+/// let simple = guess_driver_model_from_measurement(&meas, DriverHfFitKind::Simple)?;
+/// let leach = guess_driver_model_from_measurement(&meas, DriverHfFitKind::Leach)?;
+/// assert!(simple.resonance.is_some() && leach.resonance.is_some());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn guess_driver_model_from_measurement(
     meas: &[ImpedanceMeasurement],
     kind: DriverHfFitKind,
@@ -473,8 +620,41 @@ fn build_impedance_channels(
     (x, y, sigma)
 }
 
-/// Identifiziert ein 5-, 6- (`Leach`) oder 7-Parameter-Treibermodell (`EddyLr2`) aus komplexen
-/// Impedanzmessungen.
+/// Identifies a 5-, 6- (`Leach`) or 7-parameter (`EddyLr2`) driver model from complex
+/// impedance measurements.
+///
+/// # Arguments
+/// * `meas` – measured complex impedance points (`freq_hz > 0`, finite `z`).
+/// * `initial` – start values (see [`guess_driver_model_from_measurement`]).
+/// * `kind` – model class (5, 6 or 7 parameters).
+/// * `config` – measurement uncertainty and solver patience.
+///
+/// # Returns
+/// An [`ExtendedDriverFitResult`] with named parameters, errors and fit statistics.
+///
+/// # Errors
+/// Returns an [`LspError`] for too few points, invalid `rel_sigma`, a missing resonance in
+/// `initial`, or solver failure.
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::*;
+/// # use num_complex::Complex64;
+/// # let res = DriverResonance::from_thiele_small(6.2, 38.0, 4.2, 0.38)?;
+/// # let drv = SpeakerDriverLoad::new(6.2, 1.2e-3, Some(res))?;
+/// # let meas: Vec<ImpedanceMeasurement> = (0..60).map(|i| {
+/// #     let f = 10.0 * 2_000.0_f64.powf(i as f64 / 59.0);
+/// #     ImpedanceMeasurement { freq_hz: f, z: drv.impedance(std::f64::consts::TAU * f) }
+/// # }).collect();
+/// let kind = DriverHfFitKind::Simple;
+/// let guess = guess_driver_model_from_measurement(&meas, kind)?;
+/// let fit = fit_driver_impedance_model(&meas, &guess, kind, DriverFitConfig::default())?;
+/// assert_eq!(fit.param_names.len(), 5);
+/// assert_eq!(fit.param_values.len(), fit.std_errors.len());
+/// assert!((fit.resonance_frequency_hz().unwrap() - 38.0).abs() < 0.5);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn fit_driver_impedance_model(
     meas: &[ImpedanceMeasurement],
     initial: &SpeakerDriverLoad,
@@ -675,7 +855,35 @@ pub fn fit_driver_impedance_model(
     }
 }
 
-/// Führt Startwertschätzung und Treiber-Impedanzfit direkt auf einer `.zma`-Kurve aus.
+/// Runs start-value estimation and the driver impedance fit directly on a `.zma` curve.
+///
+/// # Arguments
+/// * `zma` – parsed `.zma` impedance curve.
+/// * `kind` – model class (5, 6 or 7 parameters).
+/// * `config` – measurement uncertainty and solver patience.
+///
+/// # Returns
+/// An [`ExtendedDriverFitResult`].
+///
+/// # Errors
+/// Returns an [`LspError`] if guessing or fitting fails (see [`fit_driver_impedance_model`]).
+///
+/// # Examples
+///
+/// ```
+/// # use filter_design_lsp::*;
+/// # use num_complex::Complex64;
+/// # let res = DriverResonance::from_thiele_small(6.2, 38.0, 4.2, 0.38)?;
+/// # let drv = SpeakerDriverLoad::new(6.2, 1.2e-3, Some(res))?;
+/// # let meas: Vec<ImpedanceMeasurement> = (0..60).map(|i| {
+/// #     let f = 10.0 * 2_000.0_f64.powf(i as f64 / 59.0);
+/// #     ImpedanceMeasurement { freq_hz: f, z: drv.impedance(std::f64::consts::TAU * f) }
+/// # }).collect();
+/// let zma = ZmaCurve::from_measurements(&meas)?;
+/// let fit = fit_driver_zma(&zma, DriverHfFitKind::Simple, DriverFitConfig::default())?;
+/// assert!((fit.driver.re_ohm - 6.2).abs() < 0.1);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn fit_driver_zma(
     zma: &ZmaCurve,
     kind: DriverHfFitKind,
@@ -686,16 +894,16 @@ pub fn fit_driver_zma(
     fit_driver_impedance_model(&meas, &guess, kind, config)
 }
 
-/// Ergebnis des Zobel-Tunings.
+/// Result of the Zobel tuning.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ZobelFitResult {
     /// Optimaler Zobel-Widerstand $R_z$ in $\Omega$.
     pub r_ohm: f64,
-    /// Optimale Zobel-Kapazität $C_z$ in $\text{F}$.
+    /// Optimal Zobel capacitance $C_z$ in $\text{F}$.
     pub c_farad: f64,
-    /// Maximale relative Abweichung $\max |Z - R_{\text{target}}| / R_{\text{target}}$ im Band ohne Zobel-Glied.
+    /// Maximum relative deviation $\max |Z - R_{\text{target}}| / R_{\text{target}}$ in the band without the Zobel network.
     pub max_rel_dev_before: f64,
-    /// Maximale relative Abweichung im Band mit optimiertem Zobel-Glied.
+    /// Maximum relative deviation in the band with the optimised Zobel network.
     pub max_rel_dev_after: f64,
 }
 
@@ -723,11 +931,34 @@ fn zobel_parallel(driver: &SpeakerDriverLoad, rz: f64, cz: f64, w: f64) -> Compl
     (zd * zz) / (zd + zz)
 }
 
-/// Optimiert das RC-Zobel-Glied $[R_z, C_z]$ parallel zum Treiber auf maximale Impedanzflachheit
-/// ($Z \to R_{\text{target}} + j0$) im Band `[f_lo_hz, f_hi_hz]`.
+/// Optimises the RC Zobel network $[R_z, C_z]$ in parallel with the driver for maximum impedance
+/// flatness ($Z \to R_{\text{target}} + j0$) in the band `[f_lo_hz, f_hi_hz]`.
 ///
-/// `r_target_ohm = None` verwendet $R_e$. Die Startwerte liefert die klassische Formel
-/// [`SpeakerDriverLoad::recommended_zobel`] (bzw. $R_e$ und $0{,}5\,\mu\text{F}$ bei $L_e = 0$).
+/// `r_target_ohm = None` uses $R_e$. Start values come from the classical formula
+/// [`SpeakerDriverLoad::recommended_zobel`] (or $R_e$ and $0.5\,\mu\text{F}$ if $L_e = 0$).
+///
+/// # Arguments
+/// * `driver` – driver to compensate.
+/// * `f_lo_hz`, `f_hi_hz` – flattening band in $\text{Hz}$ (`0 < f_lo_hz < f_hi_hz`).
+/// * `num_points` – number of log-spaced band points (at least 4).
+/// * `r_target_ohm` – target resistance; `None` uses $R_e$.
+///
+/// # Returns
+/// A [`ZobelFitResult`] with $R_z$, $C_z$ and the deviation before/after.
+///
+/// # Errors
+/// Returns an [`LspError`] for invalid band/target or too few points, or on solver failure.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design_lsp::{SpeakerDriverLoad, tune_zobel};
+/// let drv = SpeakerDriverLoad::new(6.4, 1.0e-3, None)?;
+/// let z = tune_zobel(&drv, 500.0, 20_000.0, 60, None)?;
+/// assert!(z.r_ohm > 0.0 && z.c_farad > 0.0);
+/// assert!(z.max_rel_dev_after < z.max_rel_dev_before);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn tune_zobel(
     driver: &SpeakerDriverLoad,
     f_lo_hz: f64,
@@ -807,7 +1038,7 @@ pub fn tune_zobel(
 mod tests {
     use super::*;
 
-    /// Deterministischer Gauß-Zufall (LCG + Box-Muller) für reproduzierbare Tests.
+    /// Deterministic Gaussian noise (LCG + Box-Muller) for reproducible tests.
     struct Lcg(u64);
     impl Lcg {
         fn uniform(&mut self) -> f64 {
@@ -860,7 +1091,7 @@ mod tests {
             let dev = (got[k] - truth[k]).abs() / fit.std_errors[k];
             assert!(
                 dev < 3.0,
-                "Parameter {k}: got={:e}, true={:e}, σ={:e}, Abweichung={dev:.2}σ",
+                "Parameter {k}: got={:e}, true={:e}, σ={:e}, deviation={dev:.2}σ",
                 got[k],
                 truth[k],
                 fit.std_errors[k]
@@ -919,7 +1150,7 @@ mod tests {
             patience: 300,
         };
 
-        // 1) Leach-Semi-Induktivitäts-Tieftöner (6 Parameter).
+        // 1) Leach semi-inductance woofer (6 parameters).
         let leach_true = SpeakerDriverLoad::new(6.2, 0.0, Some(res))
             .unwrap()
             .with_leach(0.012, 0.68)
@@ -955,7 +1186,7 @@ mod tests {
             );
         }
 
-        // 2) Wirbelstrom-Tieftöner L_e + L_2 || R_2 (7 Parameter).
+        // 2) Eddy-current woofer L_e + L_2 || R_2 (7 Parameter).
         let eddy_true = SpeakerDriverLoad::new(6.2, 0.45e-3, Some(res))
             .unwrap()
             .with_eddy_lr2(0.95e-3, 14.0)
@@ -992,8 +1223,8 @@ mod tests {
             );
         }
 
-        // 3) Zobel-Tuning auf Leach- (mathem. Minimax-Grenze ~12,6 % für 2-Element-RC bei R_e)
-        // und EddyLr2-Treibern.
+        // 3) Zobel tuning on Leach (mathematical minimax limit ~12.6 % for a 2-element RC at R_e)
+        // and EddyLr2 drivers.
         let leach_hf = SpeakerDriverLoad::new(6.2, 0.0, None)
             .unwrap()
             .with_leach(0.012, 0.68)
@@ -1006,7 +1237,7 @@ mod tests {
         assert!(
             z_leach.max_rel_dev_after < 0.20
                 && z_leach.max_rel_dev_after < 0.05 * z_leach.max_rel_dev_before,
-            "Leach-Zobel-Flachheit unzureichend: before={}, after={}",
+            "Leach-Zobel flatness insufficient: before={}, after={}",
             z_leach.max_rel_dev_before,
             z_leach.max_rel_dev_after
         );
@@ -1014,7 +1245,7 @@ mod tests {
         assert!(
             z_eddy.max_rel_dev_after < 0.15
                 && z_eddy.max_rel_dev_after < 0.02 * z_eddy.max_rel_dev_before,
-            "EddyLr2-Zobel-Flachheit unzureichend: before={}, after={}",
+            "EddyLr2-Zobel flatness insufficient: before={}, after={}",
             z_eddy.max_rel_dev_before,
             z_eddy.max_rel_dev_after
         );

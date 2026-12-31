@@ -1,5 +1,43 @@
-//! Passive LC-Filter: Synthese (geschlossene $g_k$-Formeln & Darlington-/Fujisawa-Synthese),
-//! reale Verlustmodelle, IEC-E-Reihen, Lautsprecher-Lasten und Zweipol-AC-Analyse.
+//! Passive LC filters: synthesis (closed-form $g_k$ formulas and Darlington/Fujisawa
+//! synthesis), realistic loss models, IEC E-series, loudspeaker loads and two-terminal AC
+//! analysis.
+//!
+//! The central type is [`LcFilter`]: an ordered ladder of [`LadderStage`]s (series, shunt or
+//! bridged-T branches built from [`TwoTerminal`] networks of [`PassiveComponent`]s) between a
+//! source/load [`TerminationSpec`] and a [`LoadModel`]. Filters are created either by synthesis
+//! ([`LcFilter::design`], [`LcFilter::design_from_mask`]) or from explicit building blocks
+//! ([`PiSection`], [`LcFilter::pi_chain`]) and can then be quantised to E-series values,
+//! equipped with realistic losses, extended with crossover helper networks (Zobel, L-pad, notch,
+//! baffle-step, bridged-T all-pass), analysed at arbitrary frequencies and exported as SPICE
+//! netlists or schematics.
+//!
+//! # Submodules
+//! * [`components`]: real inductors/capacitors, resistors, two-terminal networks, L-pads.
+//! * [`eseries`]: IEC 60063 E-series rounding.
+//! * [`load`]: loudspeaker driver and bass-reflex load models.
+//! * [`scaling`]: de-normalisation of prototype ladders.
+//! * `schematic` *(feature `schematic`)*: ASCII/SVG/raster schematics.
+//! * [`spice`]: SPICE netlist export.
+//! * [`synthesis`]: normalised low-pass prototype synthesis.
+//! * [`topology`]: termination, topology and stage placement types.
+//!
+//! # Examples
+//!
+//! ```
+//! use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+//!
+//! let filter = LcFilter::design(
+//!     FilterFamily::Butterworth,
+//!     3,
+//!     FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+//!     TerminationSpec::VoltageSource { load_ohm: 8.0 },
+//!     LcTopology::TSeriesFirst,
+//! )?;
+//! // Butterworth is -3.01 dB at the cutoff frequency (singly terminated: 0 dB at DC).
+//! assert!(filter.voltage_gain_db_hz(1.0).abs() < 0.01);
+//! assert!((filter.voltage_gain_db_hz(1_000.0) + 3.01).abs() < 0.05);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 pub mod components;
 pub mod eseries;
@@ -34,7 +72,28 @@ use num_complex::Complex64;
 
 use crate::error::{LspError, LspResult};
 
-/// Formatiert eine physikalische Bauteilgröße (`H`, `F`, `Ω`) ingenieurmäßig mit SI-Präfix.
+/// Formats a physical component value (`H`, `F`, `Ω`) in engineering style with an SI prefix.
+///
+/// Unknown units fall back to plain `{val:.3} {unit}` formatting; non-finite values are printed
+/// unchanged.
+///
+/// # Arguments
+/// * `val` - value in base SI units (henry, farad or ohm).
+/// * `unit` - unit string; one of `"H"`, `"F"`, `"Ω"` selects prefix scaling.
+///
+/// # Returns
+/// The formatted string, e.g. `"4.70 mH"`.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design_lsp::format_si;
+///
+/// assert_eq!(format_si(4.7e-3, "H"), "4.70 mH");
+/// assert_eq!(format_si(2.2e-6, "F"), "2.20 µF");
+/// assert_eq!(format_si(4_700.0, "Ω"), "4.70 kΩ");
+/// assert_eq!(format_si(1.5, "V"), "1.500 V");
+/// ```
 pub fn format_si(val: f64, unit: &str) -> String {
     if !val.is_finite() {
         return format!("{val} {unit}");
@@ -81,33 +140,81 @@ use crate::order::{FilterMaskSpec, OrderEstimate, OrderFamily, estimate_filter_o
 use crate::prototypes::FilterFamily;
 use crate::transform::FilterBand;
 
-/// Leih-Ansicht der vier Zweipol-Arme eines überbrückten T-Glieds ([`StagePlacement::BridgedT`]).
+/// Borrowed view of the four two-terminal arms of a bridged-T section
+/// ([`StagePlacement::BridgedT`]).
+///
+/// Obtained from [`LadderStage::as_bridged_t`].
+///
+/// # Examples
+///
+/// ```
+/// use filter_design_lsp::{LadderStage, PassiveComponent, RealCapacitor, TwoTerminal};
+///
+/// let c = |l: &str| -> Result<TwoTerminal, Box<dyn std::error::Error>> {
+///     Ok(TwoTerminal::Element(PassiveComponent::Capacitor(RealCapacitor::ideal(l, 1e-6)?)))
+/// };
+/// let stage = LadderStage::bridged_t(c("C1")?, c("C2")?, c("C3")?, c("C4")?);
+/// let arms = stage.as_bridged_t().expect("valid bridged-T stage");
+/// assert_eq!(arms.bridge, &c("C4")?);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BridgedTRef<'a> {
-    /// Linker Längsarm des T-Glieds (Eingang → Mittenknoten).
+    /// Left series arm of the T section (input → centre node).
     pub left_series: &'a TwoTerminal,
-    /// Rechter Längsarm des T-Glieds (Mittenknoten → Ausgang).
+    /// Right series arm of the T section (centre node → output).
     pub right_series: &'a TwoTerminal,
-    /// Querzweig vom Mittenknoten gegen Masse.
+    /// Shunt arm from the centre node to ground.
     pub center_shunt: &'a TwoTerminal,
-    /// Überbrückender Längszweig direkt vom Eingang zum Ausgang.
+    /// Bridging series arm running directly from input to output.
     pub bridge: &'a TwoTerminal,
 }
 
-/// Einzelnes Pi-Glied (`C_in` nach Masse – `L` in Serie – `C_out` nach Masse)
-/// zum Aufbau kaskadierter EMV-, Netzteil- oder Bildwellen-Pi-Ketten.
+/// A single pi section (`C_in` to ground – series `L` – `C_out` to ground) used to build
+/// cascaded EMC, power-supply or image-parameter pi chains.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design_lsp::PiSection;
+///
+/// let sec = PiSection::new(1e-6, 100e-6, 2e-6)?;
+/// assert_eq!(sec.l_henry, 100e-6);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PiSection {
-    /// Eingangsseitige Querkapazität in Farad ($> 0$).
+    /// Input-side shunt capacitance in farads ($> 0$).
     pub c_in_farad: f64,
-    /// Längsinduktivität in Henry ($> 0$).
+    /// Series inductance in henries ($> 0$).
     pub l_henry: f64,
-    /// Ausgangsseitige Querkapazität in Farad ($> 0$).
+    /// Output-side shunt capacitance in farads ($> 0$).
     pub c_out_farad: f64,
 }
 
 impl PiSection {
-    /// Erzeugt ein validiertes Pi-Glied (`C_in`, `L`, `C_out`).
+    /// Creates a validated pi section (`C_in`, `L`, `C_out`).
+    ///
+    /// # Arguments
+    /// * `c_in_farad` - input shunt capacitance in F.
+    /// * `l_henry` - series inductance in H.
+    /// * `c_out_farad` - output shunt capacitance in F.
+    ///
+    /// # Errors
+    /// Returns [`LspError::InvalidComponentValue`] if any value is not finite and strictly
+    /// positive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::PiSection;
+    ///
+    /// let sec = PiSection::new(1e-6, 100e-6, 2e-6)?;
+    /// assert_eq!((sec.c_in_farad, sec.c_out_farad), (1e-6, 2e-6));
+    /// assert!(PiSection::new(1e-6, 0.0, 2e-6).is_err());
+    /// assert!(PiSection::new(f64::NAN, 1e-6, 2e-6).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn new(c_in_farad: f64, l_henry: f64, c_out_farad: f64) -> LspResult<Self> {
         validate_pos_lc("c_in_farad", c_in_farad)?;
         validate_pos_lc("l_henry", l_henry)?;
@@ -119,13 +226,47 @@ impl PiSection {
         })
     }
 
-    /// Erzeugt ein symmetrisches Pi-Glied mit identischen Querkapazitäten `c_shunt_farad`.
+    /// Creates a symmetric pi section with identical shunt capacitances `c_shunt_farad`.
+    ///
+    /// # Errors
+    /// Returns [`LspError::InvalidComponentValue`] if a value is not finite and strictly
+    /// positive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::PiSection;
+    ///
+    /// let sec = PiSection::symmetric(1e-6, 50e-6)?;
+    /// assert_eq!(sec.c_in_farad, sec.c_out_farad);
+    /// assert!(PiSection::symmetric(-1e-6, 50e-6).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn symmetric(c_shunt_farad: f64, l_series_henry: f64) -> LspResult<Self> {
         Self::new(c_shunt_farad, l_series_henry, c_shunt_farad)
     }
 
-    /// Erzeugt ein klassisches Konstant-k-Bildwellen-Pi-Tiefpassglied (Zobel / m-Grundglied)
-    /// für Grenzfrequenz `cutoff_hz` und Nennimpedanz `r0_ohm`.
+    /// Creates a classic constant-k image-parameter pi low-pass section (Zobel / m-derived
+    /// prototype) for cutoff frequency `cutoff_hz` and nominal impedance `r0_ohm`.
+    ///
+    /// The element values are $L = R_0 / (\pi f_c)$ and $C = 1 / (2\pi f_c R_0)$.
+    ///
+    /// # Errors
+    /// Returns [`LspError::InvalidComponentValue`] if `cutoff_hz` or `r0_ohm` is not finite
+    /// and strictly positive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::PiSection;
+    ///
+    /// let sec = PiSection::image_lowpass(1_000.0, 8.0)?;
+    /// let l_expected = 8.0 / (std::f64::consts::PI * 1_000.0);
+    /// assert!((sec.l_henry - l_expected).abs() < 1e-12);
+    /// assert_eq!(sec.c_in_farad, sec.c_out_farad);
+    /// assert!(PiSection::image_lowpass(0.0, 8.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn image_lowpass(cutoff_hz: f64, r0_ohm: f64) -> LspResult<Self> {
         validate_pos_lc("cutoff_hz", cutoff_hz)?;
         validate_pos_lc("r0_ohm", r0_ohm)?;
@@ -142,17 +283,53 @@ fn validate_pos_lc(name: &'static str, value: f64) -> LspResult<()> {
     Ok(())
 }
 
-/// Eine einzelne Längs-, Querzweig- oder Bridged-T-Stufe innerhalb eines [`LcFilter`].
+/// A single series, shunt or bridged-T stage inside an [`LcFilter`].
+///
+/// # Examples
+///
+/// ```
+/// use filter_design_lsp::{
+///     LadderStage, PassiveComponent, RealInductor, StagePlacement, TwoTerminal,
+/// };
+///
+/// let l = RealInductor::ideal("L1", 1e-3)?;
+/// let stage = LadderStage {
+///     placement: StagePlacement::Series,
+///     branch: TwoTerminal::Element(PassiveComponent::Inductor(l)),
+/// };
+/// assert_eq!(stage.placement, StagePlacement::Series);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct LadderStage {
-    /// Einbaulage (Serie, Shunt gegen Masse oder überbrücktes T-Glied).
+    /// Placement of the stage (series, shunt to ground or bridged-T section).
     pub placement: StagePlacement,
-    /// Passiver Zweipol dieser Stufe.
+    /// Passive two-terminal network of this stage.
     pub branch: TwoTerminal,
 }
 
 impl LadderStage {
-    /// Erzeugt eine [`StagePlacement::BridgedT`]-Stufe aus den vier Teil-Zweipolen.
+    /// Creates a [`StagePlacement::BridgedT`] stage from its four sub-networks.
+    ///
+    /// Internally the arms are stored as a four-element [`TwoTerminal::Series`] in the order
+    /// `[left_series, right_series, center_shunt, bridge]`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{
+    ///     LadderStage, PassiveComponent, RealCapacitor, RealInductor, StagePlacement, TwoTerminal,
+    /// };
+    ///
+    /// let cap = |l: &str| -> Result<TwoTerminal, Box<dyn std::error::Error>> {
+    ///     Ok(TwoTerminal::Element(PassiveComponent::Capacitor(RealCapacitor::ideal(l, 1e-6)?)))
+    /// };
+    /// let ind = TwoTerminal::Element(PassiveComponent::Inductor(RealInductor::ideal("L1", 1e-3)?));
+    /// let stage = LadderStage::bridged_t(cap("C1")?, cap("C2")?, ind.clone(), ind);
+    /// assert_eq!(stage.placement, StagePlacement::BridgedT);
+    /// assert!(stage.as_bridged_t().is_some());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn bridged_t(
         left_series: TwoTerminal,
         right_series: TwoTerminal,
@@ -165,8 +342,24 @@ impl LadderStage {
         }
     }
 
-    /// Liefert eine typisierte Ansicht auf die vier Arme, sofern es sich um eine gültige
-    /// [`StagePlacement::BridgedT`]-Stufe handelt.
+    /// Returns a typed view of the four arms if this is a valid
+    /// [`StagePlacement::BridgedT`] stage, otherwise `None`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{
+    ///     LadderStage, PassiveComponent, RealInductor, StagePlacement, TwoTerminal,
+    /// };
+    ///
+    /// let l = RealInductor::ideal("L1", 1e-3)?;
+    /// let series = LadderStage {
+    ///     placement: StagePlacement::Series,
+    ///     branch: TwoTerminal::Element(PassiveComponent::Inductor(l)),
+    /// };
+    /// assert!(series.as_bridged_t().is_none());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn as_bridged_t(&self) -> Option<BridgedTRef<'_>> {
         if self.placement != StagePlacement::BridgedT {
             return None;
@@ -185,7 +378,7 @@ impl LadderStage {
     }
 }
 
-/// Löst eine belastete [`BridgedTRef`]-Stufe exakt (inkl. degenerierter DC-/Kurzschlussfälle).
+/// Exact solution of a loaded [`BridgedTRef`] stage (including degenerate DC/short-circuit cases).
 pub(crate) struct BridgedTSolution {
     pub z_in: Complex64,
     pub v_right_over_v_left: Complex64,
@@ -193,8 +386,9 @@ pub(crate) struct BridgedTSolution {
 }
 
 impl BridgedTSolution {
-    /// Berechnet Knoten- und Armgrößen `[v_left_arm, v_right_arm, v_shunt_arm, v_bridge_arm]`
-    /// und `[i1, i2, i3, i4]` (mit `i1`: L→M, `i2`: M→R, `i3`: M→GND, `i4`: L→R) sowie `i_right`.
+    /// Computes node and arm quantities `[v_left_arm, v_right_arm, v_shunt_arm, v_bridge_arm]`
+    /// and `[i1, i2, i3, i4]` (with `i1`: L→M, `i2`: M→R, `i3`: M→GND, `i4`: L→R) as well as
+    /// `i_right`.
     pub(crate) fn solve_with_v_left(
         &self,
         v_left: Complex64,
@@ -204,7 +398,7 @@ impl BridgedTSolution {
         let [z1, z2, z3, z4] = self.z_arms;
         let zero = Complex64::new(0.0, 0.0);
 
-        // Fall A: Brücke kurzgeschlossen (z. B. ideale Brückenspule bei DC).
+        // Case A: bridge shorted (e.g. an ideal bridge inductor at DC).
         if z4.norm_sqr() <= 1e-50 {
             let v_right = v_left;
             let z12 = parallel_z(z1, z2);
@@ -240,7 +434,7 @@ impl BridgedTSolution {
             );
         }
 
-        // Fall B: Nachgeschalteter Kurzschluss (V_R = 0).
+        // Case B: downstream short circuit (V_R = 0).
         if z_after.norm_sqr() <= 1e-50 {
             let v_right = zero;
             let i4 = v_left / z4;
@@ -269,8 +463,8 @@ impl BridgedTSolution {
             );
         }
 
-        // Fall C: Exakte 2×2-Knotenanalyse für (V_M, V_R) — umgeht die Singularität Σ = 0
-        // bei interner T-Serienresonanz (z. B. Bridged-T-Allpass exakt auf f_0).
+        // Case C: exact 2×2 nodal analysis for (V_M, V_R) — avoids the singularity Σ = 0
+        // at internal T series resonance (e.g. bridged-T all-pass exactly at f_0).
         if z3.norm_sqr() <= 1e-50 {
             let v_right = v_left * self.v_right_over_v_left;
             let i_right = v_right / z_after;
@@ -322,7 +516,7 @@ impl BridgedTSolution {
             }
         }
 
-        // Fall D: Fallback über Stern-Dreieck-Transformation (z. B. wenn z1 == 0 oder z2 == 0).
+        // Case D: fallback via star-delta transformation (e.g. when z1 == 0 or z2 == 0).
         let sigma = z1 * z2 + z2 * z3 + z3 * z1;
         if sigma.norm_sqr() <= 1e-60 {
             let v_right = v_left * self.v_right_over_v_left;
@@ -370,7 +564,7 @@ pub(crate) fn analyze_bridged_t_loaded(
     let one = Complex64::new(1.0, 0.0);
     let zero = Complex64::new(0.0, 0.0);
 
-    // Fall A: Brücke kurzgeschlossen.
+    // Case A: bridge shorted.
     if z4.norm_sqr() <= 1e-50 {
         let z_t = parallel_z(z1, z2) + z3;
         return BridgedTSolution {
@@ -380,7 +574,7 @@ pub(crate) fn analyze_bridged_t_loaded(
         };
     }
 
-    // Fall B: Lastseitig kurzgeschlossen.
+    // Case B: shorted on the load side.
     if z_after.norm_sqr() <= 1e-50 {
         let z_t = z1 + parallel_z(z2, z3);
         return BridgedTSolution {
@@ -390,7 +584,7 @@ pub(crate) fn analyze_bridged_t_loaded(
         };
     }
 
-    // Fall C1: Mitten-Querzweig kurzgeschlossen (V_M = 0).
+    // Case C1: centre shunt arm shorted (V_M = 0).
     if z3.norm_sqr() <= 1e-50 {
         let z_right = parallel_z(z2, z_after);
         let z_tot = z4 + z_right;
@@ -406,7 +600,7 @@ pub(crate) fn analyze_bridged_t_loaded(
         };
     }
 
-    // Fall C2: Reguläre 2×2-Knotenanalyse (frei von der Σ = 0-Singularität bei T-Serienresonanz).
+    // Case C2: regular 2×2 nodal analysis (free of the Σ = 0 singularity at T series resonance).
     if z1.norm_sqr() > 1e-50 && z2.norm_sqr() > 1e-50 {
         let y1 = if z1.norm_sqr() >= 1e50 { zero } else { one / z1 };
         let y2 = if z2.norm_sqr() >= 1e50 { zero } else { one / z2 };
@@ -434,7 +628,7 @@ pub(crate) fn analyze_bridged_t_loaded(
         }
     }
 
-    // Fall D: Stern-Dreieck-Fallback für kurzgeschlossenen linken/rechten T-Arm.
+    // Case D: star-delta fallback for a shorted left/right T arm.
     let sigma = z1 * z2 + z2 * z3 + z3 * z1;
     if sigma.norm_sqr() <= 1e-60 {
         let z_l0 = if z1.norm_sqr() <= 1e-60 && z3.norm_sqr() <= 1e-60 {
@@ -499,21 +693,74 @@ pub(crate) fn analyze_bridged_t_loaded(
     }
 }
 
-/// Passives LC-Filter mit Abschlussbedingungen, optionalen Bauteilverlusten und Lastmodell.
+/// Passive LC filter with termination conditions, optional component losses and a load model.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+///
+/// let filter = LcFilter::design(
+///     FilterFamily::Butterworth,
+///     2,
+///     FilterBand::Lowpass { cutoff_hz: 2_000.0 },
+///     TerminationSpec::VoltageSource { load_ohm: 8.0 },
+///     LcTopology::TSeriesFirst,
+/// )?;
+/// assert_eq!(filter.stages.len(), 2);
+/// assert!(filter.voltage_gain_db_hz(100.0) > -0.1);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 pub struct LcFilter {
-    /// Quell- und Nennlast-Abschlussbedingungen.
+    /// Source and nominal-load termination conditions.
     pub termination: TerminationSpec,
-    /// Geordnete Filterstufen von der Quelle (Port 1) zur Last (Port 2).
+    /// Ordered filter stages from the source (port 1) to the load (port 2).
     pub stages: Vec<LadderStage>,
-    /// Reale oder ohmsche Abschlusslast am Ausgang.
+    /// Real or resistive termination load at the output.
     pub load: LoadModel,
 }
 
 impl LcFilter {
-    /// Synthetisiert ein passives LC-Filter für beliebige [`FilterFamily`], Ordnung `order`,
-    /// Zielband [`FilterBand`], [`TerminationSpec`] und [`LcTopology`]
-    /// (verwendet [`EvenOrderPrototypeMode::AutoTransformerless`]).
+    /// Synthesises a passive LC filter for an arbitrary [`FilterFamily`], order `order`,
+    /// target band [`FilterBand`], [`TerminationSpec`] and [`LcTopology`]
+    /// (uses [`EvenOrderPrototypeMode::AutoTransformerless`]).
+    ///
+    /// # Arguments
+    /// * `family` - approximation family (Butterworth, Chebyshev, Cauer, ...).
+    /// * `order` - prototype order (at most [`MAX_LC_ORDER`]).
+    /// * `band` - target band and cutoff frequencies in Hz.
+    /// * `termination` - source/load termination.
+    /// * `topology` - ladder topology (series-first T or shunt-first pi).
+    ///
+    /// # Errors
+    /// Returns an [`LspError`] if the parameters are invalid or the combination of order,
+    /// termination and topology is not realisable.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    ///
+    /// let filter = LcFilter::design(
+    ///     FilterFamily::Butterworth,
+    ///     3,
+    ///     FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    ///     TerminationSpec::VoltageSource { load_ohm: 8.0 },
+    ///     LcTopology::TSeriesFirst,
+    /// )?;
+    /// assert_eq!(filter.stages.len(), 3);
+    /// // Order 0 is rejected.
+    /// assert!(LcFilter::design(
+    ///     FilterFamily::Butterworth,
+    ///     0,
+    ///     FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    ///     TerminationSpec::VoltageSource { load_ohm: 8.0 },
+    ///     LcTopology::TSeriesFirst,
+    /// )
+    /// .is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn design(
         family: FilterFamily,
         order: usize,
@@ -531,8 +778,33 @@ impl LcFilter {
         )
     }
 
-    /// Synthetisiert ein passives LC-Filter mit expliziter Wahl des [`EvenOrderPrototypeMode`]
-    /// (ermöglicht übertragerlose geradzahlige Cauer-/Chebyshev-II-Filter vom Typ B und Typ C).
+    /// Synthesises a passive LC filter with an explicit [`EvenOrderPrototypeMode`]
+    /// (enables transformerless even-order Cauer/Chebyshev-II filters of type B and type C).
+    ///
+    /// Arguments are as for [`LcFilter::design`], plus `mode` selecting the even-order
+    /// prototype variant.
+    ///
+    /// # Errors
+    /// Returns an [`LspError`] if synthesis or de-normalisation fails.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{
+    ///     EvenOrderPrototypeMode, FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec,
+    /// };
+    ///
+    /// let filter = LcFilter::design_with_even_mode(
+    ///     FilterFamily::Butterworth,
+    ///     3,
+    ///     FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    ///     TerminationSpec::VoltageSource { load_ohm: 8.0 },
+    ///     LcTopology::TSeriesFirst,
+    ///     EvenOrderPrototypeMode::AutoTransformerless,
+    /// )?;
+    /// assert_eq!(filter.stages.len(), 3);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn design_with_even_mode(
         family: FilterFamily,
         order: usize,
@@ -553,11 +825,30 @@ impl LcFilter {
         })
     }
 
-    /// Baut eine Kette aus expliziten [`PiSection`]-Gliedern (`C–L–C`) auf.
+    /// Builds a chain from explicit [`PiSection`]s (`C–L–C`).
     ///
-    /// Bei `merge_adjacent_shunts = true` werden benachbarte Querkapazitäten
-    /// ($C_{\text{out},k} + C_{\text{in},k+1}$) zu einem einzelnen Kondensator zusammengelegt
-    /// (`"P1_C1"`, `"P1_L"`, `"P1_C2"`, `"P2_L"`, `"P2_C2"`, ...).
+    /// With `merge_adjacent_shunts = true`, adjacent shunt capacitances
+    /// ($C_{\text{out},k} + C_{\text{in},k+1}$) are merged into a single capacitor
+    /// (labels `"P1_C1"`, `"P1_L"`, `"P1_C2"`, `"P2_L"`, `"P2_C2"`, ...).
+    ///
+    /// # Errors
+    /// Returns [`LspError::SynthesisFailed`] if `sections` is empty, or another [`LspError`]
+    /// if the termination or a component value is invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{LcFilter, PiSection, TerminationSpec};
+    ///
+    /// let sec = PiSection::image_lowpass(10_000.0, 50.0)?;
+    /// let term = TerminationSpec::DoublyTerminated { source_ohm: 50.0, load_ohm: 50.0 };
+    /// let merged = LcFilter::from_pi_sections(&[sec, sec], term, true)?;
+    /// assert_eq!(merged.stages.len(), 5);
+    /// let separate = LcFilter::from_pi_sections(&[sec, sec], term, false)?;
+    /// assert_eq!(separate.stages.len(), 6);
+    /// assert!(LcFilter::from_pi_sections(&[], term, true).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn from_pi_sections(
         sections: &[PiSection],
         termination: TerminationSpec,
@@ -610,9 +901,33 @@ impl LcFilter {
         })
     }
 
-    /// Erzeugt eine Kette aus `n` kaskadierten Pi-Gliedern (`C–L–C`) mit fester Dimensionierung
-    /// und bereits zusammengelegten inneren Querkapazitäten `c_mid_farad`
-    /// (Labels: `"P1_C1"`, `"P1_L"`, `"P1_C2"`, `"P2_L"`, `"P2_C2"`, ...).
+    /// Creates a chain of `n` cascaded pi sections (`C–L–C`) with fixed dimensioning and
+    /// already merged inner shunt capacitances `c_mid_farad`
+    /// (labels: `"P1_C1"`, `"P1_L"`, `"P1_C2"`, `"P2_L"`, `"P2_C2"`, ...).
+    ///
+    /// # Arguments
+    /// * `n` - number of pi sections (must be at least 1).
+    /// * `c_in_farad` - first (input) shunt capacitor.
+    /// * `l_henry` - every series inductor.
+    /// * `c_mid_farad` - inner shunt capacitors between sections.
+    /// * `c_out_farad` - last (output) shunt capacitor.
+    /// * `termination` - source/load termination.
+    ///
+    /// # Errors
+    /// Returns [`LspError::InvalidComponentValue`] if `n == 0` or a value is not finite and
+    /// strictly positive, or another [`LspError`] for an invalid termination.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{LcFilter, TerminationSpec};
+    ///
+    /// let term = TerminationSpec::VoltageSource { load_ohm: 50.0 };
+    /// let chain = LcFilter::pi_chain(2, 1e-6, 10e-6, 2e-6, 1e-6, term)?;
+    /// assert_eq!(chain.component_labels(), ["P1_C1", "P1_L", "P1_C2", "P2_L", "P2_C2"]);
+    /// assert!(LcFilter::pi_chain(0, 1e-6, 10e-6, 2e-6, 1e-6, term).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn pi_chain(
         n: usize,
         c_in_farad: f64,
@@ -662,8 +977,40 @@ impl LcFilter {
         })
     }
 
-    /// Entwirft ein passives LC-Filter minimaler Ordnung aus einer analogen Toleranzmaske
-    /// (`spec.sample_rate_hz` muss `None` sein).
+    /// Designs a minimum-order passive LC filter from an analogue tolerance mask
+    /// (`spec.sample_rate_hz` must be `None`).
+    ///
+    /// # Returns
+    /// The [`OrderEstimate`] used together with the synthesised filter.
+    ///
+    /// # Errors
+    /// Returns an error (wrapping `FilterError::InvalidSampleRate`) if the mask specifies a
+    /// sample rate, or any error of order estimation and [`LcFilter::design`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::order::{BandEdgesSpec, FilterMaskSpec, OrderFamily};
+    /// use filter_design_lsp::{LcFilter, LcTopology, TerminationSpec};
+    ///
+    /// let mut spec = FilterMaskSpec {
+    ///     edges: BandEdgesSpec::Lowpass { pass_hz: 1_000.0, stop_hz: 4_000.0 },
+    ///     gpass_db: 3.0,
+    ///     gstop_db: 30.0,
+    ///     sample_rate_hz: None,
+    /// };
+    /// let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
+    /// let (est, filter) =
+    ///     LcFilter::design_from_mask(OrderFamily::Butterworth, &spec, term, LcTopology::TSeriesFirst)?;
+    /// assert_eq!(filter.stages.len(), est.order);
+    /// // A digital mask is rejected.
+    /// spec.sample_rate_hz = Some(48_000.0);
+    /// assert!(
+    ///     LcFilter::design_from_mask(OrderFamily::Butterworth, &spec, term, LcTopology::TSeriesFirst)
+    ///         .is_err()
+    /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn design_from_mask(
         order_family: OrderFamily,
         spec: &FilterMaskSpec,
@@ -678,7 +1025,23 @@ impl LcFilter {
         Ok((est, filter))
     }
 
-    /// Quantisiert alle Induktivitäten und Kapazitäten *in-place* auf die gegebene [`ESeries`].
+    /// Quantises all inductances and capacitances *in place* to the given [`ESeries`].
+    ///
+    /// # Errors
+    /// Returns an [`LspError`] if a component value cannot be quantised.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let mut filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// filter.quantize_lc_in_place(filter_design_lsp::ESeries::E12)?;
+    /// assert_eq!(filter.stages.len(), 3);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn quantize_lc_in_place(&mut self, series: ESeries) -> LspResult<()> {
         for stage in &mut self.stages {
             stage
@@ -688,15 +1051,50 @@ impl LcFilter {
         Ok(())
     }
 
-    /// Gibt eine Kopie dieses Filters mit auf `series` quantisierten LC-Werten zurück.
+    /// Returns a copy of this filter with LC values quantised to `series`.
+    ///
+    /// # Errors
+    /// Returns an [`LspError`] if a component value cannot be quantised.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// let e24 = filter.quantized(filter_design_lsp::ESeries::E24)?;
+    /// assert_eq!(e24.stages.len(), filter.stages.len());
+    /// assert_ne!(e24, filter); // synthesised values are practically never E24 values
+    ///
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn quantized(&self, series: ESeries) -> LspResult<Self> {
         let mut cloned = self.clone();
         cloned.quantize_lc_in_place(series)?;
         Ok(cloned)
     }
 
-    /// Quantisiert sämtliche Bauteile (`L`, `C` und `R`, z. B. Zobel-/L-Pad-Widerstände)
-    /// *in-place* auf die gegebene [`ESeries`].
+    /// Quantises all components (`L`, `C` and `R`, e.g. Zobel/L-pad resistors) *in place* to
+    /// the given [`ESeries`].
+    ///
+    /// # Errors
+    /// Returns an [`LspError`] if a component value cannot be quantised.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let mut filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// filter.append_zobel(8.0, 4.7e-6)?;
+    /// filter.quantize_all_in_place(filter_design_lsp::ESeries::E12)?;
+    /// assert_eq!(filter.stages.len(), 4);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn quantize_all_in_place(&mut self, series: ESeries) -> LspResult<()> {
         for stage in &mut self.stages {
             stage
@@ -706,14 +1104,51 @@ impl LcFilter {
         Ok(())
     }
 
-    /// Gibt eine Kopie dieses Filters mit auf `series` quantisierten `L`-, `C`- und `R`-Werten zurück.
+    /// Returns a copy of this filter with `L`, `C` and `R` values quantised to `series`.
+    ///
+    /// # Errors
+    /// Returns an [`LspError`] if a component value cannot be quantised.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// let q = filter.quantized_all(filter_design_lsp::ESeries::E24)?;
+    /// assert_eq!(q.stages.len(), filter.stages.len());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn quantized_all(&self, series: ESeries) -> LspResult<Self> {
         let mut cloned = self.clone();
         cloned.quantize_all_in_place(series)?;
         Ok(cloned)
     }
 
-    /// Prägt sämtlichen Spulen den Gleichstromwiderstand `r_dc_ohm` und optional eine AC-Güte `q_loss` auf.
+    /// Applies the DC resistance `r_dc_ohm` and optionally an AC quality factor `q_loss` to
+    /// every inductor.
+    ///
+    /// # Errors
+    /// Returns [`LspError::InvalidComponentValue`] if `r_dc_ohm` is negative or not finite, or
+    /// an invalid-quality-factor error if `q_loss` is not finite and positive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// let lossy = filter.clone().with_inductor_losses(0.3, Some(50.0))?;
+    /// // Losses can only reduce the passband gain.
+    /// assert!(lossy.voltage_gain_db_hz(500.0) < filter.voltage_gain_db_hz(500.0));
+    /// assert!(filter.with_inductor_losses(-1.0, None).is_err());
+    ///
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn with_inductor_losses(
         mut self,
         r_dc_ohm: f64,
@@ -743,8 +1178,28 @@ impl LcFilter {
         Ok(self)
     }
 
-    /// Prägt jeder Spule einen induktivitätsproportionalen Gleichstromwiderstand
-    /// `R_DC = r_dc_ohm_per_henry * L` sowie optional eine AC-Güte `q_loss` auf.
+    /// Applies an inductance-proportional DC resistance
+    /// `R_DC = r_dc_ohm_per_henry * L` and optionally an AC quality factor `q_loss` to every
+    /// inductor.
+    ///
+    /// # Errors
+    /// Returns [`LspError::InvalidComponentValue`] if `r_dc_ohm_per_henry` is negative or not
+    /// finite, or an invalid-quality-factor error if `q_loss` is not finite and positive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// let lossy = filter.clone().with_inductor_losses_scaled(100.0, Some(50.0))?;
+    /// assert!(lossy.voltage_gain_db_hz(500.0) < filter.voltage_gain_db_hz(500.0));
+    /// assert!(filter.with_inductor_losses_scaled(f64::NAN, None).is_err());
+    ///
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn with_inductor_losses_scaled(
         mut self,
         r_dc_ohm_per_henry: f64,
@@ -774,7 +1229,26 @@ impl LcFilter {
         Ok(self)
     }
 
-    /// Prägt sämtlichen Kondensatoren den Serienwiderstand `esr_ohm` und Verlustfaktor `tan_delta` auf.
+    /// Applies the series resistance `esr_ohm` and dissipation factor `tan_delta` to every
+    /// capacitor.
+    ///
+    /// # Errors
+    /// Returns [`LspError::InvalidComponentValue`] if either value is negative or not finite.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// let lossy = filter.clone().with_capacitor_losses(0.05, 0.001)?;
+    /// assert!(lossy.voltage_gain_db_hz(500.0) <= filter.voltage_gain_db_hz(500.0) + 1e-9);
+    /// assert!(filter.with_capacitor_losses(-0.1, 0.0).is_err());
+    ///
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn with_capacitor_losses(mut self, esr_ohm: f64, tan_delta: f64) -> LspResult<Self> {
         if !esr_ohm.is_finite() || esr_ohm < 0.0 {
             return Err(LspError::InvalidComponentValue {
@@ -801,15 +1275,49 @@ impl LcFilter {
         Ok(self)
     }
 
-    /// Ersetzt die Abschlusslast durch ein beliebiges [`LoadModel`] (z. B. Lautsprecher-Treiber).
+    /// Replaces the termination load with an arbitrary [`LoadModel`] (e.g. a loudspeaker
+    /// driver).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// use filter_design_lsp::LoadModel;
+    ///
+    /// let filter = filter.with_load(LoadModel::resistive(4.0)?);
+    /// assert_eq!(filter.load, LoadModel::resistive(4.0)?);
+    ///
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn with_load(mut self, load: LoadModel) -> Self {
         self.load = load;
         self
     }
 
-    /// Präfixiert rekursiv alle Bauteil-Labels dieses Filters in-place zu `"{prefix}_{label}"`.
+    /// Recursively prefixes all component labels of this filter in place to
+    /// `"{prefix}_{label}"`.
     ///
-    /// Ein leeres Präfix lässt alle bestehenden Bezeichnungen unverändert.
+    /// An empty prefix leaves all existing labels unchanged.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let mut filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// let before = filter.component_labels();
+    /// filter.prefix_labels_in_place("");
+    /// assert_eq!(filter.component_labels(), before);
+    /// filter.prefix_labels_in_place("LP");
+    /// assert!(filter.component_labels().iter().all(|l| l.starts_with("LP_")));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn prefix_labels_in_place(&mut self, prefix: &str) {
         if prefix.is_empty() {
             return;
@@ -823,13 +1331,44 @@ impl LcFilter {
         }
     }
 
-    /// Gibt eine Kopie dieses Filters mit präfixierten Bauteil-Labels zurück.
+    /// Consumes this filter and returns it with prefixed component labels
+    /// (see [`LcFilter::prefix_labels_in_place`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// let n = filter.component_labels().len();
+    /// let tagged = filter.with_label_prefix("W");
+    /// assert_eq!(tagged.component_labels().len(), n);
+    /// assert!(tagged.component_labels().iter().all(|l| l.starts_with("W_")));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn with_label_prefix(mut self, prefix: &str) -> Self {
         self.prefix_labels_in_place(prefix);
         self
     }
 
-    /// Sammelt alle Bauteil-Labels dieses Filters in Topologie-Reihenfolge (von Quelle zur Last).
+    /// Collects all component labels of this filter in topology order (source to load).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// let labels = filter.component_labels();
+    /// assert_eq!(labels.len(), 3); // L – C – L
+    /// let unique: std::collections::HashSet<_> = labels.iter().collect();
+    /// assert_eq!(unique.len(), labels.len());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn component_labels(&self) -> Vec<String> {
         let mut labels = Vec::new();
         for stage in &self.stages {
@@ -840,14 +1379,33 @@ impl LcFilter {
         labels
     }
 
-    /// Kaskadiert dieses Filter mit einem nachfolgenden passiven Filter `next`
-    /// (z. B. passiver Hochpass gefolgt von Tiefpass als Mitteltöner-Bandpass).
+    /// Cascades this filter with a following passive filter `next`
+    /// (e.g. a passive high-pass followed by a low-pass forming a midrange band-pass).
     ///
-    /// Die Abschlussbedingung wird von `self` übernommen, die Abschlusslast von `next`.
-    /// Die Bauteil-Labels beider Teilfilter werden mit `first_prefix` bzw. `second_prefix` präfixiert.
+    /// The termination is taken from `self`, the load from `next`. The component labels of the
+    /// two partial filters are prefixed with `first_prefix` and `second_prefix` respectively.
     ///
-    /// Gibt [`LspError::DuplicateComponentLabel`] zurück, falls nach dem Präfixieren zwei
-    /// Bauteile identische Labels besitzen.
+    /// # Errors
+    /// Returns [`LspError::DuplicateComponentLabel`] if two components have identical labels
+    /// after prefixing, or an [`LspError`] for an invalid termination.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    ///
+    /// let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
+    /// let design = |band| LcFilter::design(
+    ///     FilterFamily::Butterworth, 2, band, term, LcTopology::TSeriesFirst,
+    /// );
+    /// let hp = design(FilterBand::Highpass { cutoff_hz: 300.0 })?;
+    /// let lp = design(FilterBand::Lowpass { cutoff_hz: 3_000.0 })?;
+    /// let bp = hp.cascade(&lp, "HP", "LP")?;
+    /// assert_eq!(bp.stages.len(), hp.stages.len() + lp.stages.len());
+    /// // Cascading a filter with itself without prefixes makes the labels collide.
+    /// assert!(hp.cascade(&hp, "", "").is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn cascade(
         &self,
         next: &LcFilter,
@@ -879,10 +1437,44 @@ impl LcFilter {
         Ok(combined)
     }
 
-    /// Kaskadiert `self` mit `next` und stimmt anschließend alle reaktiven Bauteile (`L`, `C`)
-    /// im Log-Raum nach, sodass das gekoppelte Gesamtfilter unter Berücksichtigung der realen
-    /// Eingangsimpedanz $Z_{\text{in,2}}(j\omega)$ die ideale Produkt-Übertragungsfunktion
-    /// $H_1^{\text{(nom)}}(j\omega)\cdot H_2^{\text{(bus)}}(j\omega)$ bestmöglich annähert.
+    /// Cascades `self` with `next` and then re-tunes all reactive components (`L`, `C`) in
+    /// log space, so that the coupled overall filter — taking the real input impedance
+    /// $Z_{\text{in,2}}(j\omega)$ into account — approximates the ideal product transfer
+    /// function $H_1^{\text{(nom)}}(j\omega)\cdot H_2^{\text{(bus)}}(j\omega)$ as well as
+    /// possible.
+    ///
+    /// If the optimiser does not improve the RMS dB error, the plain [`LcFilter::cascade`]
+    /// result is returned.
+    ///
+    /// # Arguments
+    /// * `next` - following filter.
+    /// * `first_prefix`, `second_prefix` - label prefixes as in [`LcFilter::cascade`].
+    /// * `freqs_hz` - fit frequencies in Hz (non-empty, finite, positive).
+    ///
+    /// # Errors
+    /// Returns an error if `freqs_hz` is empty or contains non-positive / non-finite values, or
+    /// if the cascade fails (see [`LcFilter::cascade`]).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(feature = "fitting")]
+    /// # {
+    /// use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    ///
+    /// let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
+    /// let design = |band| LcFilter::design(
+    ///     FilterFamily::Butterworth, 2, band, term, LcTopology::TSeriesFirst,
+    /// );
+    /// let hp = design(FilterBand::Highpass { cutoff_hz: 300.0 })?;
+    /// let lp = design(FilterBand::Lowpass { cutoff_hz: 3_000.0 })?;
+    /// let freqs: Vec<f64> = (0..24).map(|k| 100.0 * 1.3_f64.powi(k)).collect();
+    /// let tuned = hp.cascade_coupled(&lp, "HP", "LP", &freqs)?;
+    /// assert_eq!(tuned.stages.len(), hp.stages.len() + lp.stages.len());
+    /// assert!(hp.cascade_coupled(&lp, "HP", "LP", &[]).is_err());
+    /// # }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[cfg(feature = "fitting")]
     pub fn cascade_coupled(
         &self,
@@ -1060,13 +1652,48 @@ impl LcFilter {
         Ok(combined)
     }
 
-    /// Exportiert dieses Filter als LTspice-/ngspice-kompatible `.cir`-Netzliste.
+    /// Exports this filter as an LTspice/ngspice-compatible `.cir` netlist.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// let netlist = filter.to_spice_netlist();
+    /// assert!(!netlist.is_empty());
+    /// assert!(netlist.contains(".end"));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn to_spice_netlist(&self) -> String {
         spice::lc_to_spice_netlist(self)
     }
 
-    /// Berechnet sämtliche Knoten-, Zweig- und Bauteilströme sowie Verlustleistungen dieses Filters
-    /// bei Frequenz `freq_hz` ($\text{Hz}$) und Quellen-EMK `v_source_rms` ($\text{V}_{\text{rms}}$).
+    /// Computes all node, branch and component currents as well as power dissipations of this
+    /// filter at frequency `freq_hz` ($\text{Hz}$) and source EMF `v_source_rms`
+    /// ($\text{V}_{\text{rms}}$).
+    ///
+    /// # Errors
+    /// Returns an [`LspError`] if the frequency is invalid or the network cannot be solved.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// use num_complex::Complex64;
+    ///
+    /// let snap = filter.simulate_ac_hz(500.0, Complex64::new(10.0, 0.0))?;
+    /// assert_eq!(snap.freq_hz, 500.0);
+    /// assert!(snap.i_in_rms.norm() > 0.0);
+    /// assert!(filter.simulate_ac_hz(-1.0, Complex64::new(1.0, 0.0)).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn simulate_ac_hz(
         &self,
         freq_hz: f64,
@@ -1075,20 +1702,76 @@ impl LcFilter {
         crate::sim::solve_branch_from_source_hz(self, freq_hz, v_source_rms)
     }
 
-    /// Erzeugt einen mehrzeiligen Unicode-/ASCII-Schaltplan inklusive Stückliste (BOM).
+    /// Generates a multi-line Unicode/ASCII schematic including a bill of materials (BOM).
+    ///
+    /// Requires the `schematic` feature.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(feature = "schematic")]
+    /// # {
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// let art = filter.to_ascii_schematic();
+    /// assert!(!art.trim().is_empty());
+    /// # }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[cfg(feature = "schematic")]
     pub fn to_ascii_schematic(&self) -> String {
         schematic::lc_to_ascii_schematic(self)
     }
 
-    /// Rendert dieses Filter als eigenständigen Vektor-SVG-Schaltplan.
+    /// Renders this filter as a standalone vector SVG schematic.
+    ///
+    /// `dark_theme` selects a colour scheme suited for dark backgrounds. Requires the
+    /// `schematic` feature.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(feature = "schematic")]
+    /// # {
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// let svg = filter.to_svg_schematic(false);
+    /// assert!(svg.contains("<svg"));
+    /// # }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[cfg(feature = "schematic")]
     pub fn to_svg_schematic(&self, dark_theme: bool) -> String {
         schematic::lc_to_svg_schematic(self, dark_theme)
     }
 
-    /// Rendert dieses Filter als anti-aliased RGB8-Bild (`width * height * 3` Bytes)
-    /// zur direkten Anzeige als `cartesius::RawImage`-Kachel.
+    /// Renders this filter as an anti-aliased RGB8 image (`width * height * 3` bytes) for direct
+    /// display as a `cartesius::RawImage` tile. Requires the `schematic` feature.
+    ///
+    /// # Errors
+    /// Returns an [`LspError`] if the requested image dimensions are invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # #[cfg(feature = "schematic")]
+    /// # {
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// let rgb = filter.render_schematic_rgb(320, 160, true)?;
+    /// assert_eq!(rgb.len(), 320 * 160 * 3);
+    /// # }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     #[cfg(feature = "schematic")]
     pub fn render_schematic_rgb(
         &self,
@@ -1099,11 +1782,31 @@ impl LcFilter {
         schematic::lc_render_schematic_rgb(self, width, height, dark_theme)
     }
 
-    /// Hängt ein impedanzneutrales L-Pad zur Pegelabsenkung unmittelbar vor die Last an.
+    /// Appends an impedance-neutral L-pad for level reduction directly in front of the load.
     ///
-    /// Beim ersten Aufruf lauten die Labels `"LPad_Rser"` und `"LPad_Rpar"`, bei weiteren
-    /// Aufrufen automatisch `"LPad2_Rser"` / `"LPad2_Rpar"` usw., sodass Bauteilnamen
-    /// innerhalb eines Zweigs eindeutig bleiben.
+    /// The first call uses the labels `"LPad_Rser"` and `"LPad_Rpar"`; further calls
+    /// automatically use `"LPad2_Rser"` / `"LPad2_Rpar"` etc., so component names remain unique
+    /// within a branch.
+    ///
+    /// # Errors
+    /// Returns an [`LspError`] if `attenuation_db` or `nominal_ohm` is invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let mut filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// filter.append_lpad(6.0, 8.0)?;
+    /// filter.append_lpad(3.0, 8.0)?;
+    /// let labels = filter.component_labels();
+    /// assert!(labels.contains(&"LPad_Rser".to_string()));
+    /// assert!(labels.contains(&"LPad2_Rpar".to_string()));
+    /// assert!(filter.append_lpad(6.0, -8.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn append_lpad(&mut self, attenuation_db: f64, nominal_ohm: f64) -> LspResult<()> {
         let lpad = LPadAttenuator::design(attenuation_db, nominal_ohm)?;
         let prefix = self.unique_group_prefix("LPad", &["_Rser", "_Rpar"]);
@@ -1120,10 +1823,32 @@ impl LcFilter {
         Ok(())
     }
 
-    /// Hängt ein paralleles RC-Zobel-Glied unmittelbar vor die Last zur Impedanzlinearisierung an.
+    /// Appends a parallel RC Zobel network directly in front of the load for impedance
+    /// linearisation.
     ///
-    /// Beim ersten Aufruf lauten die Labels `"Zobel_R"` und `"Zobel_C"`, bei weiteren
-    /// Aufrufen automatisch `"Zobel2_R"` / `"Zobel2_C"` usw.
+    /// The first call uses the labels `"Zobel_R"` and `"Zobel_C"`; further calls automatically
+    /// use `"Zobel2_R"` / `"Zobel2_C"` etc.
+    ///
+    /// # Errors
+    /// Returns [`LspError::InvalidComponentValue`] if `r_ohm` or `c_farad` is not finite and
+    /// strictly positive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let mut filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// filter.append_zobel(8.0, 4.7e-6)?;
+    /// filter.append_zobel(8.0, 4.7e-6)?;
+    /// let labels = filter.component_labels();
+    /// assert!(labels.contains(&"Zobel_R".to_string()));
+    /// assert!(labels.contains(&"Zobel2_C".to_string()));
+    /// assert!(filter.append_zobel(0.0, 1e-6).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn append_zobel(&mut self, r_ohm: f64, c_farad: f64) -> LspResult<()> {
         let prefix = self.unique_group_prefix("Zobel", &["_R", "_C"]);
         let r = PassiveComponent::resistor(format!("{prefix}_R"), r_ohm)?;
@@ -1138,8 +1863,27 @@ impl LcFilter {
         Ok(())
     }
 
-    /// Hängt einen parallelen Serien-RLC-Saugkreis (Impedanzlinearisierung z. B. auf Treiber-$f_s$)
-    /// im Querzweig unmittelbar vor die Last an (`"Notch_R"`, `"Notch_L"`, `"Notch_C"`).
+    /// Appends a shunt series-RLC absorber (notch) circuit (e.g. for impedance linearisation
+    /// at the driver $f_s$) directly in front of the load (`"Notch_R"`, `"Notch_L"`,
+    /// `"Notch_C"`).
+    ///
+    /// # Errors
+    /// Returns [`LspError::InvalidComponentValue`] if a value is not finite and strictly
+    /// positive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let mut filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// filter.append_series_notch(2.0, 1e-3, 20e-6)?;
+    /// assert!(filter.component_labels().contains(&"Notch_L".to_string()));
+    /// assert!(filter.append_series_notch(2.0, 0.0, 20e-6).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn append_series_notch(
         &mut self,
         r_ohm: f64,
@@ -1161,12 +1905,36 @@ impl LcFilter {
         Ok(())
     }
 
-    /// Hängt einen exakt dimensionierten Saugkreis zur vollständigen Kompensation einer
-    /// mechanischen Treiber-Impedanzspitze ([`DriverResonance`]) bei $f_s$ an:
-    /// $R = R_e (1 + R_e / R_{\text{es}})$, $L = R_e^2 C_{\text{mes}}$, $C = L_{\text{ces}} / R_e^2$.
+    /// Appends an exactly dimensioned notch circuit that fully compensates the mechanical
+    /// driver impedance peak ([`DriverResonance`]) at $f_s$:
+    /// $R = R_e (1 + R_e / R_{\text{es}})$, $L = R_e^2 C_{\text{mes}}$,
+    /// $C = L_{\text{ces}} / R_e^2$.
     ///
-    /// Parallelschaltung aus `Z_driver` ($R_e + R_{\text{es}} \parallel L_{\text{ces}} \parallel C_{\text{mes}}$)
-    /// und diesem Saugkreis ergibt frequenzunabhängig exakt $R_e$!
+    /// The parallel connection of `Z_driver`
+    /// ($R_e + R_{\text{es}} \parallel L_{\text{ces}} \parallel C_{\text{mes}}$) and this notch
+    /// yields exactly $R_e$, independent of frequency.
+    ///
+    /// # Errors
+    /// Returns [`LspError::InvalidComponentValue`] if `re_ohm` or a resonance parameter is not
+    /// finite and strictly positive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let mut filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// use filter_design_lsp::DriverResonance;
+    ///
+    /// let res = DriverResonance::new(30.0, 2e-3, 400e-6)?;
+    /// filter.append_driver_resonance_notch(6.0, &res)?;
+    /// let labels = filter.component_labels();
+    /// assert!(labels.contains(&"Notch_R".to_string()));
+    /// assert!(filter.append_driver_resonance_notch(0.0, &res).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn append_driver_resonance_notch(
         &mut self,
         re_ohm: f64,
@@ -1182,8 +1950,26 @@ impl LcFilter {
         self.append_series_notch(r, l, c)
     }
 
-    /// Hängt einen in Serie liegenden Parallel-RLC-Sperrkreis (Resonanz-Notch / Breakup-Trap)
-    /// an (`"Trap_R"`, `"Trap_L"`, `"Trap_C"`).
+    /// Appends a series-connected parallel-RLC trap (resonance notch / break-up trap)
+    /// (`"Trap_R"`, `"Trap_L"`, `"Trap_C"`).
+    ///
+    /// # Errors
+    /// Returns [`LspError::InvalidComponentValue`] if a value is not finite and strictly
+    /// positive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let mut filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// filter.append_parallel_notch(10.0, 100e-6, 10e-6)?;
+    /// assert!(filter.component_labels().contains(&"Trap_C".to_string()));
+    /// assert!(filter.append_parallel_notch(10.0, 100e-6, -1.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn append_parallel_notch(
         &mut self,
         r_ohm: f64,
@@ -1205,8 +1991,27 @@ impl LcFilter {
         Ok(())
     }
 
-    /// Dimensioniert und hängt einen seriellen Parallel-RLC-Sperrkreis für Mittenfrequenz
-    /// `center_hz`, Kerbentiefe `attenuation_db` ($> 0$) und Güte `q_notch` an Nennlast `load_ohm` an.
+    /// Dimensions and appends a series parallel-RLC trap for centre frequency `center_hz`,
+    /// notch depth `attenuation_db` ($> 0$) and quality factor `q_notch` for the nominal load
+    /// `load_ohm`.
+    ///
+    /// # Errors
+    /// Returns [`LspError::InvalidComponentValue`] if an argument is not finite and strictly
+    /// positive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let mut filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// filter.append_parallel_notch_from_spec(5_000.0, 12.0, 2.0, 8.0)?;
+    /// assert_eq!(filter.component_labels().len(), 6);
+    /// assert!(filter.append_parallel_notch_from_spec(0.0, 12.0, 2.0, 8.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn append_parallel_notch_from_spec(
         &mut self,
         center_hz: f64,
@@ -1225,7 +2030,27 @@ impl LcFilter {
         self.append_parallel_notch(r, l, c)
     }
 
-    /// Hängt ein serielles Baffle-Step-Korrekturglied ($R \parallel L$) an (`"BSC_R"`, `"BSC_L"`).
+    /// Appends a series baffle-step correction network ($R \parallel L$)
+    /// (`"BSC_R"`, `"BSC_L"`).
+    ///
+    /// # Errors
+    /// Returns [`LspError::InvalidComponentValue`] if a value is not finite and strictly
+    /// positive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let mut filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// filter.append_baffle_step(4.0, 1e-3)?;
+    /// let labels = filter.component_labels();
+    /// assert!(labels.contains(&"BSC_R".to_string()) && labels.contains(&"BSC_L".to_string()));
+    /// assert!(filter.append_baffle_step(0.0, 1e-3).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn append_baffle_step(&mut self, r_ohm: f64, l_henry: f64) -> LspResult<()> {
         let prefix = self.unique_group_prefix("BSC", &["_R", "_L"]);
         let r = PassiveComponent::resistor(format!("{prefix}_R"), r_ohm)?;
@@ -1240,9 +2065,27 @@ impl LcFilter {
         Ok(())
     }
 
-    /// Dimensioniert und hängt ein Baffle-Step-Korrekturglied ($R \parallel L$) für eine
-    /// Schallwandbreite `baffle_width_m` (in $\text{m}$), Absenkung `step_db` ($> 0\,\text{dB}$)
-    /// und Nennlast `load_ohm` an ($f_3 = 115 / W$).
+    /// Dimensions and appends a baffle-step correction network ($R \parallel L$) for a baffle
+    /// width `baffle_width_m` (in $\text{m}$), step size `step_db` ($> 0\,\text{dB}$) and
+    /// nominal load `load_ohm` ($f_3 = 115 / W$).
+    ///
+    /// # Errors
+    /// Returns [`LspError::InvalidComponentValue`] if an argument is not finite and strictly
+    /// positive.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let mut filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// filter.append_baffle_step_for_width(0.25, 4.0, 8.0)?;
+    /// assert!(filter.component_labels().contains(&"BSC_L".to_string()));
+    /// assert!(filter.append_baffle_step_for_width(-0.25, 4.0, 8.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn append_baffle_step_for_width(
         &mut self,
         baffle_width_m: f64,
@@ -1258,11 +2101,29 @@ impl LcFilter {
         self.append_baffle_step(r, l)
     }
 
-    /// Hängt einen passiven, konstant-resistiven überbrückten T-Allpass 2. Ordnung
-    /// (`Z_in(jω) ≡ nominal_ohm`, `|H(jω)| ≡ 1`, `∠H(f0) = -180°`) an (`"BT_C1"`, `"BT_C2"`,
-    /// `"BT_Lsh"`, optional `"BT_Csh"` für `Q > 1`, `"BT_Lbr"`).
+    /// Appends a passive, constant-resistance bridged-T all-pass of second order
+    /// (`Z_in(jω) ≡ nominal_ohm`, `|H(jω)| ≡ 1`, `∠H(f0) = -180°`)
+    /// (`"BT_C1"`, `"BT_C2"`, `"BT_Lsh"`, optionally `"BT_Csh"` for `Q > 1`, `"BT_Lbr"`).
     ///
-    /// Ohne Übertrager passiv realisierbar für Güten $Q \ge 1$.
+    /// Passively realisable without a transformer for quality factors $Q \ge 1$.
+    ///
+    /// # Errors
+    /// Returns [`LspError::InvalidComponentValue`] if `center_hz` or `nominal_ohm` is not
+    /// finite and strictly positive, or if `q < 1` or not finite.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let mut filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// filter.append_bridged_t_allpass(2_000.0, 2.0, 8.0)?;
+    /// assert!(filter.component_labels().contains(&"BT_Csh".to_string()));
+    /// assert!(filter.append_bridged_t_allpass(2_000.0, 0.5, 8.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn append_bridged_t_allpass(
         &mut self,
         center_hz: f64,
@@ -1327,16 +2188,33 @@ impl LcFilter {
         }
     }
 
-    /// Gibt `(V_load / V_source, Z_in)` bei Frequenz `freq_hz` in $\text{Hz}$ zurück.
+    /// Returns `(V_load / V_source, Z_in)` at frequency `freq_hz` in $\text{Hz}$.
     ///
-    /// Behandelt exakte Übertragungsnullstellen (Kurzschluss im Querzweig oder Leerlauf im
-    /// Längszweig) sauber ohne `NaN`.
+    /// Exact transmission zeros (short circuit in a shunt arm or open circuit in a series arm)
+    /// are handled cleanly without producing `NaN`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// let (h, z_in) = filter.eval_port_hz(1_000.0);
+    /// assert!(h.is_finite() && z_in.is_finite());
+    /// // At DC the singly terminated ladder is transparent and loads the source with R_L.
+    /// let (h0, z0) = filter.eval_port_hz(0.0);
+    /// assert!((h0.re - 1.0).abs() < 1e-9);
+    /// assert!((z0.re - 8.0).abs() < 1e-6);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn eval_port_hz(&self, freq_hz: f64) -> (Complex64, Complex64) {
         self.eval_port_inner(freq_hz, self.termination.source_ohm())
     }
 
-    /// Allokationsfreie Bus-Auswertung `(V_load / V_in, Z_in)` direkt ab den Filter-Eingangsklemmen
-    /// (ohne vorgeschalteten Quellenwiderstand $R_S$).
+    /// Allocation-free bus evaluation `(V_load / V_in, Z_in)` directly at the filter input
+    /// terminals (without the upstream source resistance $R_S$).
     pub(crate) fn eval_bus_port_hz(&self, freq_hz: f64) -> (Complex64, Complex64) {
         self.eval_port_inner(freq_hz, 0.0)
     }
@@ -1436,22 +2314,67 @@ impl LcFilter {
         z_acc
     }
 
-    /// Komplexes Spannungsübertragungsverhältnis $H(j\omega) = V_{\text{load}} / V_{\text{source}}$.
+    /// Complex voltage transfer ratio $H(j\omega) = V_{\text{load}} / V_{\text{source}}$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// let h = filter.transfer_function_hz(100.0);
+    /// assert!((h.norm() - 1.0).abs() < 0.01); // passband
+    /// assert!(filter.transfer_function_hz(20_000.0).norm() < 0.01); // stopband
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn transfer_function_hz(&self, freq_hz: f64) -> Complex64 {
         self.eval_port_hz(freq_hz).0
     }
 
-    /// Spannungsübertragungsmaß $20\log_{10}|V_{\text{load}} / V_{\text{source}}|$ in $\text{dB}$.
+    /// Voltage transfer gain $20\log_{10}|V_{\text{load}} / V_{\text{source}}|$ in
+    /// $\text{dB}$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// assert!(filter.voltage_gain_db_hz(10.0).abs() < 0.01);
+    /// assert!((filter.voltage_gain_db_hz(1_000.0) + 3.01).abs() < 0.05);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn voltage_gain_db_hz(&self, freq_hz: f64) -> f64 {
         mag_to_db(self.transfer_function_hz(freq_hz).norm())
     }
 
-    /// Leistungsverstärkungs-Transmissionsparameter $S_{21}$ in $\text{dB}$.
+    /// Power-transmission parameter $S_{21}$ in $\text{dB}$.
     ///
-    /// Bei [`TerminationSpec::DoublyTerminated`] wird das tatsächliche Transducer Power Gain
-    /// $|S_{21}(\omega)|^2 = P_{\text{load}}(\omega) / P_{\text{avail}}$ bezüglich `self.load`
-    /// ausgewertet (für ohmsche Nennlast $R_L$ identisch zu $2\sqrt{R_S / R_L}\,|V_{\text{load}} / V_{\text{source}}|$).
-    /// Bei [`TerminationSpec::VoltageSource`] entspricht $S_{21}$ dem Spannungsmaß `voltage_gain_db_hz`.
+    /// For [`TerminationSpec::DoublyTerminated`] the actual transducer power gain
+    /// $|S_{21}(\omega)|^2 = P_{\text{load}}(\omega) / P_{\text{avail}}$ with respect to
+    /// `self.load` is evaluated (for a resistive nominal load $R_L$ identical to
+    /// $2\sqrt{R_S / R_L}\,|V_{\text{load}} / V_{\text{source}}|$).
+    /// For [`TerminationSpec::VoltageSource`], $S_{21}$ equals the voltage gain
+    /// `voltage_gain_db_hz`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    ///
+    /// let filter = LcFilter::design(
+    ///     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    ///     TerminationSpec::DoublyTerminated { source_ohm: 50.0, load_ohm: 50.0 },
+    ///     LcTopology::TSeriesFirst,
+    /// )?;
+    /// assert!(filter.s21_transducer_db_hz(10.0).abs() < 0.01);
+    /// assert!((filter.s21_transducer_db_hz(1_000.0) + 3.01).abs() < 0.05);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn s21_transducer_db_hz(&self, freq_hz: f64) -> f64 {
         let h = self.transfer_function_hz(freq_hz);
         let scale = match self.termination {
@@ -1469,12 +2392,43 @@ impl LcFilter {
         mag_to_db((scale * h).norm())
     }
 
-    /// Komplexe Eingangsimpedanz $Z_{\text{in}}(j\omega)$ an den Eingangsklemmen (ohne $R_S$) in $\Omega$.
+    /// Complex input impedance $Z_{\text{in}}(j\omega)$ at the input terminals (excluding
+    /// $R_S$) in $\Omega$.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    /// # let filter = LcFilter::design(
+    /// #     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    /// #     TerminationSpec::VoltageSource { load_ohm: 8.0 }, LcTopology::TSeriesFirst,
+    /// # )?;
+    /// let z = filter.input_impedance_hz(10.0);
+    /// assert!((z.norm() - 8.0).abs() < 0.1);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn input_impedance_hz(&self, freq_hz: f64) -> Complex64 {
         self.eval_port_hz(freq_hz).1
     }
 
-    /// Eingangs-Reflexionsfaktor $S_{11}$ in $\text{dB}$ bezogen auf `termination.reference_impedance_ohm()`.
+    /// Input reflection coefficient $S_{11}$ in $\text{dB}$ relative to
+    /// `termination.reference_impedance_ohm()`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design_lsp::{FilterBand, FilterFamily, LcFilter, LcTopology, TerminationSpec};
+    ///
+    /// let filter = LcFilter::design(
+    ///     FilterFamily::Butterworth, 3, FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+    ///     TerminationSpec::DoublyTerminated { source_ohm: 50.0, load_ohm: 50.0 },
+    ///     LcTopology::TSeriesFirst,
+    /// )?;
+    /// // Well matched in the passband, almost total reflection far into the stopband.
+    /// assert!(filter.s11_return_loss_db_hz(10.0) < -30.0);
+    /// assert!(filter.s11_return_loss_db_hz(50_000.0) > -1.0);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn s11_return_loss_db_hz(&self, freq_hz: f64) -> f64 {
         let z_in = self.input_impedance_hz(freq_hz);
         let r_ref = Complex64::new(self.termination.reference_impedance_ohm(), 0.0);
@@ -1580,8 +2534,8 @@ mod tests {
                     .unwrap();
                 let zpk = design_analog_zpk(family, order, band).unwrap();
 
-                // Referenzpegel bei passender Durchlassfrequenz (DC/Nyquist/Mitte) gegen
-                // geradzahligen -Rp-dB-Offset von cheb1ap/ellipap ausgleichen.
+                // Compensate the reference level at a suitable passband frequency (DC/Nyquist/centre) against the
+                // even-order -Rp dB offset of cheb1ap/ellipap.
                 let ref_f = match band {
                     FilterBand::Lowpass { .. } => 10.0,
                     FilterBand::Highpass { .. } => 50_000.0,
@@ -1725,7 +2679,7 @@ mod tests {
 
     #[test]
     fn zobel_lpad_and_losses_behave_physically() {
-        // 1. Zobel-Kompensation linearisiert Schwingspule (Re = 8 Ohm, Le = 1.2 mH) exakt.
+        // 1. Zobel compensation exactly linearises the voice coil (Re = 8 Ohm, Le = 1.2 mH).
         let driver = SpeakerDriverLoad::new(8.0, 1.2e-3, None).unwrap();
         let (rz, cz) = driver.recommended_zobel().unwrap();
         let zobel_branch = TwoTerminal::Series(vec![
@@ -1742,7 +2696,7 @@ mod tests {
             assert_abs_diff_eq!(z_tot.im, 0.0, epsilon = 1e-12);
         }
 
-        // 2. L-Pad (-6 dB an 8 Ohm): hält Zin == 8 Ohm und senkt Pegel um genau -6 dB.
+        // 2. L-pad (-6 dB at 8 Ohm): keeps Zin == 8 Ohm and lowers the level by exactly -6 dB.
         let mut lpad_only = LcFilter {
             termination: TerminationSpec::VoltageSource { load_ohm: 8.0 },
             stages: Vec::new(),
@@ -1752,7 +2706,7 @@ mod tests {
         assert_abs_diff_eq!(lpad_only.input_impedance_hz(1_000.0).re, 8.0, epsilon = 1e-12);
         assert_abs_diff_eq!(lpad_only.voltage_gain_db_hz(1_000.0), -6.0, epsilon = 1e-12);
 
-        // 3. Verluste erhöhen Einfügedämpfung im Durchlassbereich bei passivem |S11| <= 1.
+        // 3. Losses increase the passband insertion loss while |S11| <= 1 stays passive.
         let term = TerminationSpec::DoublyTerminated {
             source_ohm: 50.0,
             load_ohm: 50.0,
@@ -1787,7 +2741,7 @@ mod tests {
         };
         let dc_mismatch_db = 10.0 * (4.0 * 2.0 / 9.0_f64).log10(); // -0.511525 dB
 
-        // 1. Ungerade Ordnungen: sowohl TSeriesFirst als auch PiShuntFirst müssen für R_L > R_S und R_L < R_S exakt funktionieren.
+        // 1. Odd orders: both TSeriesFirst and PiShuntFirst must work exactly for R_L > R_S and R_L < R_S.
         let odd_families = [
             FilterFamily::Butterworth,
             FilterFamily::Bessel {
@@ -1810,7 +2764,7 @@ mod tests {
                     let lc = LcFilter::design(family, 3, band, term, topo).unwrap();
                     let zpk = design_analog_zpk(family, 3, band).unwrap();
 
-                    // DC-Eingangsimpedanz muss exakt load_ohm entsprechen.
+                    // DC input impedance must equal load_ohm exactly.
                     assert_abs_diff_eq!(
                         lc.input_impedance_hz(1e-3).re,
                         term.load_ohm(),
@@ -1827,7 +2781,7 @@ mod tests {
                                 "Unequal-DT Fehler ({family:?}, {term:?}, {topo:?}, f={f:.1}): got={got_s21}, exp={expected_s21}"
                             );
                         }
-                        // Feldtkeller-Leistungserhaltung im verlustfreien Zweitor: |S11|^2 + |S21|^2 == 1
+                        // Feldtkeller power conservation in the lossless two-port: |S11|^2 + |S21|^2 == 1
                         let s11_lin = 10.0_f64.powf(lc.s11_return_loss_db_hz(f) / 10.0);
                         let s21_lin = 10.0_f64.powf(lc.s21_transducer_db_hz(f) / 10.0);
                         assert_abs_diff_eq!(s11_lin + s21_lin, 1.0, epsilon = 1e-9);
@@ -1836,7 +2790,7 @@ mod tests {
             }
         }
 
-        // 2. Gerade Ordnungen ohne Übertrager: R_L > R_S -> TSeriesFirst ok, PiShuntFirst abgelehnt (und umgekehrt).
+        // 2. Even orders without transformer: R_L > R_S -> TSeriesFirst ok, PiShuntFirst rejected (and vice versa).
         let bw4_up = LcFilter::design(
             FilterFamily::Butterworth,
             4,
@@ -1882,7 +2836,7 @@ mod tests {
             .is_err()
         );
 
-        // 3. Mehrfaches append_zobel / append_lpad erzeugt eindeutige Bauteil-Labels.
+        // 3. Repeated append_zobel / append_lpad produce unique component labels.
         let mut multi = bw4_up.clone();
         multi.append_zobel(8.0, 10e-6).unwrap();
         multi.append_zobel(12.0, 4.7e-6).unwrap();
@@ -1894,14 +2848,14 @@ mod tests {
         unique.dedup();
         assert_eq!(labels.len(), unique.len());
 
-        // 4. Kaskadieren ohne Präfixe lehnt doppelte Labels explizit ab.
+        // 4. Cascading without prefixes explicitly rejects duplicate labels.
         let dup_err = bw4_up.cascade(&bw4_up, "", "");
         assert!(matches!(dup_err, Err(LspError::DuplicateComponentLabel(_))));
     }
 
     #[test]
     fn leach_eddy_bass_reflex_and_scaled_inductor_losses_are_physical() {
-        // 1) Induktivitätsproportionale Spulenverluste.
+        // 1) Inductance-proportional coil losses.
         let lp = LcFilter::design(
             FilterFamily::Butterworth,
             3,
@@ -1934,7 +2888,7 @@ mod tests {
         );
         assert!(inductors[0].r_dc_ohm != inductors[1].r_dc_ohm);
 
-        // 2) Passivität und Konjugatsymmetrie für Leach & EddyLr2.
+        // 2) Passivity and conjugate symmetry for Leach & EddyLr2.
         let leach = SpeakerDriverLoad::new(6.2, 0.0, None)
             .unwrap()
             .with_leach(0.012, 0.68)
@@ -1955,7 +2909,7 @@ mod tests {
             assert!(drv.recommended_zobel().is_some());
         }
 
-        // 3) Bassreflex-Doppelhöcker: Small (1973) f_L * f_H ≈ f_s * f_B und Tal bei f_B.
+        // 3) Bass-reflex double hump: Small (1973) f_L * f_H ≈ f_s * f_B and a dip at f_B.
         let fs_hz = 40.0;
         let fb_hz = 35.0;
         let res = DriverResonance::from_thiele_small(6.0, fs_hz, 4.0, 0.4).unwrap();
@@ -1971,14 +2925,14 @@ mod tests {
                 peaks.push(freqs[i]);
             }
         }
-        assert_eq!(peaks.len(), 2, "erwartet Doppelhöcker, gefunden: {peaks:?}");
+        assert_eq!(peaks.len(), 2, "expected double hump, found: {peaks:?}");
         let f_l = peaks[0];
         let f_h = peaks[1];
         assert!(f_l < fb_hz && fb_hz < f_h);
         let rel_prod_err = ((f_l * f_h) - (fs_hz * fb_hz)).abs() / (fs_hz * fb_hz);
         assert!(
             rel_prod_err < 0.02,
-            "Small-Identität verletzt: f_L={f_l:.2}, f_H={f_h:.2}, rel_err={rel_prod_err:.4}"
+            "Small identity violated: f_L={f_l:.2}, f_H={f_h:.2}, rel_err={rel_prod_err:.4}"
         );
 
         let valley_idx = mags
@@ -1994,7 +2948,7 @@ mod tests {
             freqs[valley_idx]
         );
 
-        // Verlustfreier Port genau auf f_B liefert Z_driver = R_e (ohne NaN).
+        // A lossless port exactly at f_B yields Z_driver = R_e (without NaN).
         let br_lossless = SpeakerDriverLoad::new(6.0, 0.0, Some(res))
             .unwrap()
             .with_bass_reflex(
@@ -2042,7 +2996,7 @@ mod tests {
             assert!((hm - hu).norm() < 1e-13);
         }
 
-        // Saugkreis kompensiert mechanische Treiberresonanz exakt zu Re.
+        // The series notch compensates the mechanical driver resonance exactly to Re.
         let res = DriverResonance::from_thiele_small(6.0, 48.0, 4.2, 0.38).unwrap();
         let drv = SpeakerDriverLoad::new(6.0, 0.0, Some(res)).unwrap();
         let mut notch_only = LcFilter {
@@ -2057,7 +3011,7 @@ mod tests {
             assert_abs_diff_eq!(z.im, 0.0, epsilon = 1e-11);
         }
 
-        // Parallel-RLC-Sperrkreis erzielt bei f0 exakt die angegebene Dämpfung.
+        // The parallel-RLC trap achieves exactly the specified attenuation at f0.
         let mut trap = LcFilter {
             termination: TerminationSpec::VoltageSource { load_ohm: 8.0 },
             stages: Vec::new(),
@@ -2068,7 +3022,7 @@ mod tests {
         assert_abs_diff_eq!(trap.voltage_gain_db_hz(4_000.0), -10.0, epsilon = 1e-10);
         assert!(trap.voltage_gain_db_hz(200.0) > -0.01);
 
-        // Baffle-Step: 0 dB bei DC, -step_db bei HF, -step_db/2 bei f3 = 115 / W.
+        // Baffle step: 0 dB at DC, -step_db at HF, -step_db/2 at f3 = 115 / W.
         let mut bsc = LcFilter {
             termination: TerminationSpec::VoltageSource { load_ohm: 8.0 },
             stages: Vec::new(),
@@ -2080,7 +3034,7 @@ mod tests {
         assert_abs_diff_eq!(bsc.voltage_gain_db_hz(115.0 / width_m), -2.0, epsilon = 1e-10);
         assert_abs_diff_eq!(bsc.voltage_gain_db_hz(100_000.0), -4.0, epsilon = 1e-3);
 
-        // Passiver konstant-resistiver Bridged-T-Allpass (Q = 1 und Q = 2).
+        // Passive constant-resistance bridged-T all-pass (Q = 1 and Q = 2).
         for q in [1.0, 2.0] {
             let mut bt = LcFilter {
                 termination: TerminationSpec::VoltageSource { load_ohm: 8.0 },
@@ -2142,7 +3096,7 @@ mod tests {
             );
         }
 
-        // Schaltbilder lassen sich auch mit Bridged-T ohne Panic erzeugen.
+        // Schematics can also be generated for bridged-T without panicking.
         #[cfg(feature = "schematic")]
         {
             let mut flt = LcFilter {

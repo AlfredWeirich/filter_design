@@ -1,31 +1,31 @@
 # filter_design_measure
 
-Akustische und elektrische **Lautsprecher- & Raummesstechnik** in reinem, sicherem Rust – ohne Audio-Treiber-Abhängigkeiten in [`filter_design`](../filter-design) oder [`filter_design_lsp`](../filter-design-lsp).
+Acoustic and electrical **loudspeaker & room measurement** in pure, safe Rust — with no audio driver dependencies in [`filter_design`](../filter-design) or [`filter_design_lsp`](../filter-design-lsp).
 
 ## Features
 
-- **Stimuli (`stimulus`):** Exponentieller Sinus-Sweep nach Farina (`generate_log_sweep` inkl. inversem `-6 dB/Okt.`-Filter), Maximalfolgen (`generate_mls`, Ordnungen `4..=20`), deterministisches weißes und rosa Rauschen (`generate_white_noise`, `generate_pink_noise`).
-- **Auswertung (`analysis`):**
-  - Kirkeby-regularisierte Sweep-Entfaltung (`deconvolve_sweep`, `deconvolve_sweep_with_ref`) inkl. Klirranalyse (THD, $k_2$, $k_3$).
-  - Schnelle Walsh-Hadamard-Entfaltung (FHT) für MLS (`deconvolve_mls`).
-  - Welch-$H_1(f)$ & Kohärenz $\gamma^2(f)$ (`estimate_h1_welch`) mit automatischer Laufzeitausrichtung.
-  - Kreuzkorrelations-Laufzeitbestimmung (`estimate_delay_samples`), quasi-reflexionsfreies Zeitfenster/Gating (`GateConfig`, `apply_time_gate`, `ir_to_frd`), Bruchteil-Oktav-Glättung (`smooth_fractional_octave_db`, `smooth_frd_fractional_octave`).
-  - Zweikanal-Shunt-Impedanzmessung → `.zma` (`estimate_impedance_zma`).
-- **Datei-I/O & Kalibrierung (`wav`, `calibration`):** Abhängigkeitsfreier RIFF/WAVE-Reader/-Writer (PCM 16/24/32, IEEE Float 32/64, `WAVE_FORMAT_EXTENSIBLE`) sowie REW-/ARTA-/UMIK-1-`.cal`-Parser (`MicCalibration::compensate_frd`).
-- **Audio & Loopback (`audio`):** Pegelüberwachung/Clipping-Erkennung (`monitor_levels`, `ensure_no_clipping`), `SimulatedLoopbackBackend`, Loopback-Latenzkalibrierung (`calibrate_loopback_latency`) und optionales **`cpal`-Hardware-Backend** (`features = ["audio"]`).
-- **Direkte Integration (`workflow`):** `ir_to_driver_acoustics`, `shunt_channels_to_measurements` sowie (Feature `fitting`) `fit_measured_driver_impedance`.
+- **Stimuli (`stimulus`):** Farina exponential sine sweep (`generate_log_sweep`, including the inverse `-6 dB/oct` filter), maximum-length sequences (`generate_mls`, orders `4..=20`), deterministic white and pink noise (`generate_white_noise`, `generate_pink_noise`).
+- **Analysis (`analysis`):**
+  - Kirkeby-regularised sweep deconvolution (`deconvolve_sweep`, `deconvolve_sweep_with_ref`), including harmonic distortion analysis (THD, $k_2$, $k_3$).
+  - Fast Walsh-Hadamard deconvolution (FHT) for MLS (`deconvolve_mls`).
+  - Welch $H_1(f)$ & coherence $\gamma^2(f)$ (`estimate_h1_welch`) with automatic delay alignment.
+  - Cross-correlation delay estimation (`estimate_delay_samples`), quasi-anechoic time windowing/gating (`GateConfig`, `apply_time_gate`, `ir_to_frd`), fractional-octave smoothing (`smooth_fractional_octave_db`, `smooth_frd_fractional_octave`).
+  - Two-channel shunt impedance measurement → `.zma` (`estimate_impedance_zma`).
+- **File I/O & Calibration (`wav`, `calibration`):** Dependency-free RIFF/WAVE reader/writer (PCM 16/24/32, IEEE float 32/64, `WAVE_FORMAT_EXTENSIBLE`) as well as REW/ARTA/UMIK-1 `.cal` parser (`MicCalibration::compensate_frd`).
+- **Audio & Loopback (`audio`):** Level monitoring / clipping detection (`monitor_levels`, `ensure_no_clipping`), `SimulatedLoopbackBackend`, loopback latency calibration (`calibrate_loopback_latency`), and optional **`cpal` hardware backend** (`features = ["audio"]`).
+- **Direct Integration (`workflow`):** `ir_to_driver_acoustics`, `shunt_channels_to_measurements`, and (feature `fitting`) `fit_measured_driver_impedance`.
 
-## Feature-Flags
+## Feature Flags
 
-| Feature | Standard | Bedeutung |
+| Feature | Default | Description |
 | :--- | :---: | :--- |
-| *(default)* | ja | Reine Offline-Auswertung, WAV, `.cal`, `.frd`/`.zma`, `SimulatedLoopbackBackend`. |
-| `audio` | nein | Aktiviert das optionale [`cpal`](https://crates.io/crates/cpal)-Hardware-Backend (`CpalDuplexBackend`, `list_audio_devices`). |
-| `fitting` | nein | Aktiviert `fit_measured_driver_impedance` (`filter_design_lsp/fitting`). |
-| `schematic` | nein | Aktiviert `filter_design_lsp/schematic`. |
-| `serde` | nein | Aktiviert optionale `serde`-Unterstützung. |
+| *(default)* | yes | Pure offline analysis, WAV, `.cal`, `.frd`/`.zma`, `SimulatedLoopbackBackend`. |
+| `audio` | no | Enables the optional [`cpal`](https://crates.io/crates/cpal) hardware backend (`CpalDuplexBackend`, `list_audio_devices`). |
+| `fitting` | no | Enables `fit_measured_driver_impedance` (`filter_design_lsp/fitting`). |
+| `schematic` | no | Enables `filter_design_lsp/schematic`. |
+| `serde` | no | Enables optional `serde` support. |
 
-## Schnellstart
+## Quick Start
 
 ```rust
 use filter_design_measure::{
@@ -40,6 +40,6 @@ assert_eq!(cal.latency_samples, 256);
 # }
 ```
 
-## Lizenz
+## License
 
-Dual-lizenziert unter **MIT** oder **Apache-2.0**.
+Dual-licensed under **MIT** or **Apache-2.0**.

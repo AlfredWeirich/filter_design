@@ -1,14 +1,14 @@
-//! Elliptische Integrale erster Art und Jacobi-elliptische Funktionen.
+//! Elliptic integrals of the first kind and Jacobi elliptic functions.
 //!
-//! Sämtliche Funktionen sind über den **elliptischen Modul** $k \in [0, 1)$
-//! parametrisiert (nicht über den Parameter $m = k^2$).
+//! All functions are parametrized by the **elliptic modulus** $k \in [0, 1)$
+//! (not by the parameter $m = k^2$).
 //!
-//! * Vollständige Integrale $K(k)$ und $K'(k) = K(\sqrt{1 - k^2})$ über das
-//!   quadratisch konvergierende arithmetisch-geometrische Mittel (AGM).
-//! * Unvollständige Integrale $F(\varphi, k)$ sowie Inverse $\operatorname{asn}(x, k)$
-//!   und $\operatorname{asn}(jy, k)$ über Carlsons symmetrisches Integral $R_F(x, y, z)$.
-//! * Reelle und komplexe Jacobi-Funktionen $\operatorname{sn}, \operatorname{cn},
-//!   \operatorname{dn}, \operatorname{cd}$ über absteigende Landen- bzw. AGM-Rekursion.
+//! * Complete integrals $K(k)$ and $K'(k) = K(\sqrt{1 - k^2})$ via the quadratically
+//!   convergent arithmetic–geometric mean (AGM).
+//! * Incomplete integrals $F(\varphi, k)$ as well as the inverses $\operatorname{asn}(x, k)$
+//!   and $\operatorname{asn}(jy, k)$ via Carlson's symmetric integral $R_F(x, y, z)$.
+//! * Real and complex Jacobi functions $\operatorname{sn}, \operatorname{cn},
+//!   \operatorname{dn}, \operatorname{cd}$ via descending Landen / AGM recursion.
 
 use core::f64::consts::{FRAC_PI_2, PI};
 use num_complex::Complex64;
@@ -17,16 +17,16 @@ use crate::error::{FilterError, FilterResult};
 #[allow(unused_imports)]
 use crate::prelude::*;
 
-/// Maximale Iterationszahl für die AGM-Rekursion.
+/// Maximum number of iterations of the AGM recursion.
 const MAX_AGM_ITER: usize = 32;
 
-/// Maximale Iterationszahl für Carlsons symmetrisches Integral $R_F$.
+/// Maximum number of iterations for Carlson's symmetric integral $R_F$.
 const MAX_RF_ITER: usize = 64;
 
-/// Maximale Stufenzahl der gespeicherten AGM-Sequenz für Jacobi-Funktionen.
+/// Maximum number of stored AGM stages for the Jacobi functions.
 const MAX_JACOBI_STEPS: usize = 24;
 
-/// Werte der reellen Jacobi-elliptischen Funktionen an der Stelle $(u, k)$.
+/// Values of the real Jacobi elliptic functions at $(u, k)$.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct JacobiValues {
     /// $\operatorname{sn}(u, k) = \sin(\operatorname{am}(u, k))$
@@ -39,7 +39,7 @@ pub struct JacobiValues {
     pub cd: f64,
 }
 
-/// Werte der komplexen Jacobi-elliptischen Funktionen an der Stelle $(u, k)$ mit $u \in \mathbb{C}$.
+/// Values of the complex Jacobi elliptic functions at $(u, k)$ with $u \in \mathbb{C}$.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ComplexJacobiValues {
     /// $\operatorname{sn}(u, k)$
@@ -52,7 +52,7 @@ pub struct ComplexJacobiValues {
     pub cd: Complex64,
 }
 
-/// Berechnet das arithmetisch-geometrische Mittel $\operatorname{AGM}(a, b)$ für $a, b > 0$.
+/// Computes the arithmetic–geometric mean $\operatorname{AGM}(a, b)$ for $a, b > 0$.
 fn agm(mut a: f64, mut b: f64) -> FilterResult<f64> {
     if !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
         return Err(FilterError::ConvergenceFailure {
@@ -78,9 +78,29 @@ fn agm(mut a: f64, mut b: f64) -> FilterResult<f64> {
     })
 }
 
-/// Berechnet das vollständige elliptische Integral erster Art $K(k)$ für $k \in [0, 1)$.
+/// Computes the complete elliptic integral of the first kind $K(k)$ for $k \in [0, 1)$.
 ///
 /// $$K(k) = \int_0^{\pi/2} \frac{d\theta}{\sqrt{1 - k^2 \sin^2\theta}} = \frac{\pi}{2\,\operatorname{AGM}(1, \sqrt{1 - k^2})}$$
+///
+/// # Arguments
+/// * `k` – elliptic modulus, $0 \le k < 1$.
+///
+/// # Errors
+/// Returns [`FilterError::InvalidEllipticModulus`] if `k` is not finite or outside $[0, 1)$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::math::elliptic_fn::ellipk;
+///
+/// // K(0) = pi / 2
+/// assert!((ellipk(0.0)? - std::f64::consts::FRAC_PI_2).abs() < 1e-15);
+/// // K(sin 45 deg) = Gamma(1/4)^2 / (4 sqrt(pi))
+/// let k = std::f64::consts::FRAC_1_SQRT_2;
+/// assert!((ellipk(k)? - 1.854_074_677_301_372).abs() < 1e-13);
+/// assert!(ellipk(1.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn ellipk(k: f64) -> FilterResult<f64> {
     if !k.is_finite() || !(0.0..1.0).contains(&k) {
         return Err(FilterError::InvalidEllipticModulus(k));
@@ -95,12 +115,31 @@ pub fn ellipk(k: f64) -> FilterResult<f64> {
     Ok(FRAC_PI_2 / agm(1.0, b0)?)
 }
 
-/// Berechnet das komplementäre vollständige elliptische Integral $K'(k) = K(\sqrt{1 - k^2})$
-/// für $k \in (0, 1]$.
+/// Computes the complementary complete elliptic integral $K'(k) = K(\sqrt{1 - k^2})$
+/// for $k \in (0, 1]$.
 ///
-/// Verwendet direkt die auslöschungsfreie AGM-Identität
+/// Uses the cancellation-free AGM identity directly,
 /// $$K'(k) = \frac{\pi}{2\,\operatorname{AGM}(1, k)},$$
-/// sodass auch extrem kleine Module wie $k \sim 10^{-8}$ volle `f64`-Genauigkeit behalten.
+/// so that even extremely small moduli such as $k \sim 10^{-8}$ retain full `f64` accuracy.
+///
+/// # Arguments
+/// * `k` – elliptic modulus, $0 < k \le 1$.
+///
+/// # Errors
+/// Returns [`FilterError::InvalidEllipticModulus`] if `k` is not finite or outside $(0, 1]$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::math::elliptic_fn::{ellipk, ellipk_comp};
+///
+/// // K'(0.6) = K(0.8)
+/// assert!((ellipk_comp(0.6)? - ellipk(0.8)?).abs() < 1e-14);
+/// // K'(1) = pi / 2
+/// assert!((ellipk_comp(1.0)? - std::f64::consts::FRAC_PI_2).abs() < 1e-15);
+/// assert!(ellipk_comp(0.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn ellipk_comp(k: f64) -> FilterResult<f64> {
     if !k.is_finite() || k <= 0.0 || k > 1.0 {
         return Err(FilterError::InvalidEllipticModulus(k));
@@ -108,12 +147,28 @@ pub fn ellipk_comp(k: f64) -> FilterResult<f64> {
     Ok(FRAC_PI_2 / agm(1.0, k)?)
 }
 
-/// Berechnet Carlsons symmetrisches elliptisches Integral erster Art $R_F(x, y, z)$
-/// gemäß DLMF 19.36.1.
+/// Computes Carlson's symmetric elliptic integral of the first kind $R_F(x, y, z)$
+/// according to DLMF 19.36.1.
 ///
 /// $$R_F(x, y, z) = \frac{1}{2} \int_0^\infty \frac{dt}{\sqrt{(t + x)(t + y)(t + z)}}$$
 ///
-/// Erfordert endliche Argumente $x, y, z \ge 0$, von denen höchstens eines gleich `0.0` ist.
+/// Requires finite arguments $x, y, z \ge 0$, of which at most one is equal to `0.0`.
+///
+/// # Errors
+/// Returns [`FilterError::ConvergenceFailure`] for invalid arguments or if the duplication
+/// iteration does not converge.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::math::elliptic_fn::carlson_rf;
+///
+/// // R_F(x, x, x) = 1 / sqrt(x)
+/// assert!((carlson_rf(4.0, 4.0, 4.0)? - 0.5).abs() < 1e-14);
+/// // Negative arguments are rejected.
+/// assert!(carlson_rf(-1.0, 1.0, 1.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn carlson_rf(mut x: f64, mut y: f64, mut z: f64) -> FilterResult<f64> {
     let invalid = !x.is_finite()
         || !y.is_finite()
@@ -157,10 +212,33 @@ pub fn carlson_rf(mut x: f64, mut y: f64, mut z: f64) -> FilterResult<f64> {
     })
 }
 
-/// Berechnet das unvollständige elliptische Integral erster Art $F(\varphi, k)$
-/// für endliches $\varphi \in \mathbb{R}$ und $k \in [0, 1)$.
+/// Computes the incomplete elliptic integral of the first kind $F(\varphi, k)$
+/// for finite $\varphi \in \mathbb{R}$ and $k \in [0, 1)$.
 ///
 /// $$F(\varphi, k) = \int_0^{\varphi} \frac{d\theta}{\sqrt{1 - k^2 \sin^2\theta}}$$
+///
+/// # Arguments
+/// * `phi_rad` – amplitude $\varphi$ in radians.
+/// * `k` – elliptic modulus, $0 \le k < 1$.
+///
+/// # Errors
+/// * [`FilterError::InvalidEllipticModulus`] if `k` is outside $[0, 1)$.
+/// * [`FilterError::ConvergenceFailure`] if `phi_rad` is not finite.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::math::elliptic_fn::{ellipk, elliptic_f};
+/// use std::f64::consts::{FRAC_PI_2, PI};
+///
+/// let k = 0.4;
+/// // F(pi/2, k) = K(k) and F(pi, k) = 2 K(k)
+/// assert!((elliptic_f(FRAC_PI_2, k)? - ellipk(k)?).abs() < 1e-14);
+/// assert!((elliptic_f(PI, k)? - 2.0 * ellipk(k)?).abs() < 1e-14);
+/// // For k = 0 the integral degenerates to phi.
+/// assert_eq!(elliptic_f(0.7, 0.0)?, 0.7);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn elliptic_f(phi_rad: f64, k: f64) -> FilterResult<f64> {
     if !k.is_finite() || !(0.0..1.0).contains(&k) {
         return Err(FilterError::InvalidEllipticModulus(k));
@@ -175,7 +253,7 @@ pub fn elliptic_f(phi_rad: f64, k: f64) -> FilterResult<f64> {
         return Ok(phi_rad);
     }
 
-    // Periodizitätsreduktion: F(m*pi + phi0, k) = 2*m*K(k) + F(phi0, k), phi0 in [-pi/2, pi/2]
+    // Periodicity reduction: F(m*pi + phi0, k) = 2*m*K(k) + F(phi0, k), phi0 in [-pi/2, pi/2]
     let m = (phi_rad / PI).round();
     let phi0 = phi_rad - m * PI;
     let (s, c) = phi0.sin_cos();
@@ -189,8 +267,25 @@ pub fn elliptic_f(phi_rad: f64, k: f64) -> FilterResult<f64> {
     }
 }
 
-/// Berechnet den reellen Hauptwert $u = \operatorname{asn}(x, k) \in [-K(k), K(k)]$,
-/// sodass $\operatorname{sn}(u, k) = x$ für $x \in [-1, 1]$ und $k \in [0, 1)$.
+/// Computes the real principal value $u = \operatorname{asn}(x, k) \in [-K(k), K(k)]$
+/// such that $\operatorname{sn}(u, k) = x$ for $x \in [-1, 1]$ and $k \in [0, 1)$.
+///
+/// # Errors
+/// * [`FilterError::InvalidEllipticModulus`] if `k` is outside $[0, 1)$.
+/// * [`FilterError::ConvergenceFailure`] if $|x| > 1$ or `x` is not finite.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::math::elliptic_fn::{jacobi_asn, jacobi_elliptic};
+///
+/// let (x, k) = (0.6, 0.7);
+/// let u = jacobi_asn(x, k)?;
+/// // Round trip: sn(asn(x)) = x
+/// assert!((jacobi_elliptic(u, k)?.sn - x).abs() < 1e-13);
+/// assert!(jacobi_asn(1.5, k).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn jacobi_asn(x: f64, k: f64) -> FilterResult<f64> {
     if !k.is_finite() || !(0.0..1.0).contains(&k) {
         return Err(FilterError::InvalidEllipticModulus(k));
@@ -208,11 +303,31 @@ pub fn jacobi_asn(x: f64, k: f64) -> FilterResult<f64> {
     Ok(x * rf)
 }
 
-/// Berechnet das reelle $v \in \mathbb{R}$, sodass $\operatorname{sn}(j v, k) = j y$
-/// für beliebiges endliches $y \in \mathbb{R}$ und $k \in [0, 1)$.
+/// Computes the real $v \in \mathbb{R}$ such that $\operatorname{sn}(j v, k) = j y$
+/// for any finite $y \in \mathbb{R}$ and $k \in [0, 1)$.
 ///
-/// Nutzt Jacobis imaginäre Transformation auslöschungsfrei:
+/// Uses Jacobi's imaginary transformation in a cancellation-free form:
 /// $$s' = \frac{y}{\sqrt{1 + y^2}}, \quad v = s' \cdot R_F\!\left(\frac{1}{1 + y^2}, \frac{1 + k^2 y^2}{1 + y^2}, 1\right).$$
+///
+/// # Errors
+/// * [`FilterError::InvalidEllipticModulus`] if `k` is outside $[0, 1)$.
+/// * [`FilterError::ConvergenceFailure`] if `y` is not finite.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::math::elliptic_fn::{jacobi_asn_imag, jacobi_elliptic_complex};
+/// use num_complex::Complex64;
+///
+/// let (y, k) = (2.5, 0.6);
+/// let v = jacobi_asn_imag(y, k)?;
+/// let z = jacobi_elliptic_complex(Complex64::new(0.0, v), k)?;
+/// assert!(z.sn.re.abs() < 1e-12);
+/// assert!((z.sn.im - y).abs() < 1e-11);
+/// // For k = 0: sn(jv) = j sinh(v), hence v = asinh(y).
+/// assert!((jacobi_asn_imag(y, 0.0)? - y.asinh()).abs() < 1e-15);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn jacobi_asn_imag(y: f64, k: f64) -> FilterResult<f64> {
     if !k.is_finite() || !(0.0..1.0).contains(&k) {
         return Err(FilterError::InvalidEllipticModulus(k));
@@ -230,7 +345,7 @@ pub fn jacobi_asn_imag(y: f64, k: f64) -> FilterResult<f64> {
         return Ok(y.asinh());
     }
 
-    // Skaliert gegen Überlauf für sehr große |y|.
+    // Scaled to prevent overflow for very large |y|.
     let inv_hyp = 1.0 / y.hypot(1.0);
     let s_prime = y * inv_hyp;
     let inv_hyp_sq = inv_hyp * inv_hyp;
@@ -240,9 +355,31 @@ pub fn jacobi_asn_imag(y: f64, k: f64) -> FilterResult<f64> {
     Ok(s_prime * rf)
 }
 
-/// Berechnet die reellen Jacobi-elliptischen Funktionen $(\operatorname{sn}, \operatorname{cn},
-/// \operatorname{dn}, \operatorname{cd})$ an $(u, k)$ mit $u \in \mathbb{R}$ und $k \in [0, 1)$
-/// über die absteigende AGM-Rekursion (Abramowitz & Stegun 16.4).
+/// Computes the real Jacobi elliptic functions $(\operatorname{sn}, \operatorname{cn},
+/// \operatorname{dn}, \operatorname{cd})$ at $(u, k)$ with $u \in \mathbb{R}$ and $k \in [0, 1)$
+/// via the descending AGM recursion (Abramowitz & Stegun 16.4).
+///
+/// # Errors
+/// Returns [`FilterError::InvalidEllipticModulus`] if `k` is outside $[0, 1)$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::math::elliptic_fn::{ellipk, jacobi_elliptic};
+///
+/// let k = 0.5;
+/// // Quarter period: sn(K) = 1, cn(K) = 0, dn(K) = k'
+/// let q = jacobi_elliptic(ellipk(k)?, k)?;
+/// let kp = (1.0 - k * k).sqrt();
+/// assert!((q.sn - 1.0).abs() < 1e-14);
+/// assert!(q.cn.abs() < 1e-14);
+/// assert!((q.dn - kp).abs() < 1e-14);
+/// // Pythagorean identity sn^2 + cn^2 = 1
+/// let v = jacobi_elliptic(0.8, k)?;
+/// assert!((v.sn * v.sn + v.cn * v.cn - 1.0).abs() < 1e-14);
+/// assert!(jacobi_elliptic(0.8, 1.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn jacobi_elliptic(u: f64, k: f64) -> FilterResult<JacobiValues> {
     if !k.is_finite() || !(0.0..1.0).contains(&k) {
         return Err(FilterError::InvalidEllipticModulus(k));
@@ -251,11 +388,11 @@ pub fn jacobi_elliptic(u: f64, k: f64) -> FilterResult<JacobiValues> {
     jacobi_elliptic_with_comp(u, k, k_prime)
 }
 
-/// Auslöschungsfreie Variante von [`jacobi_elliptic`] mit explizit übergebenem komplementärem
-/// Modul $k' = \sqrt{1 - k^2} \in (0, 1]$.
+/// Cancellation-free variant of [`jacobi_elliptic`] taking the complementary modulus
+/// $k' = \sqrt{1 - k^2} \in (0, 1]$ explicitly.
 ///
-/// Behält volle Genauigkeit auch dann, wenn $k' \lesssim 10^{-8}$ so klein ist, dass $k$ in `f64`
-/// auf `1.0` rundet.
+/// Retains full accuracy even when $k' \lesssim 10^{-8}$ is so small that $k$ rounds to `1.0`
+/// in `f64`.
 pub(crate) fn jacobi_elliptic_with_comp(
     u: f64,
     k: f64,
@@ -317,15 +454,34 @@ pub(crate) fn jacobi_elliptic_with_comp(
     }
 
     let (sn, cn) = phi.sin_cos();
-    // Auslöschungsfrei nahe sn = ±1, k → 1: dn = sqrt(cn² + k'² · sn²).
+    // Cancellation-free near sn = ±1, k → 1: dn = sqrt(cn² + k'² · sn²).
     let dn = cn.hypot(k_prime * sn);
     let cd = cn / dn;
     Ok(JacobiValues { sn, cn, dn, cd })
 }
 
-/// Berechnet die komplexen Jacobi-elliptischen Funktionen $(\operatorname{sn}, \operatorname{cn},
-/// \operatorname{dn}, \operatorname{cd})$ an $(u, k)$ mit $u \in \mathbb{C}$ und $k \in [0, 1)$
-/// über die Additionstheoreme (Abramowitz & Stegun 16.21).
+/// Computes the complex Jacobi elliptic functions $(\operatorname{sn}, \operatorname{cn},
+/// \operatorname{dn}, \operatorname{cd})$ at $(u, k)$ with $u \in \mathbb{C}$ and $k \in [0, 1)$
+/// via the addition theorems (Abramowitz & Stegun 16.21).
+///
+/// # Errors
+/// Returns [`FilterError::InvalidEllipticModulus`] if `k` is outside $[0, 1)$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::math::elliptic_fn::jacobi_elliptic_complex;
+/// use num_complex::Complex64;
+///
+/// let k = 0.75;
+/// let z = jacobi_elliptic_complex(Complex64::new(0.45, 0.62), k)?;
+/// // sn^2 + cn^2 = 1 and dn^2 + k^2 sn^2 = 1
+/// let one = z.sn * z.sn + z.cn * z.cn;
+/// assert!((one.re - 1.0).abs() < 1e-13 && one.im.abs() < 1e-13);
+/// let dn = z.dn * z.dn + Complex64::new(k * k, 0.0) * z.sn * z.sn;
+/// assert!((dn.re - 1.0).abs() < 1e-13 && dn.im.abs() < 1e-13);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn jacobi_elliptic_complex(u: Complex64, k: f64) -> FilterResult<ComplexJacobiValues> {
     if !k.is_finite() || !(0.0..1.0).contains(&k) {
         return Err(FilterError::InvalidEllipticModulus(k));
@@ -334,8 +490,8 @@ pub fn jacobi_elliptic_complex(u: Complex64, k: f64) -> FilterResult<ComplexJaco
     jacobi_elliptic_complex_with_comp(u, k, k_prime)
 }
 
-/// Auslöschungsfreie Variante von [`jacobi_elliptic_complex`] mit explizitem komplementärem
-/// Modul $k' = \sqrt{1 - k^2}$.
+/// Cancellation-free variant of [`jacobi_elliptic_complex`] with explicitly given complementary
+/// modulus $k' = \sqrt{1 - k^2}$.
 pub(crate) fn jacobi_elliptic_complex_with_comp(
     u: Complex64,
     k: f64,
@@ -363,8 +519,8 @@ pub(crate) fn jacobi_elliptic_complex_with_comp(
 
     let r = jacobi_elliptic_with_comp(u.re, k, k_prime)?;
 
-    // Für extrem kleine Module k (k' == 1.0 in f64) gehen die Jacobi-Funktionen
-    // von k' exakt in die Hyperbelfunktionen über.
+    // For extremely small moduli k (k' == 1.0 in f64) the Jacobi functions
+    // reduce exactly to the hyperbolic functions.
     let (s1, c1, d1) = if k_prime >= 1.0 {
         let sech = 1.0 / u.im.cosh();
         (u.im.tanh(), sech, sech)
@@ -379,9 +535,9 @@ pub(crate) fn jacobi_elliptic_complex_with_comp(
     let cn = Complex64::new(r.cn * c1, -r.sn * r.dn * s1 * d1) / denom;
     let dn = Complex64::new(r.dn * c1 * d1, -k2 * r.sn * r.cn * s1) / denom;
 
-    // Auslöschungsfreie Darstellung für cd = cn / dn über k'² = 1 - k²:
+    // Cancellation-free representation of cd = cn / dn via k'² = 1 - k²:
     // Im(cn · conj(dn)) proportional zu (k²·cn_r² - dn_r²·d1²) == -k'² · denom.
-    // Vermeidet vollständige Stellenauslöschung für k -> 1 (k' <= 1e-8 bei hohen Ordnungen).
+    // Avoids complete loss of significant digits for k -> 1 (k' <= 1e-8 at high orders).
     let dn_re = r.dn * c1 * d1;
     let dn_im = k2 * r.sn * r.cn * s1;
     let cd_den = dn_re * dn_re + dn_im * dn_im;
@@ -463,7 +619,7 @@ mod tests {
             assert_abs_diff_eq!(q.cn, 0.0, epsilon = 1e-14);
             assert_abs_diff_eq!(q.dn, k_prime, epsilon = 1e-14);
 
-            // Identitäten und 4K-Periodizität
+            // Identities and 4K periodicity
             for i in -3..=3 {
                 let u = i as f64 * 0.37 * cap_k;
                 let v = jacobi_elliptic(u, k).unwrap();
@@ -487,7 +643,7 @@ mod tests {
                 assert_abs_diff_eq!(round, x, epsilon = 1e-13);
             }
 
-            // Imaginäre Inverse sn(j*v, k) = j*y
+            // Imaginary inverse sn(j*v, k) = j*y
             for &y in &[-5.0, -0.7, 0.0, 0.7, 3.5, 25.0] {
                 let v = jacobi_asn_imag(y, k).unwrap();
                 let z = jacobi_elliptic_complex(Complex64::new(0.0, v), k).unwrap();
@@ -495,7 +651,7 @@ mod tests {
                 assert_abs_diff_eq!(z.sn.im, y, epsilon = 1e-12);
             }
 
-            // Komplexe Identität sn^2(u, k) + cn^2(u, k) = 1
+            // Complex identity sn^2(u, k) + cn^2(u, k) = 1
             let u = Complex64::new(0.45, 0.62);
             let z = jacobi_elliptic_complex(u, k).unwrap();
             let one = z.sn * z.sn + z.cn * z.cn;

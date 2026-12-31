@@ -24,10 +24,15 @@
 //! 6. Total input impedance `|Z_in(f)|` (with minimum marker) and thermal power loss (dual-Y).
 //!
 //! # Usage
-//! - Interactive window: `cargo run -p filter_design_lsp --example 03_third_order_crossover`
-//! - Open in browser:    `cargo run -p filter_design_lsp --example 03_third_order_crossover -- --browser`
-//! - Save static HTML:   `cargo run -p filter_design_lsp --example 03_third_order_crossover -- --save-html <path>`
-//! - Save SVG schematic: `cargo run -p filter_design_lsp --example 03_third_order_crossover -- --save-svg <path>`
+//! - Interactive window: `cargo run --release -p filter_design_lsp --example 03_third_order_crossover --features schematic`
+//! - Open in browser:    `cargo run --release -p filter_design_lsp --example 03_third_order_crossover --features schematic -- --browser`
+//! - Save static HTML:   `cargo run --release -p filter_design_lsp --example 03_third_order_crossover --features schematic -- --save-html <path>`
+//! - Save SVG schematic: `cargo run --release -p filter_design_lsp --example 03_third_order_crossover --features schematic -- --save-svg <path>`
+//!
+//! # Expected Output
+//! The terminal shows an ASCII schematic and bill of materials plus numeric comparison tables
+//! (see the `println!` calls below), then the 2x3 dashboard is opened or exported. `--save-html`
+//! and `--save-svg` print a `Saved ...: <path>` confirmation line instead of opening a window.
 
 use std::error::Error;
 

@@ -1,20 +1,22 @@
-//! Akustische und elektrische Lautsprecher- & Raummesstechnik in reinem, sicherem Rust.
+//! Acoustic and electrical loudspeaker and room measurement in pure, safe Rust.
 //!
-//! Ergänzt [`filter_design`] und [`filter_design_lsp`] als eigenständiges Crate ohne
-//! Audio-Treiber-Abhängigkeiten in den Basis-Crates.
+//! Complements [`filter_design`] and [`filter_design_lsp`] as a standalone crate so that the
+//! base crates need no audio driver dependencies.
 //!
-//! # Module
-//! * [`error`]: Fehlertyp [`MeasureError`] und [`MeasureResult`].
-//! * [`stimulus`]: Farina-Log-Sweep inkl. inversem Filter, MLS (`4..=20`), weißes und rosa Rauschen.
-//! * [`analysis`]: Sweep-Entfaltung (inkl. THD/$k_2$/$k_3$), MLS-FHT, Welch-$H_1(f)$ & Kohärenz,
-//!   Zeitfensterung/Gating, Bruchteil-Oktav-Glättung, Laufzeitschätzung und Shunt-Impedanzmessung.
-//! * [`wav`]: Abhängigkeitsfreier RIFF/WAVE-Reader/-Writer (PCM 16/24/32, IEEE Float 32/64).
-//! * [`calibration`]: Mikrofon-Kalibrierdateien (`.cal`, REW / ARTA / UMIK-1).
-//! * [`audio`]: Pegelüberwachung, Clipping-Erkennung, Loopback-Kalibrierung, Offline-Simulation
-//!   und optionales `cpal`-Backend (Feature `audio`).
-//! * [`workflow`]: Direkte Übergabe an `DriverAcoustics`, `ZmaCurve` und (Feature `fitting`) `fit_driver_zma`.
+//! # Modules
+//! * [`error`]: error type [`MeasureError`] and [`MeasureResult`].
+//! * [`stimulus`]: Farina log sweep incl. inverse filter, MLS (`4..=20`), white and pink noise.
+//! * [`analysis`]: sweep deconvolution (incl. THD / $k_2$ / $k_3$), MLS FHT, Welch $H_1(f)$ and
+//!   coherence, time gating, fractional-octave smoothing, delay estimation and shunt impedance
+//!   measurement.
+//! * [`wav`]: dependency-free RIFF/WAVE reader / writer (PCM 16/24/32, IEEE float 32/64).
+//! * [`calibration`]: microphone calibration files (`.cal`, REW / ARTA / UMIK-1).
+//! * [`audio`]: level monitoring, clipping detection, loopback calibration, offline simulation
+//!   and the optional `cpal` backend (feature `audio`).
+//! * [`workflow`]: direct hand-over to `DriverAcoustics`, `ZmaCurve` and (feature `fitting`)
+//!   `fit_driver_zma`.
 //!
-//! # Schnellstart: Log-Sweep erzeugen & Loopback-Latenz kalibrieren
+//! # Quick start: calibrate the loopback latency
 //!
 //! ```rust
 //! use filter_design_measure::{

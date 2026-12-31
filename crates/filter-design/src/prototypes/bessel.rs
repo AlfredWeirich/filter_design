@@ -1,4 +1,4 @@
-//! Normierter analoger Bessel-Thomson-Tiefpass-Prototyp (maximal flache Gruppenlaufzeit).
+//! Normalised analogue Bessel-Thomson lowpass prototype (maximally flat group delay).
 
 use core::f64::consts::{FRAC_1_SQRT_2, TAU};
 use num_complex::Complex64;
@@ -10,17 +10,32 @@ use crate::prelude::*;
 use crate::prototypes::BesselNorm;
 use crate::zpk::AnalogZpk;
 
-/// Maximal unterstützte Ordnung für Bessel-Thomson-Prototypen.
+/// Maximum supported order for Bessel-Thomson prototypes.
 pub const MAX_BESSEL_ORDER: usize = 24;
 
-/// Erzeugt einen normierten analogen Bessel-Thomson-Tiefpass-Prototyp der Ordnung `order`
-/// mit der gewählten Normierungskonvention [`BesselNorm`].
+/// Creates a normalised analogue Bessel-Thomson lowpass prototype of order `order`
+/// using the selected normalisation convention [`BesselNorm`].
 ///
-/// Das Nennerpolynom ist das reverse Bessel-Polynom $\theta_N(s)$:
+/// The denominator polynomial is the reverse Bessel polynomial $\theta_N(s)$:
 /// $$\theta_0(s) = 1, \quad \theta_1(s) = s + 1, \quad \theta_k(s) = (2k - 1)\theta_{k-1}(s) + s^2 \theta_{k-2}(s).$$
 ///
-/// Alle $N$ Polstellen werden per Aberth-Ehrlich-Verfahren bestimmt und gemäß `norm` skaliert.
-/// Die Gleichstromverstärkung beträgt exakt $|H(0)| = 1$.
+/// All $N$ poles are found with the Aberth-Ehrlich method and scaled according to `norm`.
+/// The DC gain is exactly $|H(0)| = 1$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{BesselNorm, besselap};
+///
+/// let h = besselap(4, BesselNorm::Cutoff3dB)?;
+/// assert!(h.is_stable());
+/// assert!((h.magnitude_omega(1.0) - 0.5_f64.sqrt()).abs() < 1e-6);
+/// // Thomson normalisation: unit group delay at DC.
+/// let g = besselap(4, BesselNorm::GroupDelay)?;
+/// assert!((g.group_delay_omega(0.0) - 1.0).abs() < 1e-6);
+/// assert!(besselap(0, BesselNorm::Phase).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn besselap(order: usize, norm: BesselNorm) -> FilterResult<AnalogZpk> {
     if order == 0 {
         return Err(FilterError::InvalidOrder(0));
@@ -61,7 +76,7 @@ pub fn besselap(order: usize, norm: BesselNorm) -> FilterResult<AnalogZpk> {
     AnalogZpk::new(Vec::new(), poles, gain)
 }
 
-/// 106-Bit-Double-Double-Zahl (`hi + lo`) für hochpräzise Bessel-Wurzelsuche.
+/// 106-bit double-double number (`hi + lo`) for high-precision Bessel root finding.
 #[derive(Clone, Copy, Debug)]
 struct Dd(f64, f64);
 
@@ -168,8 +183,8 @@ fn cdd_div(a: ComplexDd, b: ComplexDd) -> ComplexDd {
     }
 }
 
-/// Berechnet die Wurzeln des reversen Bessel-Polynoms $\theta_N(s)$ per Aberth-Ehrlich-Verfahren
-/// in 106-Bit-Double-Double-Arithmetik (Kompensation der Monom-Konditionszahl bis $N = 24$).
+/// Computes the roots of the reverse Bessel polynomial $\theta_N(s)$ with the Aberth-Ehrlich method
+/// in 106-bit double-double arithmetic (compensating the monomial condition number up to $N = 24$).
 fn reverse_bessel_roots_dd(order: usize) -> FilterResult<Vec<Complex64>> {
     const MAX_DD_ITER: usize = 128;
 
@@ -177,7 +192,7 @@ fn reverse_bessel_roots_dd(order: usize) -> FilterResult<Vec<Complex64>> {
         return Ok(vec![Complex64::new(-1.0, 0.0)]);
     }
 
-    // Rekursiver Aufbau von theta_N(s) in Double-Double.
+    // Recursive construction of theta_N(s) in double-double.
     let mut p_prev2 = vec![Dd::ONE];
     let mut p_prev1 = vec![Dd::ONE, Dd::ONE];
     for k in 2..=order {
@@ -194,7 +209,7 @@ fn reverse_bessel_roots_dd(order: usize) -> FilterResult<Vec<Complex64>> {
     }
     let coeffs = p_prev1;
 
-    // Geometrische Skalierung s = R * w.
+    // Geometric scaling s = R * w.
     let r_dd = Dd(coeffs[0].0.powf(1.0 / order as f64), 0.0);
     let mut scaled = vec![Dd::ZERO; order + 1];
     let mut pow_r = Dd::ONE;
@@ -204,7 +219,7 @@ fn reverse_bessel_roots_dd(order: usize) -> FilterResult<Vec<Complex64>> {
     }
     scaled[order] = Dd::ONE;
 
-    // Asymmetrische Initialisierung auf einem Kreis außerhalb des Einheitskreises.
+    // Asymmetric initialisation on a circle outside the unit circle.
     let init_r = 1.0 + 1.0 / order as f64;
     let mut w: Vec<ComplexDd> = (0..order)
         .map(|k| {
@@ -275,7 +290,7 @@ fn reverse_bessel_roots_dd(order: usize) -> FilterResult<Vec<Complex64>> {
     Ok(roots)
 }
 
-/// Berechnet $\prod_k (-p_k)$ als reellen DC-Verstärkungsfaktor.
+/// Computes $\prod_k (-p_k)$ as the real DC gain factor.
 fn real_product_neg_poles(poles: &[Complex64]) -> f64 {
     poles
         .iter()
@@ -283,7 +298,7 @@ fn real_product_neg_poles(poles: &[Complex64]) -> f64 {
         .re
 }
 
-/// Bestimmt per Bisektion die -3,01-dB-Eckfrequenz $\Omega_{3\text{dB}}$ von `raw_zpk`.
+/// Determines the -3.01 dB corner frequency $\Omega_{3\text{dB}}$ of `raw_zpk` by bisection.
 fn find_3db_frequency(raw_zpk: &AnalogZpk) -> FilterResult<f64> {
     let mut lo = 0.0_f64;
     let mut hi = ((2 * raw_zpk.poles().len()) as f64).sqrt().max(2.0);
@@ -328,7 +343,7 @@ mod tests {
     #[test]
     fn bessel_normalizations_satisfy_invariants_for_orders_1_to_12() {
         for order in 1..=12 {
-            // 1. GroupDelay-Normierung: tau_g(0) = 1 s, |H(0)| = 1
+            // 1. GroupDelay normalisation: tau_g(0) = 1 s, |H(0)| = 1
             let gd = besselap(order, BesselNorm::GroupDelay).unwrap();
             assert!(gd.is_stable());
             assert_abs_diff_eq!(gd.magnitude_omega(0.0), 1.0, epsilon = 1e-12);
@@ -336,24 +351,24 @@ mod tests {
             if order >= 4 {
                 assert!(
                     (gd.group_delay_omega(0.3) - 1.0).abs() < 1e-4,
-                    "Bessel-Gruppenlaufzeit nicht flach bei Ordnung {order}"
+                    "Bessel group delay not flat at order {order}"
                 );
             }
 
-            // 2. Cutoff3dB-Normierung: |H(j*1)| = 1/sqrt(2)
+            // 2. Cutoff3dB normalisation: |H(j*1)| = 1/sqrt(2)
             let c3 = besselap(order, BesselNorm::Cutoff3dB).unwrap();
             assert!(c3.is_stable());
             assert_abs_diff_eq!(c3.magnitude_omega(0.0), 1.0, epsilon = 1e-12);
             assert_abs_diff_eq!(c3.magnitude_omega(1.0), FRAC_1_SQRT_2, epsilon = 1e-12);
 
-            // 3. Phase-Normierung: Produkt der Polbeträge = 1 (gain = 1)
+            // 3. Phase normalisation: product of pole magnitudes = 1 (gain = 1)
             let ph = besselap(order, BesselNorm::Phase).unwrap();
             assert!(ph.is_stable());
             assert_abs_diff_eq!(ph.gain(), 1.0, epsilon = 1e-11);
             assert_abs_diff_eq!(ph.magnitude_omega(0.0), 1.0, epsilon = 1e-11);
         }
 
-        // Alle drei Normierungen über den gesamten unterstützten Ordnungsbereich 1..=MAX_BESSEL_ORDER.
+        // All three normalisations over the entire supported order range 1..=MAX_BESSEL_ORDER.
         for order in 1..=MAX_BESSEL_ORDER {
             let gd = besselap(order, BesselNorm::GroupDelay).unwrap();
             assert!(gd.is_stable());

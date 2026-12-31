@@ -1,9 +1,9 @@
-//! Erweiterte Fensterfunktionen und optimale digitale FIR-Entwurfsverfahren:
-//! * Fensterfunktionen: `Tukey`, `FlatTop`, `Gaussian`, `DolphChebyshev`
-//! * Gewichtetes Least-Squares-FIR-Design ([`firls`], Typ I–IV)
-//! * Parks-McClellan / Remez-Austauschverfahren mit baryzentrischer Interpolation
-//!   ([`remez`], [`remez_with_config`], [`remezord`], Multi-Band, Hilbert, Differenzierer)
-//! * Homomorphe Cepstrum-Minimalphasen-Faktorisierung ([`minimum_phase`])
+//! Advanced window functions and optimal digital FIR design methods:
+//! * Window functions: `Tukey`, `FlatTop`, `Gaussian`, `DolphChebyshev`
+//! * Weighted least-squares FIR design ([`firls`], types I-IV)
+//! * Parks-McClellan / Remez exchange algorithm with barycentric interpolation
+//!   ([`remez`], [`remez_with_config`], [`remezord`], multi-band, Hilbert, differentiator)
+//! * Homomorphic cepstrum minimum-phase factorization ([`minimum_phase`])
 
 use core::f64::consts::{PI, TAU};
 use num_complex::Complex64;
@@ -19,14 +19,14 @@ use crate::order::{BandEdgesSpec, FilterMaskSpec};
 use crate::prelude::*;
 use crate::zpk::mag_to_db;
 
-/// Maximale Nachjustier-Schritte für `FirFilter::design_remez_from_mask`.
+/// Maximum number of refinement steps performed by `FirFilter::design_remez_from_mask`.
 const MAX_REMEZ_MASK_REFINE_ITERS: usize = 24;
 
 // ---------------------------------------------------------------------------
-// Erweiterte Fensterfunktionen (Helfer für FirWindow::coefficients)
+// Extended window functions (helpers for FirWindow::coefficients)
 // ---------------------------------------------------------------------------
 
-/// Prüft den Tukey-Formparameter `0.0 <= alpha <= 1.0`.
+/// Validates the Tukey shape parameter: requires `0.0 <= alpha <= 1.0`.
 pub(crate) fn validate_tukey_alpha(alpha: f64) -> FilterResult<()> {
     if !alpha.is_finite() || !(0.0..=1.0).contains(&alpha) {
         return Err(FilterError::InvalidParameter {
@@ -38,7 +38,7 @@ pub(crate) fn validate_tukey_alpha(alpha: f64) -> FilterResult<()> {
     Ok(())
 }
 
-/// Prüft die Gauß-Standardabweichung `std > 0.0`.
+/// Validates the Gaussian standard deviation: requires a finite `std > 0.0`.
 pub(crate) fn validate_gaussian_std(std: f64) -> FilterResult<()> {
     if !std.is_finite() || std <= 0.0 {
         return Err(FilterError::InvalidParameter {
@@ -50,7 +50,7 @@ pub(crate) fn validate_gaussian_std(std: f64) -> FilterResult<()> {
     Ok(())
 }
 
-/// Prüft die Dolph-Chebyshev-Nebenkeulendämpfung `0.0 < atten_db <= 300.0`.
+/// Validates the Dolph-Chebyshev sidelobe attenuation: requires `0.0 < atten_db <= 300.0`.
 pub(crate) fn validate_dolph_atten(atten_db: f64) -> FilterResult<()> {
     if !atten_db.is_finite() || atten_db <= 0.0 {
         return Err(FilterError::InvalidStopbandAttenuation(atten_db));
@@ -65,7 +65,7 @@ pub(crate) fn validate_dolph_atten(atten_db: f64) -> FilterResult<()> {
     Ok(())
 }
 
-/// Symmetrisches Tukey-Fenster (abgeflachtes Kosinusfenster).
+/// Symmetric Tukey window (cosine-tapered window).
 pub(crate) fn tukey_window(num_taps: usize, alpha: f64) -> Vec<f64> {
     if alpha <= 0.0 {
         return vec![1.0; num_taps];
@@ -87,7 +87,7 @@ pub(crate) fn tukey_window(num_taps: usize, alpha: f64) -> Vec<f64> {
     out
 }
 
-/// Symmetrisches 5-Term-Flat-Top-Fenster (ISO/SciPy-Koeffizienten).
+/// Symmetric 5-term flat-top window (ISO/SciPy coefficients).
 pub(crate) fn flattop_window(num_taps: usize) -> Vec<f64> {
     const A0: f64 = 0.215_578_95;
     const A1: f64 = 0.416_631_58;
@@ -107,7 +107,7 @@ pub(crate) fn flattop_window(num_taps: usize) -> Vec<f64> {
     out
 }
 
-/// Symmetrisches Gauß-Fenster `exp(-0.5 * ((n - (N-1)/2) / std)^2)`.
+/// Symmetric Gaussian window `exp(-0.5 * ((n - (N-1)/2) / std)^2)`.
 pub(crate) fn gaussian_window(num_taps: usize, std: f64) -> Vec<f64> {
     let center = 0.5 * ((num_taps - 1) as f64);
     let mut out = Vec::with_capacity(num_taps);
@@ -119,7 +119,7 @@ pub(crate) fn gaussian_window(num_taps: usize, std: f64) -> Vec<f64> {
     out
 }
 
-/// Symmetrisches Dolph-Chebyshev-Fenster (equiripple Nebenkeulen bei `-atten_db`).
+/// Symmetric Dolph-Chebyshev window (equiripple sidelobes at `-atten_db`).
 pub(crate) fn dolph_chebyshev_window(num_taps: usize, atten_db: f64) -> Vec<f64> {
     let p = (num_taps - 1) as f64;
     let r = 10.0_f64.powf(atten_db / 20.0);
@@ -176,27 +176,63 @@ fn chebyshev_poly(order: usize, x: f64) -> f64 {
 }
 
 // ---------------------------------------------------------------------------
-// Spezifikations- und Konfigurationstypen
+// Specification and configuration types
 // ---------------------------------------------------------------------------
 
-/// Frequenzband-Spezifikation für [`firls`] und [`remez`].
+/// Frequency-band specification for [`firls`] and [`remez`].
+///
+/// A band describes a frequency interval together with a desired amplitude
+/// (constant or linearly varying) and a positive weight for the weighted error
+/// function. Several bands may be combined; they must be sorted and must not overlap.
+///
+/// # Examples
+/// ```
+/// use filter_design::FirBandSpec;
+///
+/// let pass = FirBandSpec::passband(0.0, 100.0, 1.0);
+/// let stop = FirBandSpec::stopband(150.0, 500.0, 10.0);
+/// assert_eq!(pass.gain_start, 1.0);
+/// assert_eq!(stop.gain_end, 0.0);
+/// assert_eq!(stop.weight, 10.0);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FirBandSpec {
-    /// Untere Bandgrenze in Hz (`0.0 <= freq_start_hz < freq_end_hz <= fs / 2`).
+    /// Lower band edge in Hz (`0.0 <= freq_start_hz < freq_end_hz <= fs / 2`).
     pub freq_start_hz: f64,
-    /// Obere Bandgrenze in Hz.
+    /// Upper band edge in Hz.
     pub freq_end_hz: f64,
-    /// Gewünschte Amplitude bei `freq_start_hz`.
+    /// Desired amplitude at `freq_start_hz`.
     pub gain_start: f64,
-    /// Gewünschte Amplitude bei `freq_end_hz`.
+    /// Desired amplitude at `freq_end_hz`.
     pub gain_end: f64,
-    /// Positives Bandgewicht (`> 0.0`) für die gewichtete Fehlerfunktion.
+    /// Positive band weight (`> 0.0`) used in the weighted error function.
     pub weight: f64,
 }
 
 impl FirBandSpec {
-    /// Erzeugt ein Band mit konstanter Zielamplitude und Gewicht.
+    /// Creates a band with a constant target amplitude and a weight.
+    ///
+    /// # Arguments
+    /// * `freq_start_hz` - Lower band edge in Hz.
+    /// * `freq_end_hz` - Upper band edge in Hz.
+    /// * `gain` - Desired amplitude across the whole band.
+    /// * `weight` - Positive band weight.
+    ///
+    /// # Returns
+    /// A [`FirBandSpec`] with `gain_start == gain_end == gain`.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::FirBandSpec;
+    ///
+    /// let band = FirBandSpec::flat(100.0, 200.0, 0.5, 2.0);
+    /// assert_eq!(band.freq_start_hz, 100.0);
+    /// assert_eq!(band.freq_end_hz, 200.0);
+    /// assert_eq!(band.gain_start, 0.5);
+    /// assert_eq!(band.gain_end, 0.5);
+    /// assert_eq!(band.weight, 2.0);
+    /// ```
     #[inline]
     pub fn flat(freq_start_hz: f64, freq_end_hz: f64, gain: f64, weight: f64) -> Self {
         Self {
@@ -208,19 +244,74 @@ impl FirBandSpec {
         }
     }
 
-    /// Erzeugt ein Durchlassband mit Zielamplitude `1.0`.
+    /// Creates a passband with a target amplitude of `1.0`.
+    ///
+    /// # Arguments
+    /// * `freq_start_hz` - Lower band edge in Hz.
+    /// * `freq_end_hz` - Upper band edge in Hz.
+    /// * `weight` - Positive band weight.
+    ///
+    /// # Returns
+    /// A flat [`FirBandSpec`] with gain `1.0`.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::FirBandSpec;
+    ///
+    /// let band = FirBandSpec::passband(0.0, 100.0, 1.0);
+    /// assert_eq!(band.gain_start, 1.0);
+    /// assert_eq!(band.gain_end, 1.0);
+    /// ```
     #[inline]
     pub fn passband(freq_start_hz: f64, freq_end_hz: f64, weight: f64) -> Self {
         Self::flat(freq_start_hz, freq_end_hz, 1.0, weight)
     }
 
-    /// Erzeugt ein Sperrband mit Zielamplitude `0.0`.
+    /// Creates a stopband with a target amplitude of `0.0`.
+    ///
+    /// # Arguments
+    /// * `freq_start_hz` - Lower band edge in Hz.
+    /// * `freq_end_hz` - Upper band edge in Hz.
+    /// * `weight` - Positive band weight.
+    ///
+    /// # Returns
+    /// A flat [`FirBandSpec`] with gain `0.0`.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::FirBandSpec;
+    ///
+    /// let band = FirBandSpec::stopband(150.0, 500.0, 5.0);
+    /// assert_eq!(band.gain_start, 0.0);
+    /// assert_eq!(band.gain_end, 0.0);
+    /// assert_eq!(band.weight, 5.0);
+    /// ```
     #[inline]
     pub fn stopband(freq_start_hz: f64, freq_end_hz: f64, weight: f64) -> Self {
         Self::flat(freq_start_hz, freq_end_hz, 0.0, weight)
     }
 
-    /// Erzeugt ein Band mit linear verlaufender Zielamplitude (z. B. Differenzierer).
+    /// Creates a band whose target amplitude varies linearly with frequency
+    /// (e.g. for differentiators).
+    ///
+    /// # Arguments
+    /// * `freq_start_hz` - Lower band edge in Hz.
+    /// * `freq_end_hz` - Upper band edge in Hz.
+    /// * `gain_start` - Desired amplitude at `freq_start_hz`.
+    /// * `gain_end` - Desired amplitude at `freq_end_hz`.
+    /// * `weight` - Positive band weight.
+    ///
+    /// # Returns
+    /// A [`FirBandSpec`] with the given start and end amplitudes.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::FirBandSpec;
+    ///
+    /// let band = FirBandSpec::linear(0.0, 400.0, 0.0, 2.5, 1.0);
+    /// assert_eq!(band.gain_start, 0.0);
+    /// assert_eq!(band.gain_end, 2.5);
+    /// ```
     #[inline]
     pub fn linear(
         freq_start_hz: f64,
@@ -239,28 +330,49 @@ impl FirBandSpec {
     }
 }
 
-/// Filtertyp für den Parks-McClellan-/Remez-Entwurf ([`remez_with_config`]).
+/// Filter type for the Parks-McClellan / Remez design ([`remez_with_config`]).
+///
+/// # Examples
+/// ```
+/// use filter_design::{RemezConfig, RemezType};
+///
+/// let cfg = RemezConfig::new(RemezType::Hilbert);
+/// assert_eq!(cfg.filter_type, RemezType::Hilbert);
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RemezType {
-    /// Symmetrisches Linearphasen-Filter (Typ I/II: Tief-, Hoch-, Bandpass, Bandsperre, Multi-Band).
+    /// Symmetric linear-phase filter (type I/II: low-pass, high-pass, band-pass, band-stop, multi-band).
     Bandpass,
-    /// Antisymmetrischer Differenzierer (Typ III/IV, `H(e^{jω}) ≈ +jω`).
+    /// Antisymmetric differentiator (type III/IV, `H(e^{jω}) ≈ +jω`).
     Differentiator,
-    /// Antisymmetrischer Hilbert-Transformator (Typ III/IV, `H(e^{jω}) ≈ -j`).
+    /// Antisymmetric Hilbert transformer (type III/IV, `H(e^{jω}) ≈ -j`).
     Hilbert,
 }
 
-/// Konfiguration für das Parks-McClellan-/Remez-Austauschverfahren.
+/// Configuration for the Parks-McClellan / Remez exchange algorithm.
+///
+/// The [`Default`] configuration designs a symmetric [`RemezType::Bandpass`] filter
+/// with a grid density of `16` and at most `128` exchange iterations.
+///
+/// # Examples
+/// ```
+/// use filter_design::{RemezConfig, RemezType};
+///
+/// let cfg = RemezConfig::default();
+/// assert_eq!(cfg.filter_type, RemezType::Bandpass);
+/// assert_eq!(cfg.grid_density, 16);
+/// assert_eq!(cfg.max_iter, 128);
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RemezConfig {
-    /// Filtertyp (Symmetrieklasse und gewünschte Phasendrehung).
+    /// Filter type (symmetry class and desired phase shift).
     pub filter_type: RemezType,
-    /// Dichte des Frequenzgitters pro Extremwert (`>= 4`, Standard `16`).
+    /// Density of the frequency grid per extremal point (`>= 4`, default `16`).
     pub grid_density: usize,
-    /// Maximale Anzahl an Austausch-Iterationen (`>= 1`, Standard `128`).
+    /// Maximum number of exchange iterations (`>= 1`, default `128`).
     pub max_iter: usize,
 }
 
@@ -275,7 +387,22 @@ impl Default for RemezConfig {
 }
 
 impl RemezConfig {
-    /// Erzeugt eine Standard-Konfiguration für den gewünschten [`RemezType`].
+    /// Creates a default configuration for the requested [`RemezType`].
+    ///
+    /// # Arguments
+    /// * `filter_type` - Desired filter type; all other settings take their defaults.
+    ///
+    /// # Returns
+    /// A [`RemezConfig`] with `grid_density == 16` and `max_iter == 128`.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::{RemezConfig, RemezType};
+    ///
+    /// let cfg = RemezConfig::new(RemezType::Differentiator);
+    /// assert_eq!(cfg.filter_type, RemezType::Differentiator);
+    /// assert_eq!(cfg.grid_density, 16);
+    /// ```
     #[inline]
     pub fn new(filter_type: RemezType) -> Self {
         Self {
@@ -284,14 +411,42 @@ impl RemezConfig {
         }
     }
 
-    /// Setzt die Gitterdichte (`>= 4`).
+    /// Sets the grid density (`>= 4`).
+    ///
+    /// # Arguments
+    /// * `grid_density` - Frequency-grid density per extremal point.
+    ///
+    /// # Returns
+    /// The updated configuration (builder style).
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::{RemezConfig, RemezType};
+    ///
+    /// let cfg = RemezConfig::new(RemezType::Bandpass).with_grid_density(32);
+    /// assert_eq!(cfg.grid_density, 32);
+    /// ```
     #[inline]
     pub fn with_grid_density(mut self, grid_density: usize) -> Self {
         self.grid_density = grid_density;
         self
     }
 
-    /// Setzt die maximale Iterationsanzahl (`>= 1`).
+    /// Sets the maximum number of exchange iterations (`>= 1`).
+    ///
+    /// # Arguments
+    /// * `max_iter` - Iteration limit of the Remez exchange loop.
+    ///
+    /// # Returns
+    /// The updated configuration (builder style).
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::{RemezConfig, RemezType};
+    ///
+    /// let cfg = RemezConfig::new(RemezType::Bandpass).with_max_iter(50);
+    /// assert_eq!(cfg.max_iter, 50);
+    /// ```
     #[inline]
     pub fn with_max_iter(mut self, max_iter: usize) -> Self {
         self.max_iter = max_iter;
@@ -299,24 +454,49 @@ impl RemezConfig {
     }
 }
 
-/// Ergebnis der Herrmann-Rabiner-Chan-Ordnungsabschätzung ([`remezord`]).
+/// Result of the Herrmann-Rabiner-Chan order estimation ([`remezord`]).
+///
+/// # Examples
+/// ```
+/// use filter_design::{BandEdgesSpec, FilterMaskSpec, remezord};
+///
+/// let spec = FilterMaskSpec {
+///     edges: BandEdgesSpec::Lowpass { pass_hz: 100.0, stop_hz: 150.0 },
+///     gpass_db: 1.0,
+///     gstop_db: 40.0,
+///     sample_rate_hz: Some(1000.0),
+/// };
+/// let est = remezord(&spec)?;
+/// assert!(est.num_taps > 3);
+/// assert_eq!(est.bands.len(), 2);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RemezOrderEstimate {
-    /// Geschätzte Tap-Zahl für den Equiripple-Entwurf.
+    /// Estimated number of taps for the equiripple design.
     pub num_taps: usize,
-    /// Abgeleitete Band-Spezifikationen inkl. optimierter Gewichtung.
+    /// Derived band specifications, including the optimized weighting.
     pub bands: Vec<FirBandSpec>,
 }
 
-/// Konfiguration für die homomorphe Minimalphasen-Transformation ([`minimum_phase`]).
+/// Configuration for the homomorphic minimum-phase transformation ([`minimum_phase`]).
+///
+/// # Examples
+/// ```
+/// use filter_design::MinimumPhaseConfig;
+///
+/// let cfg = MinimumPhaseConfig::half_order_sqrt().with_n_fft(256);
+/// assert!(cfg.half_magnitude);
+/// assert_eq!(cfg.n_fft, Some(256));
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MinimumPhaseConfig {
-    /// Bei `false` bleibt `|H(e^{jω})|` erhalten (gleiche Tap-Zahl).
-    /// Bei `true` wird die Quadratwurzel-Faktorisierung `sqrt(|H|)` mit halbierter Länge erzeugt.
+    /// If `false`, `|H(e^{jω})|` is preserved (same number of taps).
+    /// If `true`, the square-root factorization `sqrt(|H|)` with halved length is produced.
     pub half_magnitude: bool,
-    /// Optionale FFT-Größe (muss `>= num_taps` sein, wird auf die nächste Zweierpotenz aufgerundet).
+    /// Optional FFT size (must be `>= num_taps`; rounded up to the next power of two).
     pub n_fft: Option<usize>,
 }
 
@@ -327,7 +507,20 @@ impl Default for MinimumPhaseConfig {
 }
 
 impl MinimumPhaseConfig {
-    /// Erhält den vollen Betragsgang `|H(e^{jω})|` bei gleicher Tap-Zahl.
+    /// Preserves the full magnitude response `|H(e^{jω})|` with the same number of taps.
+    ///
+    /// # Returns
+    /// A configuration with `half_magnitude == false` and no explicit FFT size.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::MinimumPhaseConfig;
+    ///
+    /// let cfg = MinimumPhaseConfig::preserve_magnitude();
+    /// assert!(!cfg.half_magnitude);
+    /// assert_eq!(cfg.n_fft, None);
+    /// assert_eq!(cfg, MinimumPhaseConfig::default());
+    /// ```
     #[inline]
     pub fn preserve_magnitude() -> Self {
         Self {
@@ -336,7 +529,19 @@ impl MinimumPhaseConfig {
         }
     }
 
-    /// Erzeugt das halb-ordnige Quadratwurzelfilter mit Betragsgang `sqrt(|H(e^{jω})|)`.
+    /// Produces the half-order square-root filter with magnitude response `sqrt(|H(e^{jω})|)`.
+    ///
+    /// # Returns
+    /// A configuration with `half_magnitude == true` and no explicit FFT size.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::MinimumPhaseConfig;
+    ///
+    /// let cfg = MinimumPhaseConfig::half_order_sqrt();
+    /// assert!(cfg.half_magnitude);
+    /// assert_eq!(cfg.n_fft, None);
+    /// ```
     #[inline]
     pub fn half_order_sqrt() -> Self {
         Self {
@@ -345,7 +550,21 @@ impl MinimumPhaseConfig {
         }
     }
 
-    /// Legt eine benutzerdefinierte FFT-Länge für das Cepstrum fest.
+    /// Sets a custom FFT length for the cepstrum computation.
+    ///
+    /// # Arguments
+    /// * `n_fft` - FFT size; must be `>= num_taps` and is rounded up to the next power of two.
+    ///
+    /// # Returns
+    /// The updated configuration (builder style).
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::MinimumPhaseConfig;
+    ///
+    /// let cfg = MinimumPhaseConfig::preserve_magnitude().with_n_fft(512);
+    /// assert_eq!(cfg.n_fft, Some(512));
+    /// ```
     #[inline]
     pub fn with_n_fft(mut self, n_fft: usize) -> Self {
         self.n_fft = Some(n_fft);
@@ -404,7 +623,7 @@ fn validate_bands(
             });
         }
 
-        // Strukturelle Nullstellen an DC (Typ III/IV) und Nyquist (Typ II/III).
+        // Structural zeros at DC (type III/IV) and Nyquist (type II/III).
         if symmetry == FirSymmetry::Antisymmetric && b.freq_start_hz == 0.0 && b.gain_start != 0.0 {
             return Err(FilterError::InvalidParameter {
                 name: "gain_start",
@@ -430,8 +649,36 @@ fn validate_bands(
 // Gewichtetes Least-Squares-FIR-Design (firls, Typ I–IV)
 // ---------------------------------------------------------------------------
 
-/// Entwirft ein symmetrisches gewichtetes Least-Squares-FIR-Filter (Typ I für ungerade,
-/// Typ II für gerade Tap-Zahl; `scipy.signal.firls`).
+/// Designs a symmetric weighted least-squares FIR filter (type I for an odd and
+/// type II for an even number of taps; cf. `scipy.signal.firls`).
+///
+/// # Arguments
+/// * `num_taps` - Number of filter coefficients (`1..=MAX_FIR_TAPS`).
+/// * `bands` - Sorted, non-overlapping band specifications.
+/// * `sample_rate_hz` - Sampling rate in Hz.
+///
+/// # Returns
+/// The designed [`FirFilter`].
+///
+/// # Errors
+/// Returns a `FilterError` for invalid tap counts, band specifications or sampling rates.
+///
+/// # Examples
+/// ```
+/// use filter_design::{FirBandSpec, firls};
+///
+/// let bands = [
+///     FirBandSpec::passband(0.0, 100.0, 1.0),
+///     FirBandSpec::stopband(150.0, 500.0, 1.0),
+/// ];
+/// let fir = firls(31, &bands, 1000.0)?;
+/// assert_eq!(fir.num_taps(), 31);
+/// let taps = fir.taps();
+/// assert!((taps[0] - taps[30]).abs() < 1e-12);
+/// let dc: f64 = taps.iter().sum();
+/// assert!((dc - 1.0).abs() < 0.1);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn firls(
     num_taps: usize,
     bands: &[FirBandSpec],
@@ -440,8 +687,34 @@ pub fn firls(
     firls_with_symmetry(num_taps, bands, FirSymmetry::Symmetric, sample_rate_hz)
 }
 
-/// Entwirft ein gewichtetes Least-Squares-FIR-Filter mit vorgegebener Symmetrieklasse
-/// ([`FirSymmetry::Symmetric`] für Typ I/II oder [`FirSymmetry::Antisymmetric`] für Typ III/IV).
+/// Designs a weighted least-squares FIR filter with a given symmetry class
+/// ([`FirSymmetry::Symmetric`] for type I/II or [`FirSymmetry::Antisymmetric`] for type III/IV).
+///
+/// # Arguments
+/// * `num_taps` - Number of filter coefficients (`1..=MAX_FIR_TAPS`).
+/// * `bands` - Sorted, non-overlapping band specifications.
+/// * `symmetry` - Symmetry class; [`FirSymmetry::General`] is rejected.
+/// * `sample_rate_hz` - Sampling rate in Hz.
+///
+/// # Returns
+/// The designed [`FirFilter`].
+///
+/// # Errors
+/// Returns a `FilterError` for invalid tap counts, symmetry, bands or sampling rates.
+///
+/// # Examples
+/// ```
+/// use filter_design::{FirBandSpec, FirSymmetry, firls_with_symmetry};
+///
+/// // Type III Hilbert-like design: antisymmetric taps with a zero centre tap.
+/// let bands = [FirBandSpec::flat(50.0, 450.0, 1.0, 1.0)];
+/// let fir = firls_with_symmetry(31, &bands, FirSymmetry::Antisymmetric, 1000.0)?;
+/// let taps = fir.taps();
+/// assert_eq!(taps.len(), 31);
+/// assert!((taps[0] + taps[30]).abs() < 1e-12);
+/// assert!(taps[15].abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn firls_with_symmetry(
     num_taps: usize,
     bands: &[FirBandSpec],
@@ -590,7 +863,7 @@ fn integrate_cos(alpha: f64, w0: f64, w1: f64) -> f64 {
     }
 }
 
-/// Auslöschungsfreies Integral $\int_{w_0}^{w_1} D(w) \cos(\alpha w)\,dw$ für lineares $D(w)$.
+/// Cancellation-free integral $\int_{w_0}^{w_1} D(w) \cos(\alpha w)\,dw$ for linear $D(w)$.
 #[inline]
 fn integrate_linear_cos(alpha: f64, w0: f64, w1: f64, d0: f64, d1: f64) -> f64 {
     let dw = w1 - w0;
@@ -615,7 +888,7 @@ fn integrate_linear_cos(alpha: f64, w0: f64, w1: f64, d0: f64, d1: f64) -> f64 {
     }
 }
 
-/// Auslöschungsfreies Integral $\int_{w_0}^{w_1} D(w) \sin(\alpha w)\,dw$ für lineares $D(w)$.
+/// Cancellation-free integral $\int_{w_0}^{w_1} D(w) \sin(\alpha w)\,dw$ for linear $D(w)$.
 #[inline]
 fn integrate_linear_sin(alpha: f64, w0: f64, w1: f64, d0: f64, d1: f64) -> f64 {
     let dw = w1 - w0;
@@ -640,14 +913,14 @@ fn integrate_linear_sin(alpha: f64, w0: f64, w1: f64, d0: f64, d1: f64) -> f64 {
     }
 }
 
-/// Löst $Q x = b$ über Cholesky-Faktorisierung mit Fallback auf Gauß-Elimination mit Teilpivotisierung.
+/// Solves $Q x = b$ via Cholesky factorization, falling back to Gaussian elimination with partial pivoting.
 fn solve_spd_or_pivoted(q_mat: &[f64], rhs: &[f64], n: usize) -> FilterResult<Vec<f64>> {
     // 1. Direkter Cholesky-Versuch (SPD-Gram-Matrix).
     if let Some(x) = try_cholesky_solve(q_mat, rhs, n) {
         return Ok(x);
     }
 
-    // 2. Fallback: Gauß-Elimination mit Teilpivotisierung und leichter Diagonalregularisierung.
+    // 2. Fallback: Gaussian elimination with partial pivoting and slight diagonal regularisation.
     let q_max = (0..n)
         .map(|i| q_mat[i * n + i].abs())
         .fold(0.0_f64, f64::max)
@@ -757,8 +1030,37 @@ fn try_cholesky_solve(q_mat: &[f64], rhs: &[f64], n: usize) -> Option<Vec<f64>> 
 // Parks-McClellan / Baryzentrischer Remez-Austausch (remez, remezord)
 // ---------------------------------------------------------------------------
 
-/// Entwirft ein optimales Equiripple-Linearphasen-FIR-Filter (`RemezType::Bandpass`,
-/// Typ I/II; `scipy.signal.remez`).
+/// Designs an optimal equiripple linear-phase FIR filter (`RemezType::Bandpass`,
+/// type I/II; cf. `scipy.signal.remez`).
+///
+/// # Arguments
+/// * `num_taps` - Number of filter coefficients.
+/// * `bands` - Sorted, non-overlapping band specifications (gain and weight).
+/// * `sample_rate_hz` - Sampling rate in Hz.
+///
+/// # Returns
+/// The designed [`FirFilter`].
+///
+/// # Errors
+/// Returns a `FilterError` for invalid tap counts, bands or sampling rates, or if the
+/// exchange algorithm fails to converge.
+///
+/// # Examples
+/// ```
+/// use filter_design::{FirBandSpec, remez};
+///
+/// let bands = [
+///     FirBandSpec::passband(0.0, 100.0, 1.0),
+///     FirBandSpec::stopband(150.0, 500.0, 1.0),
+/// ];
+/// let fir = remez(41, &bands, 1000.0)?;
+/// assert_eq!(fir.num_taps(), 41);
+/// let taps = fir.taps();
+/// assert!((taps[0] - taps[40]).abs() < 1e-9);
+/// let dc: f64 = taps.iter().sum();
+/// assert!((dc - 1.0).abs() < 0.2);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn remez(
     num_taps: usize,
     bands: &[FirBandSpec],
@@ -767,8 +1069,33 @@ pub fn remez(
     remez_with_config(num_taps, bands, sample_rate_hz, RemezConfig::default())
 }
 
-/// Entwirft ein optimales Equiripple-FIR-Filter mittels baryzentrischem Remez-Austausch
-/// (unterstützt `Bandpass`, `Differentiator` und `Hilbert` für Typ I–IV).
+/// Designs an optimal equiripple FIR filter using barycentric Remez exchange
+/// (supports `Bandpass`, `Differentiator` and `Hilbert` for types I-IV).
+///
+/// # Arguments
+/// * `num_taps` - Number of filter coefficients.
+/// * `bands` - Sorted, non-overlapping band specifications (gain and weight).
+/// * `sample_rate_hz` - Sampling rate in Hz.
+/// * `config` - Filter type, grid density and iteration limit.
+///
+/// # Returns
+/// The designed [`FirFilter`].
+///
+/// # Errors
+/// Returns a `FilterError` for invalid parameters or if the algorithm fails to converge.
+///
+/// # Examples
+/// ```
+/// use filter_design::{FirBandSpec, RemezConfig, RemezType, remez_with_config};
+///
+/// let bands = [FirBandSpec::flat(50.0, 450.0, 1.0, 1.0)];
+/// let cfg = RemezConfig::new(RemezType::Hilbert).with_grid_density(32);
+/// let fir = remez_with_config(31, &bands, 1000.0, cfg)?;
+/// let taps = fir.taps();
+/// assert_eq!(taps.len(), 31);
+/// assert!((taps[0] + taps[30]).abs() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn remez_with_config(
     num_taps: usize,
     bands: &[FirBandSpec],
@@ -824,7 +1151,7 @@ pub fn remez_with_config(
         }
     };
 
-    // Dichtes Frequenzgitter je Band erstellen und Bandgrenzen merken.
+    // Build a dense frequency grid per band and remember the band boundaries.
     let total_w: f64 = bands
         .iter()
         .map(|b| TAU * (b.freq_end_hz - b.freq_start_hz) / sample_rate_hz)
@@ -884,7 +1211,7 @@ pub fn remez_with_config(
     }
     let grid_x: Vec<f64> = grid_w.iter().map(|&w| w.cos()).collect();
 
-    // Leicht asymmetrische Initialisierung vermeidet Paritäts-Entartung (z. B. Hilbert N = 4k + 3).
+    // Slightly asymmetric initialisation avoids parity degeneracy (z. B. Hilbert N = 4k + 3).
     let mut ext = Vec::with_capacity(r + 1);
     for i in 0..=r {
         let idx = (((i as f64) + 0.23) * ((ng - 1) as f64) / ((r as f64) + 0.61)).round() as usize;
@@ -917,7 +1244,7 @@ pub fn remez_with_config(
     for _ in 0..config.max_iter {
         let xs: Vec<f64> = ext.iter().map(|&idx| grid_x[idx]).collect();
 
-        // Logarithmisch skalierte baryzentrische Gewichte (über-/unterlaufsicher für hohes r).
+        // Logarithmically scaled barycentric weights (overflow/underflow safe for high r).
         let mut mx_ln = f64::NEG_INFINITY;
         for i in 0..=r {
             let mut s = 0.0_f64;
@@ -975,7 +1302,7 @@ pub fn remez_with_config(
             }
         }
 
-        // Bandweise lokale Extrema sammeln (jede Bandkante ist einseitiges Randextremum).
+        // Collect local extrema per band (each band edge is a one-sided boundary extremum).
         let mut cand: Vec<usize> = Vec::with_capacity(r + 4);
         for &(start, end) in &band_ranges {
             let len = end - start;
@@ -1040,7 +1367,7 @@ pub fn remez_with_config(
         });
     }
 
-    // Koeffizienten über exakte N-Punkt-IFFT von H(e^{j 2π m / N}) rekonstruieren.
+    // Reconstruct coefficients via an exact N-point IFFT of H(e^{j 2π m / N}).
     let mut h_spec = vec![Complex64::new(0.0, 0.0); num_taps];
     let tau = 0.5 * ((num_taps - 1) as f64);
     for m in 0..=(num_taps / 2) {
@@ -1093,9 +1420,9 @@ pub fn remez_with_config(
     FirFilter::from_taps_with_symmetry(taps, symmetry)
 }
 
-/// Kürzt überzählige alternierende Extrema nach Parks-McClellan (1972):
-/// bei `>= 2` Überschuss wird das betragskleinste Extremum samt kleinerem Nachbarn entfernt,
-/// sodass die strenge Vorzeichenalternation und alle größten Spitzen erhalten bleiben.
+/// Trims surplus alternating extrema following Parks-McClellan (1972):
+/// for an excess of `>= 2`, the extremum with the smallest magnitude is removed together with
+/// its smaller neighbour, so that strict sign alternation and all largest peaks are preserved.
 fn trim_extrema_pmc(cand: &mut Vec<usize>, err: &[f64], target: usize) {
     while cand.len() > target {
         let extra = cand.len() - target;
@@ -1144,8 +1471,32 @@ fn eval_barycentric(x: f64, xs: &[f64], gamma: &[f64], y: &[f64]) -> f64 {
     num / den
 }
 
-/// Schätzt die benötigte Tap-Zahl für ein Equiripple-FIR-Filter nach Herrmann-Rabiner-Chan (1973)
-/// anhand von Übergangsbreite und maximalen linearen Abweichungen `delta_pass` / `delta_stop`.
+/// Estimates the required number of taps of an equiripple FIR filter using the
+/// Herrmann-Rabiner-Chan formula (1973), from the transition width and the maximum linear
+/// deviations `delta_pass` / `delta_stop`.
+///
+/// # Arguments
+/// * `transition_width_hz` - Transition bandwidth in Hz (`0 < width < fs / 2`).
+/// * `delta_pass` - Maximum linear passband deviation (`0 < delta_pass < 1`).
+/// * `delta_stop` - Maximum linear stopband deviation (`0 < delta_stop < 1`).
+/// * `sample_rate_hz` - Sampling rate in Hz.
+///
+/// # Returns
+/// The estimated number of taps.
+///
+/// # Errors
+/// Returns a `FilterError` for invalid arguments or if the estimate exceeds `MAX_FIR_TAPS`.
+///
+/// # Examples
+/// ```
+/// use filter_design::remezord_bands;
+///
+/// let wide = remezord_bands(100.0, 0.01, 0.001, 1000.0)?;
+/// let narrow = remezord_bands(20.0, 0.01, 0.001, 1000.0)?;
+/// assert!(narrow > wide);
+/// assert!(remezord_bands(-1.0, 0.01, 0.001, 1000.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn remezord_bands(
     transition_width_hz: f64,
     delta_pass: f64,
@@ -1196,7 +1547,36 @@ pub fn remezord_bands(
     Ok(num_taps)
 }
 
-/// Schätzt minimale Equiripple-Tap-Zahl und Band-Spezifikationen für eine digitale [`FilterMaskSpec`].
+/// Estimates the minimal equiripple tap count and band specifications for a digital [`FilterMaskSpec`].
+///
+/// # Arguments
+/// * `spec` - Tolerance mask; `sample_rate_hz` must be `Some`.
+///
+/// # Returns
+/// A [`RemezOrderEstimate`] with the tap count and weighted band specifications.
+///
+/// # Errors
+/// Returns a `FilterError` if the sampling rate is missing, the ripple specification or the
+/// band edges are invalid, or the estimate exceeds the tap limit.
+///
+/// # Examples
+/// ```
+/// use filter_design::{BandEdgesSpec, FilterMaskSpec, remezord};
+///
+/// let spec = FilterMaskSpec {
+///     edges: BandEdgesSpec::Lowpass { pass_hz: 100.0, stop_hz: 150.0 },
+///     gpass_db: 1.0,
+///     gstop_db: 40.0,
+///     sample_rate_hz: Some(1000.0),
+/// };
+/// let est = remezord(&spec)?;
+/// assert!(est.num_taps > 3);
+/// assert_eq!(est.bands.len(), 2);
+///
+/// let analog = FilterMaskSpec { sample_rate_hz: None, ..spec };
+/// assert!(remezord(&analog).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn remezord(spec: &FilterMaskSpec) -> FilterResult<RemezOrderEstimate> {
     let fs = spec.sample_rate_hz.ok_or(FilterError::MissingSampleRate)?;
     validate_sample_rate(fs)?;
@@ -1346,14 +1726,62 @@ pub fn remezord(spec: &FilterMaskSpec) -> FilterResult<RemezOrderEstimate> {
 // Homomorphe Cepstrum-Minimalphasen-Faktorisierung
 // ---------------------------------------------------------------------------
 
-/// Wandelt ein FIR-Filter mittels homomorpher Cepstrum-Faktorisierung in ein
-/// minimalphasiges FIR-Filter mit gleichem Betragsgang um.
+/// Converts a FIR filter into a minimum-phase FIR filter with the same magnitude response
+/// using homomorphic cepstrum factorization.
+///
+/// # Arguments
+/// * `fir` - Source filter (typically linear-phase).
+///
+/// # Returns
+/// The minimum-phase [`FirFilter`] with the same number of taps.
+///
+/// # Errors
+/// Returns a `FilterError` if the filter is empty or the transformation fails.
+///
+/// # Examples
+/// ```
+/// use filter_design::{FirBandSpec, minimum_phase, remez};
+///
+/// let bands = [
+///     FirBandSpec::passband(0.0, 100.0, 1.0),
+///     FirBandSpec::stopband(150.0, 500.0, 1.0),
+/// ];
+/// let lin = remez(31, &bands, 1000.0)?;
+/// let min = minimum_phase(&lin)?;
+/// assert_eq!(min.num_taps(), lin.num_taps());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn minimum_phase(fir: &FirFilter) -> FilterResult<FirFilter> {
     minimum_phase_with_config(fir, MinimumPhaseConfig::default())
 }
 
-/// Wandelt ein FIR-Filter gemäß [`MinimumPhaseConfig`] in ein minimalphasiges FIR-Filter um
-/// (`preserve_magnitude` oder `half_order_sqrt`).
+/// Converts a FIR filter into a minimum-phase FIR filter according to a [`MinimumPhaseConfig`]
+/// (`preserve_magnitude` or `half_order_sqrt`).
+///
+/// # Arguments
+/// * `fir` - Source filter (typically linear-phase).
+/// * `config` - Selects full-magnitude or square-root (half-length) mode and the FFT size.
+///
+/// # Returns
+/// The minimum-phase [`FirFilter`].
+///
+/// # Errors
+/// Returns a `FilterError` if the filter is empty, the FFT size is too small, or the
+/// transformation fails.
+///
+/// # Examples
+/// ```
+/// use filter_design::{FirBandSpec, MinimumPhaseConfig, minimum_phase_with_config, remez};
+///
+/// let bands = [
+///     FirBandSpec::passband(0.0, 100.0, 1.0),
+///     FirBandSpec::stopband(150.0, 500.0, 1.0),
+/// ];
+/// let lin = remez(31, &bands, 1000.0)?;
+/// let half = minimum_phase_with_config(&lin, MinimumPhaseConfig::half_order_sqrt())?;
+/// assert!(half.num_taps() < lin.num_taps());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn minimum_phase_with_config(
     fir: &FirFilter,
     config: MinimumPhaseConfig,
@@ -1402,7 +1830,7 @@ pub fn minimum_phase_with_config(
         *bin = Complex64::new(scale * (mag_sq + eps_sq).ln(), 0.0);
     }
 
-    // Reelles Cepstrum und kausale Minimalphasen-Faltung.
+    // Real cepstrum and causal minimum-phase folding.
     fft_in_place(&mut buf, true);
     let half = n_fft / 2;
     for bin in &mut buf[1..half] {
@@ -1412,7 +1840,7 @@ pub fn minimum_phase_with_config(
         *bin = Complex64::new(0.0, 0.0);
     }
 
-    // Zurück in den Frequenzbereich, exponentieren und ins Zeitbereichsfilter transformieren.
+    // Back to the frequency domain, exponentiate and transform into the time-domain filter.
     fft_in_place(&mut buf, false);
     for bin in &mut buf {
         *bin = bin.exp();
@@ -1429,11 +1857,35 @@ pub fn minimum_phase_with_config(
 }
 
 // ---------------------------------------------------------------------------
-// Komfort-Methoden direkt auf FirFilter
+// Convenience methods directly on FirFilter
 // ---------------------------------------------------------------------------
 
 impl FirFilter {
-    /// Entwirft ein symmetrisches gewichtetes Least-Squares-FIR-Filter ([`firls`]).
+    /// Designs a symmetric weighted least-squares FIR filter (see [`firls`]).
+    ///
+    /// # Arguments
+    /// * `num_taps` - Number of filter coefficients.
+    /// * `bands` - Sorted, non-overlapping band specifications.
+    /// * `sample_rate_hz` - Sampling rate in Hz.
+    ///
+    /// # Returns
+    /// The designed filter.
+    ///
+    /// # Errors
+    /// See [`firls`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::{FirBandSpec, FirFilter};
+    ///
+    /// let bands = [
+    ///     FirBandSpec::passband(0.0, 100.0, 1.0),
+    ///     FirBandSpec::stopband(150.0, 500.0, 1.0),
+    /// ];
+    /// let fir = FirFilter::design_ls(31, &bands, 1000.0)?;
+    /// assert_eq!(fir.num_taps(), 31);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn design_ls(
         num_taps: usize,
         bands: &[FirBandSpec],
@@ -1442,7 +1894,31 @@ impl FirFilter {
         firls(num_taps, bands, sample_rate_hz)
     }
 
-    /// Entwirft ein gewichtetes Least-Squares-FIR-Filter mit expliziter [`FirSymmetry`].
+    /// Designs a weighted least-squares FIR filter with an explicit [`FirSymmetry`]
+    /// (see [`firls_with_symmetry`]).
+    ///
+    /// # Arguments
+    /// * `num_taps` - Number of filter coefficients.
+    /// * `bands` - Sorted, non-overlapping band specifications.
+    /// * `symmetry` - Symmetry class of the impulse response.
+    /// * `sample_rate_hz` - Sampling rate in Hz.
+    ///
+    /// # Returns
+    /// The designed filter.
+    ///
+    /// # Errors
+    /// See [`firls_with_symmetry`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::{FirBandSpec, FirFilter, FirSymmetry};
+    ///
+    /// let bands = [FirBandSpec::flat(50.0, 450.0, 1.0, 1.0)];
+    /// let fir = FirFilter::design_ls_with_symmetry(31, &bands, FirSymmetry::Antisymmetric, 1000.0)?;
+    /// assert_eq!(fir.num_taps(), 31);
+    /// assert!(fir.taps()[15].abs() < 1e-12);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn design_ls_with_symmetry(
         num_taps: usize,
         bands: &[FirBandSpec],
@@ -1452,7 +1928,31 @@ impl FirFilter {
         firls_with_symmetry(num_taps, bands, symmetry, sample_rate_hz)
     }
 
-    /// Entwirft ein optimales Equiripple-Linearphasen-FIR-Filter ([`remez`]).
+    /// Designs an optimal equiripple linear-phase FIR filter (see [`remez`]).
+    ///
+    /// # Arguments
+    /// * `num_taps` - Number of filter coefficients.
+    /// * `bands` - Sorted, non-overlapping band specifications.
+    /// * `sample_rate_hz` - Sampling rate in Hz.
+    ///
+    /// # Returns
+    /// The designed filter.
+    ///
+    /// # Errors
+    /// See [`remez`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::{FirBandSpec, FirFilter};
+    ///
+    /// let bands = [
+    ///     FirBandSpec::passband(0.0, 100.0, 1.0),
+    ///     FirBandSpec::stopband(150.0, 500.0, 1.0),
+    /// ];
+    /// let fir = FirFilter::design_remez(41, &bands, 1000.0)?;
+    /// assert_eq!(fir.num_taps(), 41);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn design_remez(
         num_taps: usize,
         bands: &[FirBandSpec],
@@ -1461,7 +1961,31 @@ impl FirFilter {
         remez(num_taps, bands, sample_rate_hz)
     }
 
-    /// Entwirft ein optimales Equiripple-FIR-Filter mit expliziter [`RemezConfig`].
+    /// Designs an optimal equiripple FIR filter with an explicit [`RemezConfig`]
+    /// (see [`remez_with_config`]).
+    ///
+    /// # Arguments
+    /// * `num_taps` - Number of filter coefficients.
+    /// * `bands` - Sorted, non-overlapping band specifications.
+    /// * `sample_rate_hz` - Sampling rate in Hz.
+    /// * `config` - Filter type, grid density and iteration limit.
+    ///
+    /// # Returns
+    /// The designed filter.
+    ///
+    /// # Errors
+    /// See [`remez_with_config`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::{FirBandSpec, FirFilter, RemezConfig, RemezType};
+    ///
+    /// let bands = [FirBandSpec::flat(50.0, 450.0, 1.0, 1.0)];
+    /// let cfg = RemezConfig::new(RemezType::Hilbert);
+    /// let fir = FirFilter::design_remez_with_config(31, &bands, 1000.0, cfg)?;
+    /// assert_eq!(fir.num_taps(), 31);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn design_remez_with_config(
         num_taps: usize,
         bands: &[FirBandSpec],
@@ -1471,8 +1995,34 @@ impl FirFilter {
         remez_with_config(num_taps, bands, sample_rate_hz, config)
     }
 
-    /// Entwirft ein optimales Equiripple-FIR-Filter direkt aus einer digitalen [`FilterMaskSpec`]
-    /// (Herrmann-Schätzung [`remezord`] + dichte Masken-Nachprüfung).
+    /// Designs an optimal equiripple FIR filter directly from a digital [`FilterMaskSpec`]
+    /// (Herrmann estimate via [`remezord`] followed by a dense verification against the mask,
+    /// increasing the tap count until the mask is met).
+    ///
+    /// # Arguments
+    /// * `spec` - Tolerance mask; `sample_rate_hz` must be `Some`.
+    ///
+    /// # Returns
+    /// The final [`RemezOrderEstimate`] together with the designed filter.
+    ///
+    /// # Errors
+    /// Returns a `FilterError` if the mask is invalid, the sampling rate is missing, or the
+    /// mask cannot be met within the refinement limit.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::{BandEdgesSpec, FilterMaskSpec, FirFilter};
+    ///
+    /// let spec = FilterMaskSpec {
+    ///     edges: BandEdgesSpec::Lowpass { pass_hz: 100.0, stop_hz: 150.0 },
+    ///     gpass_db: 1.0,
+    ///     gstop_db: 40.0,
+    ///     sample_rate_hz: Some(1000.0),
+    /// };
+    /// let (est, fir) = FirFilter::design_remez_from_mask(&spec)?;
+    /// assert_eq!(fir.num_taps(), est.num_taps);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn design_remez_from_mask(
         spec: &FilterMaskSpec,
     ) -> FilterResult<(RemezOrderEstimate, Self)> {
@@ -1546,7 +2096,32 @@ impl FirFilter {
         })
     }
 
-    /// Entwirft einen equiripple Hilbert-Transformator (`H(e^{jω}) ≈ -j` auf `[low_hz, high_hz]`).
+    /// Designs an equiripple Hilbert transformer (`H(e^{jω}) ≈ -j` on `[low_hz, high_hz]`).
+    ///
+    /// # Arguments
+    /// * `num_taps` - Number of filter coefficients.
+    /// * `low_hz` - Lower edge of the approximation band in Hz.
+    /// * `high_hz` - Upper edge of the approximation band in Hz.
+    /// * `sample_rate_hz` - Sampling rate in Hz.
+    ///
+    /// # Returns
+    /// The designed antisymmetric filter.
+    ///
+    /// # Errors
+    /// Returns a `FilterError` for an invalid sampling rate or band, or if the design fails.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::hilbert(31, 50.0, 450.0, 1000.0)?;
+    /// let taps = fir.taps();
+    /// assert_eq!(taps.len(), 31);
+    /// assert!((taps[0] + taps[30]).abs() < 1e-9);
+    /// assert!(taps[15].abs() < 1e-9);
+    /// assert!(FirFilter::hilbert(31, 450.0, 50.0, 1000.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn hilbert(
         num_taps: usize,
         low_hz: f64,
@@ -1564,7 +2139,30 @@ impl FirFilter {
         )
     }
 
-    /// Entwirft einen equiripple Differenzierer (`H(e^{jω}) ≈ +jω` auf `[0, pass_end_hz]`).
+    /// Designs an equiripple differentiator (`H(e^{jω}) ≈ +jω` on `[0, pass_end_hz]`).
+    ///
+    /// # Arguments
+    /// * `num_taps` - Number of filter coefficients.
+    /// * `pass_end_hz` - Upper edge of the differentiation band in Hz (`0 < pass_end_hz <= fs / 2`).
+    /// * `sample_rate_hz` - Sampling rate in Hz.
+    ///
+    /// # Returns
+    /// The designed antisymmetric filter.
+    ///
+    /// # Errors
+    /// Returns a `FilterError` for an invalid sampling rate or band edge, or if the design fails.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// let fir = FirFilter::differentiator(31, 400.0, 1000.0)?;
+    /// let taps = fir.taps();
+    /// assert_eq!(taps.len(), 31);
+    /// assert!((taps[0] + taps[30]).abs() < 1e-9);
+    /// assert!(FirFilter::differentiator(31, 600.0, 1000.0).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn differentiator(
         num_taps: usize,
         pass_end_hz: f64,
@@ -1588,12 +2186,55 @@ impl FirFilter {
         )
     }
 
-    /// Wandelt dieses FIR-Filter in seine minimalphasige Variante mit identischem Betragsgang um.
+    /// Converts this FIR filter into its minimum-phase variant with identical magnitude response.
+    ///
+    /// # Returns
+    /// The minimum-phase filter.
+    ///
+    /// # Errors
+    /// See [`minimum_phase`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::{FirBandSpec, FirFilter};
+    ///
+    /// let bands = [
+    ///     FirBandSpec::passband(0.0, 100.0, 1.0),
+    ///     FirBandSpec::stopband(150.0, 500.0, 1.0),
+    /// ];
+    /// let lin = FirFilter::design_remez(31, &bands, 1000.0)?;
+    /// let min = lin.to_minimum_phase()?;
+    /// assert_eq!(min.num_taps(), 31);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn to_minimum_phase(&self) -> FilterResult<Self> {
         minimum_phase(self)
     }
 
-    /// Wandelt dieses FIR-Filter gemäß [`MinimumPhaseConfig`] in ein minimalphasiges Filter um.
+    /// Converts this FIR filter into a minimum-phase filter according to a [`MinimumPhaseConfig`].
+    ///
+    /// # Arguments
+    /// * `config` - Selects full-magnitude or square-root (half-length) mode and the FFT size.
+    ///
+    /// # Returns
+    /// The minimum-phase filter.
+    ///
+    /// # Errors
+    /// See [`minimum_phase_with_config`].
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::{FirBandSpec, FirFilter, MinimumPhaseConfig};
+    ///
+    /// let bands = [
+    ///     FirBandSpec::passband(0.0, 100.0, 1.0),
+    ///     FirBandSpec::stopband(150.0, 500.0, 1.0),
+    /// ];
+    /// let lin = FirFilter::design_remez(31, &bands, 1000.0)?;
+    /// let half = lin.to_minimum_phase_with_config(MinimumPhaseConfig::half_order_sqrt())?;
+    /// assert!(half.num_taps() < 31);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn to_minimum_phase_with_config(
         &self,
         config: MinimumPhaseConfig,
@@ -1646,7 +2287,7 @@ mod tests {
             }
         }
 
-        // Dolph-Chebyshev erreicht gleichmäßige -80-dB-Nebenkeulen.
+        // Dolph-Chebyshev achieves uniform -80 dB sidelobes.
         let dc_win = FirWindow::DolphChebyshev { atten_db: 80.0 }
             .coefficients(65)
             .unwrap();
@@ -1826,7 +2467,7 @@ mod tests {
                 }
             }
 
-            // Einmalige Nachfilterung anhand des endgültigen global_max (verhindert Band-1-Drift).
+            // One-time post-filtering based on the final global_max (prevents band-1 drift).
             let peaks: Vec<f64> = ext_vals
                 .into_iter()
                 .filter(|&e| e.abs() >= 0.96 * global_max)
@@ -2012,7 +2653,7 @@ mod tests {
             assert!((m1 - m0).abs() < 1e-4, "Betragsabweichung bei w={w}: {:e}", (m1 - m0).abs());
         }
 
-        // Alle Nullstellen liegen innerhalb/auf dem Einheitskreis.
+        // All zeros lie inside/on the unit circle.
         let mut poly_coeffs = mp.taps().to_vec();
         poly_coeffs.reverse();
         let roots = Poly::new(poly_coeffs).roots().unwrap();
@@ -2036,7 +2677,7 @@ mod tests {
         assert!(early_mp / e_mp > 0.85);
         assert!(half_mp / e_mp > 0.99);
 
-        // half_order_sqrt: halbierte Länge und |H_half|^2 == |H_lin|.
+        // half_order_sqrt: halved length and |H_half|^2 == |H_lin|.
         let half = lin
             .to_minimum_phase_with_config(MinimumPhaseConfig::half_order_sqrt())
             .unwrap();
@@ -2048,7 +2689,7 @@ mod tests {
             assert!((m_sq - m0).abs() < 5e-3);
         }
 
-        // Fehlerbehandlung bei zu kleiner FFT-Größe.
+        // Error handling for too small an FFT size.
         assert!(
             lin.to_minimum_phase_with_config(MinimumPhaseConfig::preserve_magnitude().with_n_fft(16))
                 .is_err()

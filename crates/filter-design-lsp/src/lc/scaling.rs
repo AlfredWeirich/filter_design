@@ -1,5 +1,10 @@
-//! Frequenz- und Impedanzskalierung normierter LC-Prototypstufen auf reale
-//! `LP`-, `HP`-, `BP`- und `BS`-Abzweigschaltungen.
+//! Frequency and impedance scaling of normalized LC prototype stages to real
+//! low-pass, high-pass, band-pass and band-stop ladder networks.
+//!
+//! The normalized prototype ($R_{\text{ref}} = 1\,\Omega$, $\Omega_c = 1\,\text{rad/s}$) is
+//! produced by [`crate::lc::synthesis`]; [`scale_normalized_ladder`] maps each element to the
+//! target reference impedance and frequency band using the standard LP→LP/HP/BP/BS
+//! transformations.
 
 use core::f64::consts::TAU;
 
@@ -11,8 +16,56 @@ use crate::lc::components::{PassiveComponent, RealCapacitor, RealInductor, TwoTe
 use crate::lc::synthesis::{NormBranch, NormLadderStage};
 use crate::transform::{FilterBand, band_edges_to_w0_bw_rad};
 
-/// Skaliert eine normierte Tiefpass-Abzweigschaltung ($R_{\text{ref}} = 1\,\Omega, \Omega_c = 1\,\text{rad/s}$)
-/// auf Ziel-Bezugsimpedanz `r0_ohm` und Ziel-Frequenzband [`FilterBand`].
+/// Scales a normalized low-pass ladder ($R_{\text{ref}} = 1\,\Omega$,
+/// $\Omega_c = 1\,\text{rad/s}$) to the target reference impedance `r0_ohm` and the target
+/// frequency band [`FilterBand`].
+///
+/// Normalized inductors and capacitors are transformed as follows (with $\omega_c = 2\pi f_c$,
+/// bandwidth $B$ and center $\omega_0$):
+///
+/// * low-pass: $L = g_L R_0 / \omega_c$, $C = g_C / (\omega_c R_0)$;
+/// * high-pass: inductors become capacitors and vice versa;
+/// * band-pass: each inductor becomes a series LC, each capacitor a parallel LC;
+/// * band-stop: each inductor becomes a parallel LC, each capacitor a series LC.
+///
+/// Resonant branches ([`NormBranch::SeriesLc`] / [`NormBranch::ParallelLc`]) are scaled
+/// element-wise. Components are labelled `S{n}_...` where `n` is the 1-based stage index.
+///
+/// # Arguments
+///
+/// * `norm_stages` - Normalized stages ordered from source to load.
+/// * `r0_ohm` - Target reference impedance $R_0$ in $\Omega$ (finite, $> 0$).
+/// * `band` - Target band; only low-pass, high-pass, band-pass and band-stop are supported.
+///
+/// # Returns
+///
+/// The scaled [`LadderStage`]s in the same order as `norm_stages`.
+///
+/// # Errors
+///
+/// Returns an error if `r0_ohm` is not finite and positive, the band is unsupported, a cutoff
+/// or band edge is invalid, or a scaled component value is not a valid component.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design_lsp::lc::{
+///     scale_normalized_ladder, synthesize_normalized_lowpass, LcTopology, TerminationSpec,
+/// };
+/// use filter_design_lsp::prototypes::FilterFamily;
+/// use filter_design_lsp::transform::FilterBand;
+///
+/// let norm = synthesize_normalized_lowpass(
+///     FilterFamily::Butterworth,
+///     3,
+///     TerminationSpec::VoltageSource { load_ohm: 1.0 },
+///     LcTopology::TSeriesFirst,
+/// )?;
+/// let stages = scale_normalized_ladder(&norm, 8.0, FilterBand::Lowpass { cutoff_hz: 2000.0 })?;
+/// assert_eq!(stages.len(), 3);
+/// assert!(scale_normalized_ladder(&norm, -1.0, FilterBand::Lowpass { cutoff_hz: 2000.0 }).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn scale_normalized_ladder(
     norm_stages: &[NormLadderStage],
     r0_ohm: f64,

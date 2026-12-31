@@ -1,11 +1,11 @@
-//! Nullstellen-Polstellen-Verstärkungs-Darstellungen (`ZPK`) im $s$- und $z$-Bereich
-//! sowie Hilfsfunktionen zum Phasen-Unwrapping.
+//! Zero-pole-gain (`ZPK`) representations in the $s$- and $z$-domains
+//! together with helper functions for phase unwrapping.
 //!
-//! Sowohl analoge Übertragungsfunktionen
+//! Both analog transfer functions
 //! $$H(s) = K \frac{\prod_i (s - z_i)}{\prod_k (s - p_k)}$$
-//! als auch digitale Übertragungsfunktionen
+//! and digital transfer functions
 //! $$H(z) = K \frac{\prod_i (z - z_i)}{\prod_k (z - p_k)}$$
-//! werden numerisch robust mit verschachtelter Produkt-/Divisionsauswertung berechnet.
+//! are evaluated in a numerically robust way using nested product/division evaluation.
 
 use core::f64::consts::{PI, TAU};
 use num_complex::Complex64;
@@ -14,7 +14,7 @@ use crate::error::{FilterError, FilterResult};
 #[allow(unused_imports)]
 use crate::prelude::*;
 
-/// Schwellwert für die Erkennung eines direkten Treffers einer Nullstelle auf dem Einheitskreis.
+/// Threshold for detecting a direct hit of a zero on the unit circle.
 const UNIT_CIRCLE_ZERO_TOL_SQ: f64 = 1e-30;
 
 #[cfg(feature = "serde")]
@@ -65,99 +65,263 @@ impl TryFrom<ZpkSerde> for DigitalZpk {
     }
 }
 
-/// Analoge Übertragungsfunktion in ZPK-Form (Zeros, Poles, Gain) im $s$-Bereich.
+/// Analog transfer function in ZPK form (zeros, poles, gain) in the $s$-domain.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "ZpkSerde", into = "ZpkSerde"))]
 pub struct AnalogZpk {
-    /// Komplexe Nullstellen $z_i$ im $s$-Bereich (Einheit: $\text{rad/s}$).
+    /// Complex zeros $z_i$ in the $s$-domain (unit: $\text{rad/s}$).
     zeros: Vec<Complex64>,
-    /// Komplexe Polstellen $p_k$ im $s$-Bereich (Einheit: $\text{rad/s}$).
+    /// Complex poles $p_k$ in the $s$-domain (unit: $\text{rad/s}$).
     poles: Vec<Complex64>,
-    /// Reeller Verstärkungsfaktor $K$.
+    /// Real gain factor $K$.
     gain: f64,
 }
 
 impl AnalogZpk {
-    /// Erzeugt eine validierte analoge ZPK-Übertragungsfunktion.
+    /// Creates a validated analog ZPK transfer function.
     ///
-    /// Prüft Endlichkeit von `gain`, Nullstellen und Polen sowie Kausalität
+    /// Checks that `gain`, zeros and poles are finite and that the system is causal
     /// (`zeros.len() <= poles.len()`).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::AnalogZpk;
+/// use num_complex::Complex64;
+///
+/// // H(s) = 2 / (s + 1)
+/// let h = AnalogZpk::new(vec![], vec![Complex64::new(-1.0, 0.0)], 2.0)?;
+/// assert_eq!(h.gain(), 2.0);
+/// // More zeros than poles would be non-causal and is rejected.
+/// assert!(AnalogZpk::new(vec![Complex64::new(1.0, 0.0)], vec![], 1.0).is_err());
+/// // A non-finite gain is rejected as well.
+/// assert!(AnalogZpk::new(vec![], vec![], f64::NAN).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn new(zeros: Vec<Complex64>, poles: Vec<Complex64>, gain: f64) -> FilterResult<Self> {
         validate_zpk(&zeros, &poles, gain)?;
         Ok(Self { zeros, poles, gain })
     }
 
-    /// Schreibgeschützte Sicht auf die Nullstellen $z_i$ im $s$-Bereich ($\text{rad/s}$).
+    /// Read-only view of the zeros $z_i$ in the $s$-domain ($\text{rad/s}$).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::AnalogZpk;
+/// use num_complex::Complex64;
+/// let h = AnalogZpk::new(vec![Complex64::new(0.0, 0.0)], vec![Complex64::new(-1.0, 0.0)], 1.0)?;
+/// assert_eq!(h.zeros(), &[Complex64::new(0.0, 0.0)]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     #[inline]
     pub fn zeros(&self) -> &[Complex64] {
         &self.zeros
     }
 
-    /// Schreibgeschützte Sicht auf die Polstellen $p_k$ im $s$-Bereich ($\text{rad/s}$).
+    /// Read-only view of the poles $p_k$ in the $s$-domain ($\text{rad/s}$).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// assert_eq!(lp.poles().len(), 1);
+/// assert!((lp.poles()[0].re + 1.0).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     #[inline]
     pub fn poles(&self) -> &[Complex64] {
         &self.poles
     }
 
-    /// Reeller Verstärkungsfaktor $K$.
+    /// Real gain factor $K$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// assert!((lp.gain() - 1.0).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     #[inline]
     pub fn gain(&self) -> f64 {
         self.gain
     }
 
-    /// Zerlegt die Übertragungsfunktion in `(zeros, poles, gain)`.
+    /// Decomposes the transfer function into `(zeros, poles, gain)`.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// let (z, p, k) = lp.into_parts();
+/// assert!(z.is_empty());
+/// assert_eq!(p.len(), 1);
+/// assert!((k - 1.0).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     #[inline]
     pub fn into_parts(self) -> (Vec<Complex64>, Vec<Complex64>, f64) {
         (self.zeros, self.poles, self.gain)
     }
 
-    /// Gibt `true` zurück, wenn alle Pole strikt in der linken $s$-Halbebene ($\operatorname{Re}(p_k) < 0$) liegen.
+    /// Returns `true` if all poles lie strictly in the left $s$-half-plane ($\operatorname{Re}(p_k) < 0$).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{AnalogZpk, buttap};
+/// use num_complex::Complex64;
+/// assert!(buttap(3)?.is_stable());
+/// let unstable = AnalogZpk::new(vec![], vec![Complex64::new(1.0, 0.0)], 1.0)?;
+/// assert!(!unstable.is_stable());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn is_stable(&self) -> bool {
         self.poles.iter().all(|p| p.re < 0.0)
     }
 
-    /// Wertet die Übertragungsfunktion $H(s)$ mit verschachtelter Produkt-/Divisionsreihenfolge aus.
+    /// Evaluates the transfer function $H(s)$ using nested product/division ordering.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// use num_complex::Complex64;
+/// let h0 = lp.eval_s(Complex64::new(0.0, 0.0));
+/// assert!((h0.re - 1.0).abs() < 1e-12 && h0.im.abs() < 1e-12);
+/// // H(1) = 1 / 2
+/// assert!((lp.eval_s(Complex64::new(1.0, 0.0)).re - 0.5).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn eval_s(&self, s: Complex64) -> Complex64 {
         eval_zpk_ratio(s, &self.zeros, &self.poles, self.gain)
     }
 
-    /// Komplexer Frequenzgang $H(j\omega)$ bei Kreisfrequenz $\omega$ in $\text{rad/s}$.
+    /// Complex frequency response $H(j\omega)$ at angular frequency $\omega$ in $\text{rad/s}$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// let h = lp.freq_response_omega(1.0); // 1 / (1 + j)
+/// assert!((h.re - 0.5).abs() < 1e-12);
+/// assert!((h.im + 0.5).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn freq_response_omega(&self, omega: f64) -> Complex64 {
         self.eval_s(Complex64::new(0.0, omega))
     }
 
-    /// Komplexer Frequenzgang $H(j 2\pi f)$ bei Frequenz $f$ in $\text{Hz}$.
+    /// Complex frequency response $H(j 2\pi f)$ at frequency $f$ in $\text{Hz}$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// let f = 1.0 / std::f64::consts::TAU; // 1 rad/s expressed in Hz
+/// let h = lp.freq_response_hz(f);
+/// assert!((h.norm() - 0.5_f64.sqrt()).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn freq_response_hz(&self, freq_hz: f64) -> Complex64 {
         self.freq_response_omega(TAU * freq_hz)
     }
 
     /// Linearer Betragsfrequenzgang $|H(j\omega)|$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// assert!((lp.magnitude_omega(0.0) - 1.0).abs() < 1e-12);
+/// assert!((lp.magnitude_omega(1.0) - 0.5_f64.sqrt()).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn magnitude_omega(&self, omega: f64) -> f64 {
         self.freq_response_omega(omega).norm()
     }
 
     /// Linearer Betragsfrequenzgang $|H(j 2\pi f)|$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// let f = 1.0 / std::f64::consts::TAU; // 1 rad/s expressed in Hz
+/// assert!((lp.magnitude_hz(f) - 0.5_f64.sqrt()).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn magnitude_hz(&self, freq_hz: f64) -> f64 {
         self.freq_response_hz(freq_hz).norm()
     }
 
     /// Logarithmischer Betragsfrequenzgang $20\log_{10}|H(j\omega)|$ in $\text{dB}$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// assert!(lp.magnitude_db_omega(0.0).abs() < 1e-12);
+/// // -3.01 dB at the corner frequency
+/// assert!((lp.magnitude_db_omega(1.0) + 3.0103).abs() < 1e-3);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn magnitude_db_omega(&self, omega: f64) -> f64 {
         mag_to_db(self.magnitude_omega(omega))
     }
 
     /// Logarithmischer Betragsfrequenzgang $20\log_{10}|H(j 2\pi f)|$ in $\text{dB}$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// let f = 1.0 / std::f64::consts::TAU; // 1 rad/s expressed in Hz
+/// assert!((lp.magnitude_db_hz(f) + 3.0103).abs() < 1e-3);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn magnitude_db_hz(&self, freq_hz: f64) -> f64 {
         mag_to_db(self.magnitude_hz(freq_hz))
     }
 
-    /// Phasengang $\arg H(j\omega)$ in Radiant im Hauptwert $(-\pi, \pi]$.
+    /// Phase response $\arg H(j\omega)$ in radians, as principal value in $(-\pi, \pi]$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// // arg(1 / (1 + j)) = -pi/4
+/// assert!((lp.phase_rad_omega(1.0) + std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn phase_rad_omega(&self, omega: f64) -> f64 {
         self.freq_response_omega(omega).arg()
     }
 
-    /// Phasengang $\arg H(j 2\pi f)$ in Grad im Hauptwert $(-180^\circ, 180^\circ]$.
+    /// Phase response $\arg H(j 2\pi f)$ in degrees, as principal value in $(-180^\circ, 180^\circ]$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// let f = 1.0 / std::f64::consts::TAU; // 1 rad/s expressed in Hz
+/// assert!((lp.phase_deg_hz(f) + 45.0).abs() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn phase_deg_hz(&self, freq_hz: f64) -> f64 {
         self.freq_response_hz(freq_hz).arg().to_degrees()
     }
@@ -165,6 +329,17 @@ impl AnalogZpk {
     /// Analytische Gruppenlaufzeit $\tau_g(\omega) = -\frac{d\varphi}{d\omega}$ in Sekunden.
     ///
     /// $$\tau_g(\omega) = \sum_{p \in \text{Poles}} \frac{-\operatorname{Re}(p)}{(\operatorname{Re}(p))^2 + (\omega - \operatorname{Im}(p))^2} - \sum_{z \in \text{Zeros}} \frac{-\operatorname{Re}(z)}{(\operatorname{Re}(z))^2 + (\omega - \operatorname{Im}(z))^2}$$
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// // tau_g(w) = 1 / (1 + w^2)
+/// assert!((lp.group_delay_omega(0.0) - 1.0).abs() < 1e-9);
+/// assert!((lp.group_delay_omega(1.0) - 0.5).abs() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn group_delay_omega(&self, omega: f64) -> f64 {
         let mut delay = 0.0;
         for p in &self.poles {
@@ -184,12 +359,34 @@ impl AnalogZpk {
         delay
     }
 
-    /// Analytische Gruppenlaufzeit $\tau_g(2\pi f)$ in Sekunden bei Frequenz $f$ in $\text{Hz}$.
+    /// Analytic group delay $\tau_g(2\pi f)$ in seconds at frequency $f$ in $\text{Hz}$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// let f = 1.0 / std::f64::consts::TAU; // 1 rad/s expressed in Hz
+/// assert!((lp.group_delay_hz(f) - 0.5).abs() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn group_delay_hz(&self, freq_hz: f64) -> f64 {
         self.group_delay_omega(TAU * freq_hz)
     }
 
-    /// Wertet den komplexen Frequenzgang $H(j\omega)$ an einem Vektor von Kreisfrequenzen ($\text{rad/s}$) aus.
+    /// Evaluates the complex frequency response $H(j\omega)$ on a vector of angular frequencies ($\text{rad/s}$).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// let h = lp.freqs_omega(&[0.0, 1.0, 100.0]);
+/// assert_eq!(h.len(), 3);
+/// assert!((h[0].norm() - 1.0).abs() < 1e-12);
+/// assert!(h[2].norm() < 0.011);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn freqs_omega(&self, omegas_rad_s: &[f64]) -> Vec<Complex64> {
         omegas_rad_s
             .iter()
@@ -197,146 +394,430 @@ impl AnalogZpk {
             .collect()
     }
 
-    /// Wertet den komplexen Frequenzgang $H(j 2\pi f)$ an einem Vektor von Frequenzen ($\text{Hz}$) aus.
+    /// Evaluates the complex frequency response $H(j 2\pi f)$ on a vector of frequencies ($\text{Hz}$).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// let h = lp.freqs_hz(&[0.0, 1.0, 1000.0]);
+/// assert_eq!(h.len(), 3);
+/// assert!((h[0].norm() - 1.0).abs() < 1e-12);
+/// assert!(h[2].norm() < h[1].norm());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn freqs_hz(&self, freqs_hz: &[f64]) -> Vec<Complex64> {
         freqs_hz.iter().map(|&f| self.freq_response_hz(f)).collect()
     }
 
-    /// Wandelt diese Übertragungsfunktion in die Polynomform [`crate::tf::AnalogTf`] um (`zpk2tf`).
+    /// Converts this transfer function into the polynomial form [`crate::tf::AnalogTf`] (`zpk2tf`).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// let tf = lp.to_tf()?;
+/// assert_eq!(tf.order(), 1);
+/// assert!((tf.b_asc()[0] - 1.0).abs() < 1e-12);
+/// assert!((tf.a_asc()[0] - 1.0).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn to_tf(&self) -> FilterResult<crate::tf::AnalogTf> {
         crate::tf::AnalogTf::from_zpk(self)
     }
 
-    /// Kontinuierliche Impulsantwort $h(t)$ auf einem automatischen Zeitraster.
+    /// Continuous impulse response $h(t)$ on an automatic time grid.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// let (t, h) = lp.impulse_response(64)?;
+/// assert_eq!(t.len(), 64);
+/// assert_eq!(h.len(), 64);
+/// // h(t) = exp(-t) decays monotonically
+/// assert!(h.windows(2).all(|w| w[1] <= w[0] + 1e-12));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn impulse_response(&self, num_points: usize) -> FilterResult<(Vec<f64>, Vec<f64>)> {
         let times = crate::lti::default_time_grid(&self.poles, num_points);
         let values = crate::lti::analog_impulse_response_at(self, &times)?;
         Ok((times, values))
     }
 
-    /// Kontinuierliche Impulsantwort $h(t)$ an den Zeitpunkten `times_s`.
+    /// Continuous impulse response $h(t)$ at the time points `times_s`.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// let h = lp.impulse_response_at(&[0.0, 1.0])?;
+/// assert!((h[0] - 1.0).abs() < 1e-9);
+/// assert!((h[1] - (-1.0_f64).exp()).abs() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn impulse_response_at(&self, times_s: &[f64]) -> FilterResult<Vec<f64>> {
         crate::lti::analog_impulse_response_at(self, times_s)
     }
 
-    /// Kontinuierliche Einheitssprungantwort $s(t)$ auf einem automatischen Zeitraster.
+    /// Continuous unit step response $s(t)$ on an automatic time grid.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// let (t, y) = lp.step_response(64)?;
+/// assert_eq!(t.len(), y.len());
+/// // y(t) = 1 - exp(-t) rises towards the DC gain
+/// assert!(y.windows(2).all(|w| w[1] >= w[0] - 1e-12));
+/// assert!(y[0].abs() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn step_response(&self, num_points: usize) -> FilterResult<(Vec<f64>, Vec<f64>)> {
         let times = crate::lti::default_time_grid(&self.poles, num_points);
         let values = crate::lti::analog_step_response_at(self, &times)?;
         Ok((times, values))
     }
 
-    /// Kontinuierliche Einheitssprungantwort $s(t)$ an den Zeitpunkten `times_s`.
+    /// Continuous unit step response $s(t)$ at the time points `times_s`.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::buttap;
+/// let lp = buttap(1)?; // H(s) = 1 / (s + 1)
+/// let y = lp.step_response_at(&[0.0, 1.0])?;
+/// assert!(y[0].abs() < 1e-9);
+/// assert!((y[1] - (1.0 - (-1.0_f64).exp())).abs() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn step_response_at(&self, times_s: &[f64]) -> FilterResult<Vec<f64>> {
         crate::lti::analog_step_response_at(self, times_s)
     }
 }
 
-/// Digitale Übertragungsfunktion in ZPK-Form (Zeros, Poles, Gain) im $z$-Bereich.
+/// Digital transfer function in ZPK form (zeros, poles, gain) in the $z$-domain.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(try_from = "ZpkSerde", into = "ZpkSerde"))]
 pub struct DigitalZpk {
-    /// Komplexe Nullstellen $z_i$ in der $z$-Ebene.
+    /// Complex zeros $z_i$ in the $z$-plane.
     zeros: Vec<Complex64>,
-    /// Komplexe Polstellen $p_k$ in der $z$-Ebene.
+    /// Complex poles $p_k$ in the $z$-plane.
     poles: Vec<Complex64>,
-    /// Reeller Verstärkungsfaktor $K$.
+    /// Real gain factor $K$.
     gain: f64,
 }
 
 impl DigitalZpk {
-    /// Erzeugt eine validierte digitale ZPK-Übertragungsfunktion.
+    /// Creates a validated digital ZPK transfer function.
     ///
-    /// Prüft Endlichkeit von `gain`, Nullstellen und Polen sowie Kausalität
+    /// Checks that `gain`, zeros and poles are finite and that the system is causal
     /// (`zeros.len() <= poles.len()`).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+///
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// assert_eq!(h.poles().len(), 1);
+/// // More zeros than poles is rejected.
+/// assert!(DigitalZpk::new(vec![Complex64::new(1.0, 0.0)], vec![], 1.0).is_err());
+/// // A non-finite gain is rejected.
+/// assert!(DigitalZpk::new(vec![], vec![], f64::INFINITY).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn new(zeros: Vec<Complex64>, poles: Vec<Complex64>, gain: f64) -> FilterResult<Self> {
         validate_zpk(&zeros, &poles, gain)?;
         Ok(Self { zeros, poles, gain })
     }
 
-    /// Schreibgeschützte Sicht auf die Nullstellen $z_i$ in der $z$-Ebene.
+    /// Read-only view of the zeros $z_i$ in the $z$-plane.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// assert_eq!(h.zeros(), &[Complex64::new(-1.0, 0.0)]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     #[inline]
     pub fn zeros(&self) -> &[Complex64] {
         &self.zeros
     }
 
-    /// Schreibgeschützte Sicht auf die Polstellen $p_k$ in der $z$-Ebene.
+    /// Read-only view of the poles $p_k$ in the $z$-plane.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// assert_eq!(h.poles(), &[Complex64::new(0.5, 0.0)]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     #[inline]
     pub fn poles(&self) -> &[Complex64] {
         &self.poles
     }
 
-    /// Reeller Verstärkungsfaktor $K$.
+    /// Real gain factor $K$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// assert_eq!(h.gain(), 0.25);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     #[inline]
     pub fn gain(&self) -> f64 {
         self.gain
     }
 
-    /// Zerlegt die Übertragungsfunktion in `(zeros, poles, gain)`.
+    /// Decomposes the transfer function into `(zeros, poles, gain)`.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// let (z, p, k) = h.into_parts();
+/// assert_eq!((z.len(), p.len()), (1, 1));
+/// assert_eq!(k, 0.25);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     #[inline]
     pub fn into_parts(self) -> (Vec<Complex64>, Vec<Complex64>, f64) {
         (self.zeros, self.poles, self.gain)
     }
 
-    /// Gibt `true` zurück, wenn alle Pole strikt innerhalb des Einheitskreises ($|p_k| < 1$) liegen.
+    /// Returns `true` if all poles lie strictly inside the unit circle ($|p_k| < 1$).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// assert!(h.is_stable()); // |0.5| < 1
+/// let unstable = DigitalZpk::new(vec![], vec![Complex64::new(1.5, 0.0)], 1.0)?;
+/// assert!(!unstable.is_stable());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn is_stable(&self) -> bool {
         self.poles.iter().all(|p| p.norm_sqr() < 1.0)
     }
 
-    /// Wertet die Übertragungsfunktion $H(z)$ mit verschachtelter Produkt-/Divisionsreihenfolge aus.
+    /// Evaluates the transfer function $H(z)$ using nested product/division ordering.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// let h1 = h.eval_z(Complex64::new(1.0, 0.0));
+/// assert!((h1.re - 1.0).abs() < 1e-12);
+/// // The zero at z = -1 nulls the response at Nyquist.
+/// assert!(h.eval_z(Complex64::new(-1.0, 0.0)).norm() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn eval_z(&self, z: Complex64) -> Complex64 {
         eval_zpk_ratio(z, &self.zeros, &self.poles, self.gain)
     }
 
-    /// Komplexer Frequenzgang $H(e^{j\omega})$ bei normierter Kreisfrequenz $\omega$ in $\text{rad/Sample}$.
+    /// Complex frequency response $H(e^{j\omega})$ at normalised angular frequency $\omega$ in $\text{rad/sample}$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// assert!((h.freq_response(0.0).re - 1.0).abs() < 1e-12);
+/// assert!(h.freq_response(std::f64::consts::PI).norm() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn freq_response(&self, omega: f64) -> Complex64 {
         let (sin_w, cos_w) = omega.sin_cos();
         self.eval_z(Complex64::new(cos_w, sin_w))
     }
 
-    /// Komplexer Frequenzgang $H(e^{j 2\pi f / f_s})$ bei Frequenz $f$ und Abtastrate $f_s$ in $\text{Hz}$.
+    /// Complex frequency response $H(e^{j 2\pi f / f_s})$ at frequency $f$ and sampling rate $f_s$ in $\text{Hz}$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// let h0 = h.freq_response_hz(0.0, 48_000.0)?;
+/// assert!((h0.re - 1.0).abs() < 1e-12);
+/// // Frequencies above Nyquist are rejected.
+/// assert!(h.freq_response_hz(30_000.0, 48_000.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn freq_response_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<Complex64> {
         let omega = digital_freq_to_omega(freq_hz, sample_rate_hz)?;
         Ok(self.freq_response(omega))
     }
 
     /// Linearer Betragsfrequenzgang $|H(e^{j\omega})|$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// assert!((h.magnitude(0.0) - 1.0).abs() < 1e-12);
+/// assert!(h.magnitude(std::f64::consts::PI) < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn magnitude(&self, omega: f64) -> f64 {
         self.freq_response(omega).norm()
     }
 
     /// Linearer Betragsfrequenzgang $|H(e^{j 2\pi f / f_s})|$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// assert!((h.magnitude_hz(0.0, 48_000.0)? - 1.0).abs() < 1e-12);
+/// assert!(h.magnitude_hz(24_000.0, 48_000.0)? < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn magnitude_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         Ok(self.freq_response_hz(freq_hz, sample_rate_hz)?.norm())
     }
 
     /// Logarithmischer Betragsfrequenzgang $20\log_{10}|H(e^{j\omega})|$ in $\text{dB}$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// assert!(h.magnitude_db(0.0).abs() < 1e-12);
+/// assert!(h.magnitude_db(std::f64::consts::PI) < -200.0);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn magnitude_db(&self, omega: f64) -> f64 {
         mag_to_db(self.magnitude(omega))
     }
 
     /// Logarithmischer Betragsfrequenzgang $20\log_{10}|H(e^{j 2\pi f / f_s})|$ in $\text{dB}$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// assert!(h.magnitude_db_hz(0.0, 48_000.0)?.abs() < 1e-12);
+/// assert!(h.magnitude_db_hz(1_000.0, 48_000.0)? < 0.0);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn magnitude_db_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         Ok(mag_to_db(self.magnitude_hz(freq_hz, sample_rate_hz)?))
     }
 
-    /// Phasengang $\arg H(e^{j\omega})$ in Radiant im Hauptwert $(-\pi, \pi]$.
+    /// Phase response $\arg H(e^{j\omega})$ in radians, as principal value in $(-\pi, \pi]$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// assert!(h.phase_rad(0.0).abs() < 1e-12);
+/// assert!(h.phase_rad(0.1).abs() < std::f64::consts::PI);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn phase_rad(&self, omega: f64) -> f64 {
         self.freq_response(omega).arg()
     }
 
-    /// Phasengang $\arg H(e^{j\omega})$ in Grad im Hauptwert $(-180^\circ, 180^\circ]$.
+    /// Phase response $\arg H(e^{j\omega})$ in degrees, as principal value in $(-180^\circ, 180^\circ]$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// assert!(h.phase_deg(0.0).abs() < 1e-9);
+/// assert!((h.phase_deg(0.1) - h.phase_rad(0.1).to_degrees()).abs() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn phase_deg(&self, omega: f64) -> f64 {
         self.phase_rad(omega).to_degrees()
     }
 
     /// Phasengang $\arg H(e^{j 2\pi f / f_s})$ in Radiant.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// assert!(h.phase_rad_hz(0.0, 48_000.0)?.abs() < 1e-12);
+/// let w = std::f64::consts::TAU * 1_000.0 / 48_000.0;
+/// assert!((h.phase_rad_hz(1_000.0, 48_000.0)? - h.phase_rad(w)).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn phase_rad_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         Ok(self.freq_response_hz(freq_hz, sample_rate_hz)?.arg())
     }
 
     /// Phasengang $\arg H(e^{j 2\pi f / f_s})$ in Grad.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// assert!(h.phase_deg_hz(0.0, 48_000.0)?.abs() < 1e-9);
+/// let w = std::f64::consts::TAU * 1_000.0 / 48_000.0;
+/// assert!((h.phase_deg_hz(1_000.0, 48_000.0)? - h.phase_deg(w)).abs() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn phase_deg_hz(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         Ok(self
             .freq_response_hz(freq_hz, sample_rate_hz)?
@@ -348,8 +829,20 @@ impl DigitalZpk {
     ///
     /// $$\tau_{g,\text{samples}}(\omega) = \sum_{p \in \text{Poles}} \operatorname{Re}\!\left\{\frac{z}{z - p}\right\} - \sum_{q \in \text{Zeros}} \operatorname{Re}\!\left\{\frac{z}{z - q}\right\}, \quad z = e^{j\omega}.$$
     ///
-    /// Bei exaktem Treffen einer Nullstelle auf dem Einheitskreis (z. B. $z = -1$ bei Nyquist)
-    /// wird der analytische Grenzwert `0.5` verwendet, um `NaN` zu vermeiden.
+    /// When a zero is hit exactly on the unit circle (e.g. $z = -1$ at Nyquist),
+    /// the analytic limit `0.5` is used to avoid `NaN`.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// // Pole contributes 2 samples, zero at z = -1 subtracts 0.5 at DC.
+/// assert!((h.group_delay_samples(0.0) - 1.5).abs() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn group_delay_samples(&self, omega: f64) -> f64 {
         let (sin_w, cos_w) = omega.sin_cos();
         let z = Complex64::new(cos_w, sin_w);
@@ -372,18 +865,58 @@ impl DigitalZpk {
         delay
     }
 
-    /// Analytische Gruppenlaufzeit $\tau_g(f)$ in Sekunden bei Frequenz $f$ und Abtastrate $f_s$ in $\text{Hz}$.
+    /// Analytic group delay $\tau_g(f)$ in seconds at frequency $f$ and sampling rate $f_s$ in $\text{Hz}$.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// let tau = h.group_delay_seconds(0.0, 48_000.0)?;
+/// assert!((tau - 1.5 / 48_000.0).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn group_delay_seconds(&self, freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
         let omega = digital_freq_to_omega(freq_hz, sample_rate_hz)?;
         Ok(self.group_delay_samples(omega) / sample_rate_hz)
     }
 
-    /// Wertet den komplexen Frequenzgang $H(e^{j\omega})$ an einem Vektor normierter Kreisfrequenzen ($\text{rad/Sample}$) aus.
+    /// Evaluates the complex frequency response $H(e^{j\omega})$ on a vector of normalised angular frequencies ($\text{rad/sample}$).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// let r = h.freqz(&[0.0, std::f64::consts::PI]);
+/// assert_eq!(r.len(), 2);
+/// assert!((r[0].norm() - 1.0).abs() < 1e-12);
+/// assert!(r[1].norm() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn freqz(&self, omegas: &[f64]) -> Vec<Complex64> {
         omegas.iter().map(|&w| self.freq_response(w)).collect()
     }
 
-    /// Wertet den komplexen Frequenzgang $H(e^{j 2\pi f / f_s})$ an einem Vektor von Frequenzen ($\text{Hz}$) aus.
+    /// Evaluates the complex frequency response $H(e^{j 2\pi f / f_s})$ on a vector of frequencies ($\text{Hz}$).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// let r = h.freqz_hz(&[0.0, 24_000.0], 48_000.0)?;
+/// assert_eq!(r.len(), 2);
+/// assert!((r[0].norm() - 1.0).abs() < 1e-12);
+/// assert!(r[1].norm() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn freqz_hz(&self, freqs_hz: &[f64], sample_rate_hz: f64) -> FilterResult<Vec<Complex64>> {
         freqs_hz
             .iter()
@@ -391,24 +924,79 @@ impl DigitalZpk {
             .collect()
     }
 
-    /// Wandelt diese digitale Übertragungsfunktion in [`crate::tf::DigitalTf`] um (`zpk2tf`).
+    /// Converts this digital transfer function into [`crate::tf::DigitalTf`] (`zpk2tf`).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::DigitalZpk;
+/// use num_complex::Complex64;
+/// // H(z) = 0.25 (z + 1) / (z - 0.5), unity gain at DC
+/// let h = DigitalZpk::new(vec![Complex64::new(-1.0, 0.0)], vec![Complex64::new(0.5, 0.0)], 0.25)?;
+/// let tf = h.to_tf()?;
+/// assert!((tf.b()[0] - 0.25).abs() < 1e-12);
+/// assert!((tf.b()[1] - 0.25).abs() < 1e-12);
+/// assert!((tf.a()[1] + 0.5).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
     pub fn to_tf(&self) -> FilterResult<crate::tf::DigitalTf> {
         crate::tf::DigitalTf::from_zpk(self)
     }
 }
 
-/// Entfernt $2\pi$-Sprünge in einer Phasenkurve (Radiant) durch kumulatives Unwrapping.
+/// Removes $2\pi$ jumps in a phase curve (radians) by cumulative unwrapping.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::unwrap_phase_rad;
+/// use std::f64::consts::PI;
+///
+/// // A phase ramp that wrapped from +pi to -pi + 0.2.
+/// let mut p = [3.0, 3.1, -3.0, -2.9];
+/// unwrap_phase_rad(&mut p);
+/// assert!(p.windows(2).all(|w| (w[1] - w[0]).abs() < PI));
+/// assert!(p[3] > p[2] && p[2] > p[1]);
+/// ```
 pub fn unwrap_phase_rad(phases: &mut [f64]) {
     unwrap_phase_period(phases, PI, TAU);
 }
 
-/// Entfernt $360^\circ$-Sprünge in einer Phasenkurve (Grad) durch kumulatives Unwrapping.
+/// Removes $360^\circ$ jumps in a phase curve (degrees) by cumulative unwrapping.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::unwrap_phase_deg;
+///
+/// let mut p = [170.0, 179.0, -178.0, -170.0];
+/// unwrap_phase_deg(&mut p);
+/// assert!((p[2] - 182.0).abs() < 1e-9);
+/// assert!((p[3] - 190.0).abs() < 1e-9);
+/// ```
 pub fn unwrap_phase_deg(phases: &mut [f64]) {
     unwrap_phase_period(phases, 180.0, 360.0);
 }
 
-/// Erzeugt ein logarithmisch äquidistantes Frequenzraster `[f_start_hz ..= f_end_hz]`
-/// mit genau `num_points` ($\ge 2$) Stützstellen.
+/// Creates a logarithmically equidistant frequency grid `[f_start_hz ..= f_end_hz]`
+/// with exactly `num_points` ($\ge 2$) points.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::log_freq_grid;
+///
+/// let g = log_freq_grid(20.0, 20_000.0, 4)?;
+/// assert_eq!(g.len(), 4);
+/// assert!((g[0] - 20.0).abs() < 1e-9);
+/// assert!((g[1] - 200.0).abs() < 1e-6);
+/// assert!((g[2] - 2_000.0).abs() < 1e-5);
+/// assert!((g[3] - 20_000.0).abs() < 1e-9);
+/// // Fewer than two points or reversed edges are rejected.
+/// assert!(log_freq_grid(20.0, 20_000.0, 1).is_err());
+/// assert!(log_freq_grid(100.0, 10.0, 8).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn log_freq_grid(f_start_hz: f64, f_end_hz: f64, num_points: usize) -> FilterResult<Vec<f64>> {
     if !f_start_hz.is_finite()
         || !f_end_hz.is_finite()
@@ -499,8 +1087,8 @@ fn eval_zpk_ratio(
     acc
 }
 
-/// Validiert Abtastrate $f_s > 0$ sowie die digitale Frequenz $f \in [0, f_s/2]$
-/// und rechnet sie einheitlich für `DigitalZpk`, `SosFilter` und `FirFilter` in $\omega = 2\pi f / f_s$ um.
+/// Validates the sampling rate $f_s > 0$ and the digital frequency $f \in [0, f_s/2]$
+/// and converts it uniformly for `DigitalZpk`, `SosFilter` and `FirFilter` to $\omega = 2\pi f / f_s$.
 pub(crate) fn digital_freq_to_omega(freq_hz: f64, sample_rate_hz: f64) -> FilterResult<f64> {
     if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
         return Err(FilterError::InvalidSampleRate(sample_rate_hz));
@@ -515,11 +1103,11 @@ pub(crate) fn digital_freq_to_omega(freq_hz: f64, sample_rate_hz: f64) -> Filter
     Ok(TAU * freq_hz / sample_rate_hz)
 }
 
-/// Zerlegt eine reelle Wurzelmenge in konjugiert-komplexe Paare (nur positive
-/// Imaginärteile) und reelle Wurzeln.
+/// Splits a real-coefficient root set into complex-conjugate pairs (positive
+/// imaginary parts only) and real roots.
 ///
-/// Gibt [`FilterError::InvalidCoefficients`] zurück, falls komplexe Wurzeln nicht
-/// paarweise konjugiert vorliegen.
+/// Returns [`FilterError::InvalidCoefficients`] if complex roots do not
+/// occur in conjugate pairs.
 pub(crate) fn split_conjugate_pairs(
     roots: &[Complex64],
 ) -> FilterResult<(Vec<Complex64>, Vec<f64>)> {
@@ -564,9 +1152,19 @@ pub(crate) fn split_conjugate_pairs(
     Ok((pairs, reals))
 }
 
-/// Rechnet einen linearen Betrag in Dezibel ($20 \log_{10}(\text{mag})$) um.
+/// Converts a linear magnitude to decibels ($20 \log_{10}(\text{mag})$).
 ///
-/// Nicht-positive Werte werden als `-inf` (`f64::NEG_INFINITY`) abgebildet.
+/// Non-positive values are mapped to `-inf` (`f64::NEG_INFINITY`).
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::mag_to_db;
+///
+/// assert!((mag_to_db(1.0)).abs() < 1e-12);
+/// assert!((mag_to_db(10.0) - 20.0).abs() < 1e-12);
+/// assert_eq!(mag_to_db(0.0), f64::NEG_INFINITY);
+/// ```
 #[inline]
 pub fn mag_to_db(mag: f64) -> f64 {
     if mag <= 0.0 {
@@ -610,7 +1208,7 @@ mod tests {
 
     #[test]
     fn analog_group_delay_matches_central_difference() {
-        // System mit konjugiertem Polpaar und imaginären Sperr-Nullstellen (ähnlich Cauer).
+        // System with a conjugate pole pair and imaginary stopband zeros (similar to Cauer).
         let sys = AnalogZpk::new(
             vec![Complex64::new(0.0, 3.0), Complex64::new(0.0, -3.0)],
             vec![
@@ -635,7 +1233,7 @@ mod tests {
             assert_abs_diff_eq!(exact, fd, epsilon = 1e-9);
         }
 
-        // Exakter Treffer auf j*omega-Nullstelle darf kein NaN liefern.
+        // An exact hit on a j*omega zero must not yield NaN.
         assert!(sys.group_delay_omega(3.0).is_finite());
         assert_eq!(sys.magnitude_db_omega(3.0), f64::NEG_INFINITY);
     }
@@ -659,7 +1257,7 @@ mod tests {
             assert_abs_diff_eq!(exact, fd, epsilon = 1e-9);
         }
 
-        // Exakte Treffer auf z = +1 (omega = 0) und z = -1 (omega = pi) bleiben endlich.
+        // Exact hits on z = +1 (omega = 0) and z = -1 (omega = pi) stay finite.
         assert!(sys.group_delay_samples(0.0).is_finite());
         assert!(sys.group_delay_samples(PI).is_finite());
         assert_abs_diff_eq!(
@@ -668,7 +1266,7 @@ mod tests {
             epsilon = 1e-15
         );
 
-        // Frequenzbereichsprüfung: [0, fs/2] gültig, negativ / > Nyquist / NaN abgewiesen.
+        // Frequency range check: [0, fs/2] is valid; negative / > Nyquist / NaN is rejected.
         assert!(sys.freq_response_hz(0.0, 48_000.0).is_ok());
         assert!(sys.freq_response_hz(24_000.0, 48_000.0).is_ok());
         assert!(matches!(

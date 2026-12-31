@@ -1,4 +1,8 @@
-//! Bilineare Transformation (`bilinear_zpk`) und Pre-Warping für digitale IIR-Filter.
+//! Bilinear transform ([`bilinear_zpk`]) and frequency pre-warping for digital IIR filters.
+//!
+//! [`design_digital_zpk`] designs a digital filter directly from an analog prototype family with
+//! exact corner-frequency pre-warping; the all-pass helpers produce first- and second-order
+//! phase correctors.
 
 use core::f64::consts::{PI, TAU};
 use num_complex::Complex64;
@@ -13,13 +17,45 @@ use crate::transform::{
 };
 use crate::zpk::{AnalogZpk, DigitalZpk};
 
-/// Bildet eine analoge ZPK-Übertragungsfunktion per bilinearer Transformation
-/// $$s = 2 f_s \frac{1 - z^{-1}}{1 + z^{-1}} \quad \Longleftrightarrow \quad z = \frac{2 f_s + s}{2 f_s - s}$$
-/// in den digitalen $z$-Bereich ab.
+/// Maps an analog ZPK transfer function into the digital $z$-domain with the bilinear transform
+/// $$s = 2 f_s \frac{1 - z^{-1}}{1 + z^{-1}} \quad \Longleftrightarrow \quad z = \frac{2 f_s + s}{2 f_s - s}.$$
 ///
-/// Fehlende endliche Nullstellen ($\deg P - \deg Z$) werden auf die Nyquist-Frequenz
-/// $z = -1$ abgebildet. Die Verstärkung wird verschachtelt berechnet, um Überlauf bei
-/// hohen Ordnungen und Abtastraten zu vermeiden.
+/// Missing finite zeros ($\deg P - \deg Z$) are mapped to the Nyquist frequency $z = -1$. The gain
+/// is accumulated factor by factor to avoid overflow at high orders and sample rates.
+///
+/// Note that this function does **not** pre-warp; use [`design_digital_zpk`] for designs
+/// that must hit exact corner frequencies.
+///
+/// # Arguments
+/// * `analog` - Proper analog ZPK system (no more zeros than poles).
+/// * `sample_rate_hz` - Sample rate $f_s$ in Hz (finite and positive).
+///
+/// # Returns
+/// The digital ZPK system with the same number of poles.
+///
+/// # Errors
+/// * [`FilterError::InvalidSampleRate`] if `sample_rate_hz` is not finite and positive.
+/// * [`FilterError::ImproperTransferFunction`] if there are more zeros than poles.
+/// * [`FilterError::DegeneratePolynomial`] if a pole lies exactly at $s = 2 f_s$.
+///
+/// # Examples
+/// ```
+/// use filter_design::{bilinear_zpk, AnalogZpk};
+/// use num_complex::Complex64;
+///
+/// // First-order low-pass H(s) = 1000 / (s + 1000).
+/// let analog = AnalogZpk::new(vec![], vec![Complex64::new(-1000.0, 0.0)], 1000.0)?;
+/// let digital = bilinear_zpk(&analog, 48_000.0)?;
+/// assert_eq!(digital.poles().len(), 1);
+/// assert_eq!(digital.zeros().len(), 1);
+/// // The missing zero is placed at z = -1 (Nyquist).
+/// assert!((digital.zeros()[0] + 1.0).norm() < 1e-12);
+/// // Unity DC gain is preserved.
+/// assert!((digital.magnitude(0.0) - 1.0).abs() < 1e-12);
+/// // Invalid sample rates are rejected.
+/// assert!(bilinear_zpk(&analog, 0.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn bilinear_zpk(analog: &AnalogZpk, sample_rate_hz: f64) -> FilterResult<DigitalZpk> {
     if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
         return Err(FilterError::InvalidSampleRate(sample_rate_hz));
@@ -55,8 +91,8 @@ fn bilinear_zpk_with_c(analog: &AnalogZpk, c: f64) -> FilterResult<DigitalZpk> {
     for &z in analog.zeros() {
         let diff = c_c - z;
         if diff.norm() <= pole_tol {
-            // Exakte Nullstelle bei s = +2*fs (z. B. Allpass 1. Ordnung bei fs/4):
-            // bildet auf z = ∞ ab (reines Verzögerungsglied z^-1).
+            // Exact zero at s = +2*fs (e.g., 1st-order all-pass at fs/4):
+            // maps to z = ∞ (pure delay z^-1).
             num_factors.push(Complex64::new(-2.0 * c, 0.0));
         } else {
             d_zeros.push(map_bilinear_sym(z, c_c));
@@ -68,7 +104,7 @@ fn bilinear_zpk_with_c(analog: &AnalogZpk, c: f64) -> FilterResult<DigitalZpk> {
         d_zeros.push(Complex64::new(-1.0, 0.0));
     }
 
-    // Verschachtelte Multiplikation/Division verhindert Überlauf von (2*fs)^(2N).
+    // Interleaved multiplication/division prevents overflow of (2*fs)^(2N).
     let mut gain_acc = Complex64::new(analog.gain(), 0.0);
     let pairs = num_factors.len().min(analog.poles().len());
     for (&nf, &p) in num_factors.iter().zip(analog.poles()).take(pairs) {
@@ -84,7 +120,55 @@ fn bilinear_zpk_with_c(analog: &AnalogZpk, c: f64) -> FilterResult<DigitalZpk> {
     DigitalZpk::new(d_zeros, d_poles, gain_acc.re)
 }
 
-/// Entwirft ein digitales IIR-Filter in ZPK-Form mit exaktem Frequenz-Pre-Warping.
+/// Designs a digital IIR filter in ZPK form with exact frequency pre-warping.
+///
+/// The analog prototype of the given family is frequency-transformed with the pre-warped
+/// corner frequencies $\tilde\omega = \tan(\pi f / f_s)$ and then mapped to the $z$-domain with
+/// the bilinear transform, so the digital filter hits the requested corner frequencies exactly.
+/// The normalized pre-warping avoids intermediate overflow at extreme sample rates.
+///
+/// # Arguments
+/// * `family` - Prototype family (Butterworth, Chebyshev, Elliptic, Bessel, ...).
+/// * `order` - Prototype order (the band-pass and band-stop filters have twice this order).
+/// * `band` - Band type together with its corner frequencies in Hz.
+/// * `sample_rate_hz` - Sample rate in Hz (finite and positive).
+///
+/// # Returns
+/// The digital ZPK system.
+///
+/// # Errors
+/// * [`FilterError::InvalidSampleRate`] for a non-positive or non-finite sample rate.
+/// * [`FilterError::InvalidCutoff`] if a corner frequency is not within $(0, f_s/2)$.
+/// * [`FilterError::InvalidBandEdges`] if `low_hz >= high_hz` for band filters.
+/// * Any error of the prototype generation (e.g. an invalid order).
+///
+/// # Examples
+/// ```
+/// use filter_design::{design_digital_zpk, FilterBand, FilterFamily};
+///
+/// let fs = 48_000.0;
+/// let zpk = design_digital_zpk(
+///     FilterFamily::Butterworth,
+///     4,
+///     FilterBand::Lowpass { cutoff_hz: 1_000.0 },
+///     fs,
+/// )?;
+/// assert_eq!(zpk.poles().len(), 4);
+/// // Butterworth: exactly -3.01 dB at the pre-warped cutoff.
+/// let db = zpk.magnitude_db_hz(1_000.0, fs)?;
+/// assert!((db + 3.0103).abs() < 1e-3);
+/// // Unity DC gain.
+/// assert!((zpk.magnitude(0.0) - 1.0).abs() < 1e-9);
+/// // A cutoff above Nyquist is rejected.
+/// assert!(design_digital_zpk(
+///     FilterFamily::Butterworth,
+///     4,
+///     FilterBand::Lowpass { cutoff_hz: 30_000.0 },
+///     fs
+/// )
+/// .is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn design_digital_zpk(
     family: FilterFamily,
     order: usize,
@@ -96,8 +180,8 @@ pub fn design_digital_zpk(
     }
     let nyquist_hz = 0.5 * sample_rate_hz;
 
-    // Skalierungsinvariantes normiertes Pre-Warping w_tilde = tan(pi * f / fs) mit c = 1.0
-    // vermeidet jeden (2 * fs)^N-Zwischenüberlauf oder -unterlauf bei extremen Abtastraten.
+    // Scale-invariant normalized pre-warping w_tilde = tan(pi * f / fs) with c = 1.0
+    // avoids any (2 * fs)^N intermediate overflow or underflow at extreme sample rates.
     let analog = match band {
         FilterBand::Lowpass { cutoff_hz } => {
             let wc = prewarp_norm(cutoff_hz, sample_rate_hz, nyquist_hz)?;
@@ -124,9 +208,38 @@ pub fn design_digital_zpk(
     bilinear_zpk_with_c(&analog, 1.0)
 }
 
-/// Entwirft ein digitales Allpass-Phasenkorrekturglied 1. Ordnung in ZPK-Form.
+/// Designs a first-order digital all-pass phase corrector in ZPK form.
 ///
-/// Bei `break_hz == sample_rate_hz / 4` entsteht exakt das reine Verzögerungsglied $H(z) = -z^{-1}$.
+/// For `break_hz == sample_rate_hz / 4` the result is exactly the pure delay $H(z) = -z^{-1}$.
+///
+/// # Arguments
+/// * `break_hz` - Break frequency in Hz, within $(0, f_s/2)$.
+/// * `sample_rate_hz` - Sample rate in Hz (finite and positive).
+///
+/// # Returns
+/// A one-pole digital all-pass system with $|H(e^{j\omega})| \equiv 1$.
+///
+/// # Errors
+/// * [`FilterError::InvalidSampleRate`] for an invalid sample rate.
+/// * [`FilterError::InvalidCutoff`] if `break_hz` is not within $(0, f_s/2)$.
+///
+/// # Examples
+/// ```
+/// use filter_design::design_digital_allpass_1st_zpk;
+///
+/// let fs = 48_000.0;
+/// let ap = design_digital_allpass_1st_zpk(2_000.0, fs)?;
+/// assert_eq!(ap.poles().len(), 1);
+/// // All-pass: unity magnitude everywhere.
+/// for f in [100.0, 2_000.0, 10_000.0] {
+///     assert!((ap.magnitude_hz(f, fs)? - 1.0).abs() < 1e-9);
+/// }
+/// // Break at fs/4 gives a pure (inverting) delay.
+/// let delay = design_digital_allpass_1st_zpk(fs / 4.0, fs)?;
+/// assert!(delay.poles()[0].norm() < 1e-9);
+/// assert!(design_digital_allpass_1st_zpk(fs, fs).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn design_digital_allpass_1st_zpk(
     break_hz: f64,
     sample_rate_hz: f64,
@@ -140,9 +253,37 @@ pub fn design_digital_allpass_1st_zpk(
     bilinear_zpk_with_c(&analog, 1.0)
 }
 
-/// Entwirft ein digitales Allpass-Phasenkorrekturglied 2. Ordnung in ZPK-Form.
+/// Designs a second-order digital all-pass phase corrector in ZPK form.
 ///
-/// Bei `center_hz` beträgt die Phasendrehung exakt $-180^\circ$ bei $|H(e^{j\omega})| \equiv 1$.
+/// At `center_hz` the phase rotation is exactly $-180^\circ$ while $|H(e^{j\omega})| \equiv 1$.
+///
+/// # Arguments
+/// * `center_hz` - Center frequency in Hz, within $(0, f_s/2)$.
+/// * `q` - Quality factor (sharpness of the phase transition; must be positive).
+/// * `sample_rate_hz` - Sample rate in Hz (finite and positive).
+///
+/// # Returns
+/// A two-pole digital all-pass system.
+///
+/// # Errors
+/// * [`FilterError::InvalidSampleRate`] for an invalid sample rate.
+/// * [`FilterError::InvalidCutoff`] if `center_hz` is not within $(0, f_s/2)$.
+/// * Any error of the analog all-pass design (e.g. invalid `q`).
+///
+/// # Examples
+/// ```
+/// use filter_design::design_digital_allpass_2nd_zpk;
+///
+/// let fs = 48_000.0;
+/// let ap = design_digital_allpass_2nd_zpk(1_000.0, 0.707, fs)?;
+/// assert_eq!(ap.poles().len(), 2);
+/// assert!((ap.magnitude_hz(1_000.0, fs)? - 1.0).abs() < 1e-9);
+/// // Phase is -180 degrees at the center frequency.
+/// let h = ap.freq_response_hz(1_000.0, fs)?;
+/// assert!((h.re + 1.0).abs() < 1e-6 && h.im.abs() < 1e-6);
+/// assert!(design_digital_allpass_2nd_zpk(1_000.0, 0.707, -1.0).is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn design_digital_allpass_2nd_zpk(
     center_hz: f64,
     q: f64,

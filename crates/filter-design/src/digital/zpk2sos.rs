@@ -1,6 +1,8 @@
-//! Numerisch optimale Faktorisierung einer digitalen [`DigitalZpk`]-Übertragungsfunktion
-//! in kaskadierte Second-Order Sections ([`Biquad`]) mit gemeinsamer Pol-Sortierung,
-//! [`SosPairing`]-Modi (`Nearest`, `KeepOdd`, `Minimal`) und kumulativer $L_\infty$-Knotenskalierung.
+//! Numerically optimal factorization of a digital [`DigitalZpk`] transfer function into
+//! cascaded second-order sections ([`Biquad`]) with joint pole sorting, the [`SosPairing`] modes
+//! (`Nearest`, `KeepOdd`, `Minimal`) and cumulative $L_\infty$ node scaling.
+//!
+//! See [`zpk2sos`] and [`zpk2sos_with_pairing`].
 
 use core::f64::consts::PI;
 use num_complex::Complex64;
@@ -11,30 +13,30 @@ use crate::error::{FilterError, FilterResult};
 use crate::prelude::*;
 use crate::zpk::{DigitalZpk, split_conjugate_pairs};
 
-/// Paarungs- und Ordnungsstrategie für [`zpk2sos_with_pairing`].
+/// Pairing and ordering strategy for [`zpk2sos_with_pairing`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SosPairing {
-    /// Gemeinsame Pol-Sortierung nach Einheitskreis-Nähe; paart reelle Pole bevorzugt zu
-    /// Sektionen 2. Ordnung, sodass bei ungerader Ordnung der unkritischste Pol 1. Ordnung bleibt
-    /// (analog `scipy.signal.zpk2sos(..., pairing='nearest')`).
+    /// Sorts all poles jointly by proximity to the unit circle and prefers pairing real poles
+    /// into second-order sections, so that for odd total order the least critical pole stays as the
+    /// first-order section (like `scipy.signal.zpk2sos(..., pairing='nearest')`).
     #[default]
     Nearest,
-    /// Behält bei ungerader Gesamtordnung den Einheitskreis-nächsten reellen Pol direkt als
-    /// Sektion 1. Ordnung bei (analog `scipy.signal.zpk2sos(..., pairing='keep_odd')`).
+    /// For odd total order, keeps the real pole closest to the unit circle as a dedicated
+    /// first-order section (like `scipy.signal.zpk2sos(..., pairing='keep_odd')`).
     KeepOdd,
-    /// Kürzt vorab exakte Pol-Nullstellen-Paare im Ursprung (`z = 0`) und nutzt anschließend
-    /// [`Self::KeepOdd`] für minimale Sektions- und Verzögerungsordnung (`pairing='minimal'`).
+    /// Cancels exact pole/zero pairs at the origin (`z = 0`) up front and then proceeds like
+    /// [`Self::KeepOdd`], giving minimal section and delay order (`pairing='minimal'`).
     Minimal,
 }
 
-/// Token für eine reelle oder im Unendlichen liegende digitale Nullstelle.
+/// Token for a real or infinite digital zero.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum RealZeroToken {
-    /// Endliche reelle Nullstelle `r`: Faktor $(1 - r z^{-1})$.
+    /// Finite real zero `r`: factor $(1 - r z^{-1})$.
     Finite(f64),
-    /// Fehlende endliche Nullstelle (bei `poles.len() > zeros.len()`): Faktor $z^{-1}$.
+    /// Missing finite zero (when `poles.len() > zeros.len()`): factor $z^{-1}$.
     Infinity,
 }
 
@@ -47,7 +49,7 @@ impl RealZeroToken {
     }
 }
 
-/// Eintrag im gemeinsamen Pol-Pool für einheitskreisbasierte Sortierung.
+/// Entry in the joint pole pool for unit-circle-based sorting.
 #[derive(Debug, Clone, Copy)]
 enum PoleItem {
     Complex(Complex64),
@@ -63,22 +65,77 @@ impl PoleItem {
     }
 }
 
-/// Wandelt eine digitale ZPK-Übertragungsfunktion mit Standard-Strategie [`SosPairing::Nearest`]
-/// in eine numerisch stabile Kaskade aus Biquad-Sektionen (SOS) um.
+/// Converts a digital ZPK transfer function into a numerically robust cascade of biquad
+/// sections (SOS) using the default strategy [`SosPairing::Nearest`].
+///
+/// # Arguments
+/// * `zpk` - Digital ZPK system with at most as many zeros as poles.
+///
+/// # Returns
+/// The biquad cascade; the overall gain is distributed over the sections.
+///
+/// # Errors
+/// See [`zpk2sos_with_pairing`].
+///
+/// # Examples
+/// ```
+/// use filter_design::{design_digital_zpk, zpk2sos, FilterBand, FilterFamily};
+///
+/// let fs = 48_000.0;
+/// let zpk = design_digital_zpk(
+///     FilterFamily::Butterworth, 5, FilterBand::Lowpass { cutoff_hz: 2_000.0 }, fs)?;
+/// let sos = zpk2sos(&zpk)?;
+/// // Order 5 -> three sections (two pairs plus one first-order section).
+/// assert_eq!(sos.len(), 3);
+/// // The cascade matches the ZPK response.
+/// let omega = 0.3;
+/// let h_sos = sos.iter().map(|s| s.freq_response(omega)).product::<num_complex::Complex64>();
+/// assert!((h_sos - zpk.freq_response(omega)).norm() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn zpk2sos(zpk: &DigitalZpk) -> FilterResult<Vec<Biquad>> {
     zpk2sos_with_pairing(zpk, SosPairing::Nearest)
 }
 
-/// Wandelt eine digitale ZPK-Übertragungsfunktion gemäß `pairing` in eine numerisch stabile
-/// Kaskade aus Biquad-Sektionen (SOS) um.
+/// Converts a digital ZPK transfer function into a numerically robust cascade of biquad
+/// sections (SOS) according to the chosen `pairing` strategy.
 ///
-/// Vorgehensweise:
-/// 1. Gruppierung konjugiert-komplexer Paare und reeller Wurzeln (bei [`SosPairing::Minimal`]
-///    mit vorangehender Ursprungskürzung $z = 0$).
-/// 2. Gemeinsame Sortierung komplexer und reeller Pole nach Nähe zum Einheitskreis.
-/// 3. Greedy-Zuordnung des nächstgelegenen Nullstellenpaars unter Wahrung der Parität.
-/// 4. Kumulative $L_\infty$-Knotenskalierung über ein logarithmisch verdichtetes Testgitter
-///    mit abschließender Durchlassbereichs-Nachpolierung.
+/// Procedure:
+/// 1. Group complex-conjugate pairs and real roots (with [`SosPairing::Minimal`], first cancel
+///    pole/zero pairs at the origin $z = 0$).
+/// 2. Sort complex and real poles jointly by proximity to the unit circle.
+/// 3. Greedily assign the nearest zero pair to each pole section while preserving parity.
+/// 4. Apply cumulative $L_\infty$ node scaling over a log-densified test grid, followed by a
+///    final pass-band polish.
+///
+/// # Arguments
+/// * `zpk` - Digital ZPK system with at most as many zeros as poles.
+/// * `pairing` - Pairing and ordering strategy.
+///
+/// # Returns
+/// The biquad cascade. A system without poles yields a single pure-gain section.
+///
+/// # Errors
+/// * [`crate::FilterError::ImproperTransferFunction`] if there are more zeros than poles.
+/// * Errors of the root grouping (e.g. non-conjugate-symmetric roots) or of biquad construction.
+///
+/// # Examples
+/// ```
+/// use filter_design::{design_digital_zpk, zpk2sos_with_pairing, FilterBand, FilterFamily, SosPairing};
+///
+/// let fs = 48_000.0;
+/// let zpk = design_digital_zpk(
+///     FilterFamily::Chebyshev1 { ripple_db: 1.0 }, 4,
+///     FilterBand::Highpass { cutoff_hz: 500.0 }, fs)?;
+/// for pairing in [SosPairing::Nearest, SosPairing::KeepOdd, SosPairing::Minimal] {
+///     let sos = zpk2sos_with_pairing(&zpk, pairing)?;
+///     assert_eq!(sos.len(), 2);
+///     let omega = 1.0;
+///     let h = sos.iter().map(|s| s.freq_response(omega)).product::<num_complex::Complex64>();
+///     assert!((h - zpk.freq_response(omega)).norm() < 1e-9);
+/// }
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn zpk2sos_with_pairing(zpk: &DigitalZpk, pairing: SosPairing) -> FilterResult<Vec<Biquad>> {
     if zpk.zeros().len() > zpk.poles().len() {
         return Err(FilterError::ImproperTransferFunction {
@@ -142,8 +199,8 @@ pub fn zpk2sos_with_pairing(zpk: &DigitalZpk, pairing: SosPairing) -> FilterResu
         real_zeros.push(RealZeroToken::Infinity);
     }
 
-    // Gemeinsamer Pol-Pool, aufsteigend nach Betrag sortiert; `.pop()` liefert den
-    // Einheitskreis-nächsten (kritischsten) Pol zuerst. Nach `.reverse()` steht er zuletzt.
+    // Joint pole pool sorted ascending by magnitude; `.pop()` yields the
+    // pole closest to the unit circle (most critical) first. After `.reverse()` it comes last.
     let mut poles: Vec<PoleItem> = Vec::with_capacity(complex_poles.len() + real_poles.len());
     poles.extend(complex_poles.into_iter().map(PoleItem::Complex));
     poles.extend(real_poles.into_iter().map(PoleItem::Real));
@@ -283,14 +340,14 @@ fn take_nearest_real_token(
     Some(tokens.swap_remove(best_idx))
 }
 
-/// Erzeugt ein logarithmisch um DC und Nyquist verdichtetes Frequenzraster inklusive
-/// Umgebung aller Pol- und Nullstellenwinkel für robuste $L_\infty$-Skalierung.
+/// Builds a frequency grid logarithmically refined near DC and Nyquist, including
+/// neighborhoods of all pole and zero angles, for robust $L_\infty$ scaling.
 fn build_scaling_omegas(zpk: &DigitalZpk) -> Vec<f64> {
     let mut omegas = Vec::with_capacity(260 + 3 * (zpk.poles().len() + zpk.zeros().len()));
     omegas.push(0.0);
     omegas.push(PI);
 
-    // 96 logarithmische Stützstellen in [1e-7 * pi, 0.5 * pi] und Spiegelung nahe Nyquist.
+    // 96 logarithmic grid points in [1e-7 * pi, 0.5 * pi] and their mirror near Nyquist.
     let base = 1e-7 * PI;
     let ratio = 0.5e7_f64;
     for j in 0..96 {
@@ -311,8 +368,8 @@ fn build_scaling_omegas(zpk: &DigitalZpk) -> Vec<f64> {
     omegas
 }
 
-/// Führt kumulative $L_\infty$-Knotenskalierung über alle Zwischenknoten der Kaskade durch
-/// und poliert die letzte Sektion am Maximum des ZPK-Betragsgangs nach.
+/// Performs cumulative $L_\infty$ node scaling across all intermediate cascade nodes
+/// and polishes the last section at the peak of the ZPK magnitude response.
 fn distribute_and_polish_gain(zpk: &DigitalZpk, sections: &mut [Biquad]) {
     let k_len = sections.len();
     if k_len == 1 {
@@ -377,7 +434,7 @@ fn distribute_and_polish_gain(zpk: &DigitalZpk, sections: &mut [Biquad]) {
     if ok && (-700.0..=700.0).contains(&ln_last) {
         sections[k_len - 1].scale_b(sign * ln_last.exp());
     } else {
-        // Fallback: kumulative Zwischenskalierung zurücknehmen und logarithmisch gleichverteilen.
+        // Fallback: undo cumulative intermediate scaling and distribute logarithmically evenly.
         for (sec, &s_m) in sections.iter_mut().zip(&applied_scales) {
             sec.scale_b(1.0 / s_m);
         }
@@ -388,7 +445,7 @@ fn distribute_and_polish_gain(zpk: &DigitalZpk, sections: &mut [Biquad]) {
         sections[0].scale_b(sign);
     }
 
-    // Feinkorrektur der letzten Sektion am Maximum des ZPK-Betragsgangs.
+    // Fine adjustment of the last section at the peak of the ZPK magnitude response.
     let target_h = zpk.freq_response(w_best);
     let actual_h = sections.iter().fold(Complex64::new(1.0, 0.0), |acc, s| {
         acc * s.freq_response(w_best)
@@ -424,7 +481,7 @@ mod tests {
         assert_eq!(s_near.len(), 3);
         assert_eq!(s_keep.len(), 3);
 
-        // Minimal kürzt exakte Pol-Nullstellen-Paare im Ursprung z = 0.
+        // Minimal cancels exact pole/zero pairs at the origin z = 0.
         let zpk_cancel = DigitalZpk::new(
             vec![Complex64::new(0.0, 0.0), Complex64::new(-1.0, 0.0)],
             vec![Complex64::new(0.0, 0.0), Complex64::new(0.5, 0.0)],
@@ -459,7 +516,7 @@ mod tests {
         let sos = zpk2sos_with_pairing(&zpk, SosPairing::Nearest).unwrap();
         assert_eq!(sos.len(), 3);
 
-        // Betragsgang muss auf DC..20 Hz exakt mit ZPK übereinstimmen.
+        // Magnitude response must match ZPK accurately over DC..20 Hz.
         for f in [0.0, 5.0, 15.0, 20.0, 60.0, 1_000.0] {
             let db_ref = zpk.magnitude_db_hz(f, fs).unwrap();
             let db_sos = sos

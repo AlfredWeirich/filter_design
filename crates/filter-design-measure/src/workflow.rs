@@ -1,5 +1,17 @@
-//! Durchgängige Integrations-Workflows von der Messung direkt in `filter_design_lsp`
+//! End-to-end integration workflows from measurement directly into `filter_design_lsp`
 //! (`.frd` → `DriverAcoustics`, `.zma` → `ImpedanceMeasurement` / `fit_driver_zma`).
+//!
+//! ```
+//! use filter_design_measure::{GateConfig, ImpulseResponse, ir_to_driver_acoustics};
+//!
+//! let mut samples = vec![0.0; 2048];
+//! samples[64] = 1.0;
+//! let ir = ImpulseResponse { samples, sample_rate_hz: 48_000.0, onset_samples: 64 };
+//! let gate = GateConfig::quasi_anechoic(48_000.0, 0.008);
+//! let (frd, _acoustics) = ir_to_driver_acoustics(&ir, gate, 100.0, 10_000.0, None, None, false)?;
+//! assert!(frd.spl_db_at_hz(1000.0).abs() < 0.1);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 use filter_design_lsp::{DriverAcoustics, FrdCurve, ImpedanceMeasurement, ZmaCurve};
 
@@ -10,9 +22,41 @@ use crate::analysis::{
 use crate::calibration::MicCalibration;
 use crate::error::MeasureResult;
 
-/// Wandelt eine gemessene Impulsantwort per Gating, optionaler Mikrofon-Kalibrierung,
-/// optionaler Bruchteil-Oktav-Glättung und optionaler Minimalphase direkt in ein
-/// [`FrdCurve`] + [`DriverAcoustics`]-Paar für `filter_design_lsp` um.
+/// Converts a measured impulse response into an [`FrdCurve`] + [`DriverAcoustics`] pair for
+/// `filter_design_lsp` via gating, optional microphone calibration, optional fractional-octave
+/// smoothing and optional minimum phase.
+///
+/// # Arguments
+/// * `ir` – measured impulse response.
+/// * `gate` – time-gate configuration (see [`GateConfig::quasi_anechoic`]).
+/// * `f_min_hz`, `f_max_hz` – exported frequency range in Hz.
+/// * `mic_cal` – optional microphone calibration to compensate.
+/// * `smooth_octave_fraction` – optional `N` of `1/N`-octave smoothing.
+/// * `use_minimum_phase` – replace the phase by the minimum-phase reconstruction.
+///
+/// # Returns
+/// The processed frequency response and the matching measured-FRD driver acoustics.
+///
+/// # Errors
+/// Errors from [`ir_to_frd`], the calibration compensation or the smoothing.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{
+///     GateConfig, ImpulseResponse, MicCalibration, ir_to_driver_acoustics,
+/// };
+///
+/// let mut samples = vec![0.0; 2048];
+/// samples[64] = 1.0;
+/// let ir = ImpulseResponse { samples, sample_rate_hz: 48_000.0, onset_samples: 64 };
+/// let gate = GateConfig::quasi_anechoic(48_000.0, 0.008);
+/// // A microphone that reads 2 dB too high is compensated by -2 dB.
+/// let cal = MicCalibration::parse_str("20 2.0\n20000 2.0\n")?;
+/// let (frd, _ac) =
+///     ir_to_driver_acoustics(&ir, gate, 100.0, 10_000.0, Some(&cal), Some(6.0), false)?;
+/// assert!((frd.spl_db_at_hz(1000.0) + 2.0).abs() < 0.1);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[allow(clippy::too_many_arguments)]
 pub fn ir_to_driver_acoustics(
     ir: &ImpulseResponse,
@@ -34,8 +78,38 @@ pub fn ir_to_driver_acoustics(
     Ok((frd, acoustics))
 }
 
-/// Berechnet aus zwei synchronen Shunt-Kanälen eine `.zma`-Impedanzkurve sowie die
-/// zugehörigen [`ImpedanceMeasurement`]-Einträge für `filter_design_lsp`.
+/// Computes an `.zma` impedance curve from two synchronous shunt channels together with the
+/// matching [`ImpedanceMeasurement`] entries for `filter_design_lsp`.
+///
+/// # Arguments
+/// See [`estimate_impedance_zma`]; the parameters are identical.
+///
+/// # Returns
+/// The impedance curve and its complex per-frequency measurements.
+///
+/// # Errors
+/// Errors from [`estimate_impedance_zma`].
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{
+///     ImpedanceRigConfig, ImpedanceWiring, NoiseConfig, WelchConfig,
+///     generate_white_noise, shunt_channels_to_measurements,
+/// };
+///
+/// let v = generate_white_noise(NoiseConfig::new(48_000.0, 32_768, 33))?;
+/// let i_r: Vec<f64> = v.iter().map(|x| x * 0.5 / 4.0).collect(); // 4 Ohm load
+/// let rig = ImpedanceRigConfig {
+///     wiring: ImpedanceWiring::VoltageAndShuntCurrent { r_shunt_ohm: 0.5 },
+///     lead_resistance_ohm: 0.0,
+///     channel2_gain_trim: 1.0,
+/// };
+/// let welch = WelchConfig { auto_align_delay: false, ..Default::default() };
+/// let (zma, meas) = shunt_channels_to_measurements(&v, &i_r, 48_000.0, rig, welch, 100.0, 10_000.0)?;
+/// assert_eq!(zma.len(), meas.len());
+/// assert!((meas[meas.len() / 2].z.re - 4.0).abs() < 0.05);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn shunt_channels_to_measurements(
     ch1_voltage: &[f64],
     ch2_sense: &[f64],
@@ -58,8 +132,66 @@ pub fn shunt_channels_to_measurements(
     Ok((zma, meas))
 }
 
-/// Durchgängiger Workflow: Zweikanal-Impedanzmessung → `.zma` → Treiber-Parameterfit
-/// (benötigt das Feature `fitting`).
+/// End-to-end workflow: two-channel impedance measurement → `.zma` → driver parameter fit
+/// (requires the `fitting` feature).
+///
+/// # Arguments
+/// * `ch1_voltage`, `ch2_sense`, `sample_rate_hz`, `rig`, `welch`, `f_min_hz`, `f_max_hz` –
+///   as in [`estimate_impedance_zma`].
+/// * `kind` – high-frequency impedance model to fit.
+/// * `fit_config` – optimiser settings.
+///
+/// # Returns
+/// The measured impedance curve and the extended driver fit result.
+///
+/// # Errors
+/// Errors from the impedance estimation or from the fit.
+///
+/// # Examples
+/// ```
+/// use core::f64::consts::TAU;
+/// use filter_design::math::fft::fft_in_place;
+/// use filter_design_lsp::{
+///     DriverFitConfig, DriverHfFitKind, DriverResonance, SpeakerDriverLoad,
+/// };
+/// use filter_design_measure::{
+///     ImpedanceRigConfig, ImpedanceWiring, NoiseConfig, WelchConfig,
+///     fit_measured_driver_impedance, generate_white_noise,
+/// };
+/// use num_complex::Complex64;
+///
+/// let (fs, n, r_sense) = (48_000.0, 65_536, 10.0);
+/// let res = DriverResonance::from_thiele_small(6.2, 65.0, 3.8, 0.45)?;
+/// let driver = SpeakerDriverLoad::new(6.2, 0.45e-3, Some(res))?.with_eddy_lr2(0.95e-3, 14.0)?;
+///
+/// // Simulate V_dut = V_amp * Z / (Z + R_sense) in the frequency domain.
+/// let v_amp = generate_white_noise(NoiseConfig::new(fs, n, 777))?;
+/// let mut spec: Vec<Complex64> = v_amp.iter().map(|&v| Complex64::new(v, 0.0)).collect();
+/// fft_in_place(&mut spec, false);
+/// for (k, bin) in spec.iter_mut().enumerate() {
+///     let ks = if k <= n / 2 { k } else { n - k };
+///     let z = driver.impedance(TAU * (ks as f64) * fs / (n as f64));
+///     let h = z / (z + Complex64::new(r_sense, 0.0));
+///     *bin *= if k <= n / 2 { h } else { h.conj() };
+/// }
+/// fft_in_place(&mut spec, true);
+/// let v_dut: Vec<f64> = spec.iter().map(|c| c.re).collect();
+///
+/// let rig = ImpedanceRigConfig {
+///     wiring: ImpedanceWiring::AmplifierAndLoadNode { r_sense_ohm: r_sense },
+///     lead_resistance_ohm: 0.0,
+///     channel2_gain_trim: 1.0,
+/// };
+/// let welch = WelchConfig { auto_align_delay: false, ..Default::default() };
+/// let (zma, fit) = fit_measured_driver_impedance(
+///     &v_amp, &v_dut, fs, rig, welch, 25.0, 18_000.0,
+///     DriverHfFitKind::EddyLr2,
+///     DriverFitConfig { rel_sigma: 0.02, patience: 300 },
+/// )?;
+/// assert!(zma.len() > 100);
+/// assert!((fit.driver.re_ohm - 6.2).abs() < 0.5);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[cfg(feature = "fitting")]
 #[allow(clippy::too_many_arguments)]
 pub fn fit_measured_driver_impedance(
@@ -111,7 +243,7 @@ mod tests {
             .unwrap();
         let r_sense = 10.0;
 
-        // Simuliertes Zweikanal-Rauschsignal über Spannungsteiler R_sense + Z_driver(f).
+        // Simulated two-channel noise signal across voltage divider R_sense + Z_driver(f).
         let v_amp = generate_white_noise(NoiseConfig::new(fs, n, 777)).unwrap();
         let mut spec: Vec<Complex64> = v_amp.iter().map(|&v| Complex64::new(v, 0.0)).collect();
         fft_in_place(&mut spec, false);
@@ -161,7 +293,7 @@ mod tests {
             fit.resonance_frequency_hz()
         );
 
-        // Akustische Integration in eine 2-Wege-Weiche.
+        // Acoustic integration into a 2-way crossover.
         let ir = ImpulseResponse {
             samples: {
                 let mut v = vec![0.0; 1024];

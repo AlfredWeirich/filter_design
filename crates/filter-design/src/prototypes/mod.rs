@@ -1,7 +1,7 @@
-//! Normierte analoge Tiefpass-Prototypen ($\Omega_c = 1\,\text{rad/s}$).
+//! Normalised analogue lowpass prototypes ($\Omega_c = 1\,\text{rad/s}$).
 //!
-//! Sämtliche Prototypen liefern eine stabile [`AnalogZpk`]-Übertragungsfunktion
-//! mit sämtlichen Polstellen in der linken $s$-Halbebene ($\operatorname{Re}(p_k) < 0$).
+//! All prototypes yield a stable [`AnalogZpk`] transfer function
+//! with all poles in the left half of the $s$-plane ($\operatorname{Re}(p_k) < 0$).
 
 pub mod bessel;
 pub mod butterworth;
@@ -20,58 +20,94 @@ pub use linkwitz_riley::{MAX_LINKWITZ_RILEY_ORDER, linkwitz_riley_ap};
 use crate::error::FilterResult;
 use crate::zpk::AnalogZpk;
 
-/// Frequenz-Normierungskonvention für Bessel-Thomson-Prototypen.
+/// Frequency normalisation convention for Bessel-Thomson prototypes.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::BesselNorm;
+///
+/// // The -3 dB normalisation is the default.
+/// assert_eq!(BesselNorm::default(), BesselNorm::Cutoff3dB);
+/// assert_ne!(BesselNorm::GroupDelay, BesselNorm::Phase);
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BesselNorm {
-    /// Normiert auf $|H(j\cdot 1)| = 1/\sqrt{2}$ ($-3{,}01\,\text{dB}$ bei $\Omega = 1\,\text{rad/s}$).
+    /// Normalised to $|H(j\cdot 1)| = 1/\sqrt{2}$ ($-3.01\,\text{dB}$ at $\Omega = 1\,\text{rad/s}$).
     ///
-    /// Analog zu `scipy.signal.bessel(..., norm='mag')`, ideal für fairen
-    /// Familienvergleich und Frequenzweichen.
+    /// Equivalent to `scipy.signal.bessel(..., norm='mag')`; ideal for a fair
+    /// comparison between families and for crossovers.
     #[default]
     Cutoff3dB,
-    /// Klassische Thomson-Normierung auf Gruppenlaufzeit $\tau_g(0) = 1\,\text{s}$ bei DC (`norm='delay'`).
+    /// Classical Thomson normalisation to a group delay $\tau_g(0) = 1\,\text{s}$ at DC (`norm='delay'`).
     GroupDelay,
-    /// Asymptotische Polskalierung durch $\theta_N(0)^{1/N}$ (Standard in `scipy.signal.besselap`, `norm='phase'`).
+    /// Asymptotic pole scaling by $\theta_N(0)^{1/N}$ (default in `scipy.signal.besselap`, `norm='phase'`).
     Phase,
 }
 
-/// Unterstützte analoge Filterfamilien.
+/// Supported analogue filter families.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{FilterFamily, prototype_zpk};
+///
+/// let family = FilterFamily::Chebyshev1 { ripple_db: 1.0 };
+/// let zpk = prototype_zpk(family, 4)?;
+/// assert_eq!(zpk.poles().len(), 4);
+/// assert!((zpk.magnitude_db_omega(1.0) + 1.0).abs() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum FilterFamily {
-    /// Maximal flacher Betragsfrequenzgang im Durchlassbereich ($-3{,}01\,\text{dB}$ bei $\Omega = 1$).
+    /// Maximally flat magnitude response in the passband ($-3.01\,\text{dB}$ at $\Omega = 1$).
     Butterworth,
-    /// Equiripple-Welligkeit `ripple_db` im Durchlassbereich ($-R_p\,\text{dB}$ bei $\Omega = 1$).
+    /// Equiripple `ripple_db` in the passband ($-R_p\,\text{dB}$ at $\Omega = 1$).
     Chebyshev1 {
-        /// Maximal erlaubte Welligkeit im Durchlassbereich in $\text{dB}$ ($> 0$).
+        /// Maximum permitted passband ripple in $\text{dB}$ ($> 0$).
         ripple_db: f64,
     },
-    /// Monoton im Durchlassbereich, Equiripple im Sperrbereich ($-R_s\,\text{dB}$ bei $\Omega = 1$).
+    /// Monotonic in the passband, equiripple in the stopband ($-R_s\,\text{dB}$ at $\Omega = 1$).
     Chebyshev2 {
-        /// Minimale Sperrdämpfung in $\text{dB}$ ($> 0$).
+        /// Minimum stopband attenuation in $\text{dB}$ ($> 0$).
         stopband_atten_db: f64,
     },
-    /// Cauer-/Elliptisches Filter mit Equiripple in Durchlass- und Sperrbereich ($\Omega_p = 1$).
+    /// Cauer / elliptic filter with equiripple in both passband and stopband ($\Omega_p = 1$).
     Elliptic {
-        /// Maximal erlaubte Welligkeit im Durchlassbereich in $\text{dB}$ ($> 0$).
+        /// Maximum permitted passband ripple in $\text{dB}$ ($> 0$).
         ripple_db: f64,
-        /// Minimale Sperrdämpfung in $\text{dB}$ ($> R_p$).
+        /// Minimum stopband attenuation in $\text{dB}$ ($> R_p$).
         stopband_atten_db: f64,
     },
-    /// Bessel-Thomson-Filter mit maximal flacher Gruppenlaufzeit bei DC.
+    /// Bessel-Thomson filter with maximally flat group delay at DC.
     Bessel {
-        /// Gewählte Normierungskonvention.
+        /// Selected normalisation convention.
         norm: BesselNorm,
     },
-    /// Linkwitz-Riley-Frequenzweichenprototyp (nur gerade Ordnungen; $-6{,}02\,\text{dB}$ bei $\Omega = 1$).
+    /// Linkwitz-Riley crossover prototype (even orders only; $-6.02\,\text{dB}$ at $\Omega = 1$).
     LinkwitzRiley,
 }
 
-/// Erzeugt den normierten analogen Tiefpass-Prototyp für eine beliebige [`FilterFamily`]
-/// und Ordnung `order`.
+/// Creates the normalised analogue lowpass prototype for any [`FilterFamily`]
+/// and order `order`.
+///
+/// # Examples
+///
+/// ```
+/// use filter_design::{FilterFamily, prototype_zpk};
+///
+/// let bw = prototype_zpk(FilterFamily::Butterworth, 3)?;
+/// assert_eq!(bw.poles().len(), 3);
+/// let c1 = prototype_zpk(FilterFamily::Chebyshev1 { ripple_db: 0.5 }, 3)?;
+/// assert!((c1.magnitude_db_omega(1.0) + 0.5).abs() < 1e-9);
+/// let lr = prototype_zpk(FilterFamily::LinkwitzRiley, 4)?;
+/// assert!((lr.magnitude_omega(1.0) - 0.5).abs() < 1e-12);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn prototype_zpk(family: FilterFamily, order: usize) -> FilterResult<AnalogZpk> {
     match family {
         FilterFamily::Butterworth => buttap(order),

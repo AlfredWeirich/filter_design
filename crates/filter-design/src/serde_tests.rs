@@ -1,4 +1,4 @@
-//! Selbstenthaltene In-Memory-Serde-Roundtrip- und Invarianten-Tests (ohne `serde_json`).
+//! Self-contained in-memory serde round-trip and invariant tests (without `serde_json`).
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -13,7 +13,7 @@ use crate::order::{BandEdgesSpec, FilterMaskSpec};
 use crate::tf::{AnalogTf, DigitalTf};
 use crate::zpk::{AnalogZpk, DigitalZpk};
 
-/// Minimales In-Memory-Werteformat für Serde-Tests in `no_std` + `alloc`.
+/// Minimal in-memory value format for serde tests in `no_std` + `alloc`.
 #[derive(Debug, Clone, PartialEq)]
 enum Val {
     Bool(bool),
@@ -330,7 +330,7 @@ fn serde_roundtrips_preserve_values_and_reject_invalid_invariants() {
     };
     assert_eq!(roundtrip(&mask), mask);
 
-    // Ungültige Invarianten müssen beim Deserialisieren abgelehnt werden.
+    // Invalid invariants must be rejected during deserialization.
     let bad_bq = Val::Map(alloc::vec![
         (Val::Str("b".to_string()), Val::Seq(alloc::vec![Val::F64(1.0), Val::F64(0.0), Val::F64(0.0)])),
         (Val::Str("a".to_string()), Val::Seq(alloc::vec![Val::F64(0.0), Val::F64(0.0), Val::F64(0.0)])),

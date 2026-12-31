@@ -1,26 +1,54 @@
-//! Pegelüberwachung (Clipping-Erkennung), Duplex-Audio-Abstraktion, Loopback-Latenzkalibrierung
-//! und optionales `cpal`-Hardware-Backend (Feature `audio`).
+//! Level monitoring (clipping detection), duplex audio abstraction, loopback latency calibration
+//! and the optional `cpal` hardware backend (feature `audio`).
+//!
+//! ```
+//! use filter_design_measure::monitor_levels;
+//!
+//! let m = monitor_levels(&[0.5, -0.5], -0.1);
+//! assert!(!m.clipped);
+//! ```
 
 use crate::analysis::estimate_delay_samples;
 use crate::error::{MeasureError, MeasureResult};
 use crate::stimulus::{LogSweepConfig, amplitude_to_dbfs, generate_log_sweep};
 
-/// Pegel-Kennwerte eines aufgezeichneten Kanals.
+/// Level metrics of a recorded channel.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LevelMetrics {
-    /// Spitzenamplitude (`>= 0.0`).
+    /// Peak amplitude (`>= 0.0`).
     pub peak_linear: f64,
-    /// Spitzenpegel in $\text{dBFS}$.
+    /// Peak level in $\text{dBFS}$.
     pub peak_dbfs: f64,
-    /// Effektivwert (RMS) linear.
+    /// Linear root-mean-square (RMS) value.
     pub rms_linear: f64,
-    /// Effektivwert in $\text{dBFS}$.
+    /// RMS value in $\text{dBFS}$.
     pub rms_dbfs: f64,
-    /// `true`, falls mindestens ein Sample die Clipping-Schwelle überschritten hat.
+    /// `true` if at least one sample reached the clipping threshold.
     pub clipped: bool,
 }
 
-/// Berechnet Spitzen-/RMS-Pegel und erkennt Übersteuerungen gegenüber `clip_threshold_dbfs`.
+/// Computes peak / RMS levels and detects overload against `clip_threshold_dbfs`.
+///
+/// # Arguments
+/// * `samples` – recorded samples (full scale = `1.0`).
+/// * `clip_threshold_dbfs` – peak level at or above which the signal counts as clipped.
+///
+/// # Returns
+/// [`LevelMetrics`]; for empty input all levels are `-inf` and `clipped` is `false`.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::monitor_levels;
+///
+/// let m = monitor_levels(&[1.0, -1.0, 1.0, -1.0], -0.1);
+/// assert!(m.clipped);
+/// assert!((m.peak_dbfs).abs() < 1e-12);
+/// assert!((m.rms_linear - 1.0).abs() < 1e-12);
+///
+/// let quiet = monitor_levels(&[0.1, -0.1], -0.1);
+/// assert!(!quiet.clipped);
+/// assert!((quiet.peak_dbfs + 20.0).abs() < 1e-9);
+/// ```
 pub fn monitor_levels(samples: &[f64], clip_threshold_dbfs: f64) -> LevelMetrics {
     if samples.is_empty() {
         return LevelMetrics {
@@ -52,7 +80,24 @@ pub fn monitor_levels(samples: &[f64], clip_threshold_dbfs: f64) -> LevelMetrics
     }
 }
 
-/// Prüft sämtliche Aufnahmekanäle auf Übersteuerung und liefert bei Bedarf [`MeasureError::ClippingDetected`].
+/// Checks all recorded channels for overload and returns [`MeasureError::ClippingDetected`]
+/// if any channel reaches `threshold_dbfs`.
+///
+/// # Arguments
+/// * `channels` – recorded channels (`channels[ch][sample]`).
+/// * `threshold_dbfs` – clipping threshold in dBFS.
+///
+/// # Errors
+/// [`MeasureError::ClippingDetected`] with the offending peak level.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{MeasureError, ensure_no_clipping};
+///
+/// assert!(ensure_no_clipping(&[vec![0.1, -0.2]], -0.1).is_ok());
+/// let err = ensure_no_clipping(&[vec![0.1], vec![1.0]], -0.1).unwrap_err();
+/// assert!(matches!(err, MeasureError::ClippingDetected { .. }));
+/// ```
 pub fn ensure_no_clipping(channels: &[Vec<f64>], threshold_dbfs: f64) -> MeasureResult<()> {
     for ch in channels {
         let m = monitor_levels(ch, threshold_dbfs);
@@ -66,16 +111,16 @@ pub fn ensure_no_clipping(channels: &[Vec<f64>], threshold_dbfs: f64) -> Measure
     Ok(())
 }
 
-/// Konfiguration einer gleichzeitigen Wiedergabe- und Aufnahmemessung.
+/// Configuration of a simultaneous playback and recording measurement.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DuplexCaptureConfig {
-    /// Ziel-Abtastrate in $\text{Hz}$.
+    /// Target sample rate in $\text{Hz}$.
     pub sample_rate_hz: u32,
-    /// Anzahl aufzuzeichnender Eingangskanäle (`>= 1`).
+    /// Number of input channels to record (`>= 1`).
     pub input_channels: usize,
-    /// Zusätzliche Aufnahmezeit nach Stimulus-Ende in Samples (für Nachhall/Latenz).
+    /// Additional recording time after the end of the stimulus in samples (for decay / latency).
     pub extra_tail_samples: usize,
-    /// Clipping-Warnschwelle in $\text{dBFS}$ (z. B. `-0.1`).
+    /// Clipping warning threshold in $\text{dBFS}$ (e.g. `-0.1`).
     pub clip_threshold_dbfs: f64,
 }
 
@@ -90,20 +135,42 @@ impl Default for DuplexCaptureConfig {
     }
 }
 
-/// Ergebnis einer Duplex-Audio-Messung.
+/// Result of a duplex audio measurement.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DuplexCaptureResult {
-    /// Effektive Abtastrate in $\text{Hz}$.
+    /// Effective sample rate in $\text{Hz}$.
     pub sample_rate_hz: u32,
-    /// Aufgezeichnete Kanäle (`recorded[ch][sample]`).
+    /// Recorded channels (`recorded[ch][sample]`).
     pub recorded: Vec<Vec<f64>>,
-    /// Pegel-Metriken je Kanal.
+    /// Level metrics per channel.
     pub levels: Vec<LevelMetrics>,
 }
 
-/// Abstrakte Schnittstelle für gleichzeitiges Abspielen und Aufnehmen (real via `cpal` oder simuliert).
+/// Abstract interface for simultaneous playback and recording (real via `cpal` or simulated).
 pub trait DuplexAudioBackend {
-    /// Spielt `stimulus` (Mono) ab und zeichnet gleichzeitig `config.input_channels` Kanäle auf.
+    /// Plays `stimulus` (mono) and simultaneously records `config.input_channels` channels.
+    ///
+    /// # Arguments
+    /// * `stimulus` – mono playback samples.
+    /// * `config` – sample rate, channel count, tail length and clipping threshold.
+    ///
+    /// # Errors
+    /// [`MeasureError::InvalidParameter`] for an invalid configuration, or
+    /// [`MeasureError::AudioDeviceError`] for device / stream failures.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::{
+    ///     DuplexAudioBackend, DuplexCaptureConfig, SimulatedLoopbackBackend,
+    /// };
+    ///
+    /// let mut backend = SimulatedLoopbackBackend::new(2, 0.5, 0.0, 1);
+    /// let cfg = DuplexCaptureConfig { extra_tail_samples: 4, ..Default::default() };
+    /// let cap = backend.play_and_record(&[1.0, 0.0, 0.0], cfg)?;
+    /// assert_eq!(cap.recorded[0].len(), 7);
+    /// assert_eq!(cap.recorded[0][2], 0.5);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     fn play_and_record(
         &mut self,
         stimulus: &[f64],
@@ -111,20 +178,41 @@ pub trait DuplexAudioBackend {
     ) -> MeasureResult<DuplexCaptureResult>;
 }
 
-/// Ergebnis der Loopback-Latenzkalibrierung.
+/// Result of the loopback latency calibration.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LoopbackCalibration {
-    /// Gemessene ganzzahlige Roundtrip-Latenz in Samples.
+    /// Measured integer round-trip latency in samples.
     pub latency_samples: usize,
-    /// Parabolisch verfeinerte Subsample-Latenz in Samples.
+    /// Parabolically refined sub-sample latency in samples.
     pub subsample_latency_samples: f64,
-    /// Roundtrip-Latenz in Sekunden.
+    /// Round-trip latency in seconds.
     pub latency_seconds: f64,
-    /// Normierte Korrelation des Kalibrierimpulses.
+    /// Normalised correlation of the calibration impulse.
     pub peak_correlation: f64,
 }
 
-/// Bestimmt die Roundtrip-Latenz einer Soundkarte per kurzem Log-Sweep-Loopback auf Sample genau.
+/// Determines the round-trip latency of an audio interface with sample accuracy using a short
+/// log-sweep loopback.
+///
+/// # Arguments
+/// * `backend` – duplex backend (real hardware or [`SimulatedLoopbackBackend`]).
+/// * `sample_rate_hz` – sample rate in Hz.
+/// * `level_dbfs` – sweep level in dBFS (`<= 0`).
+///
+/// # Errors
+/// Backend errors, [`MeasureError::ClippingDetected`] if the loopback clips, or errors from
+/// sweep generation / delay estimation.
+///
+/// # Examples
+/// ```
+/// use filter_design_measure::{SimulatedLoopbackBackend, calibrate_loopback_latency};
+///
+/// let mut backend = SimulatedLoopbackBackend::new(128, 0.7, 0.0, 5);
+/// let cal = calibrate_loopback_latency(&mut backend, 48_000, -12.0)?;
+/// assert_eq!(cal.latency_samples, 128);
+/// assert!((cal.latency_seconds - 128.0 / 48_000.0).abs() < 1e-9);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn calibrate_loopback_latency<B: DuplexAudioBackend>(
     backend: &mut B,
     sample_rate_hz: u32,
@@ -159,20 +247,35 @@ pub fn calibrate_loopback_latency<B: DuplexAudioBackend>(
     })
 }
 
-/// Deterministisches Offline-Loopback-Backend für Tests und Simulationen ohne Audio-Hardware.
+/// Deterministic offline loopback backend for tests and simulations without audio hardware.
 #[derive(Debug, Clone)]
 pub struct SimulatedLoopbackBackend {
-    /// Konfigurierte Roundtrip-Verzögerung in Samples.
+    /// Configured round-trip delay in samples.
     pub delay_samples: usize,
-    /// Lineare Kanalverstärkung.
+    /// Linear channel gain.
     pub gain: f64,
-    /// Optionale additive Rauschamplitude (linear).
+    /// Optional additive noise amplitude (linear).
     pub noise_amp: f64,
     seed: u64,
 }
 
 impl SimulatedLoopbackBackend {
-    /// Erzeugt ein deterministisches Loopback-Backend.
+    /// Creates a deterministic loopback backend.
+    ///
+    /// # Arguments
+    /// * `delay_samples` – round-trip delay in samples.
+    /// * `gain` – linear gain applied to the stimulus.
+    /// * `noise_amp` – amplitude of additive uniform noise (`0.0` = noiseless).
+    /// * `seed` – seed of the noise generator.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design_measure::SimulatedLoopbackBackend;
+    ///
+    /// let b = SimulatedLoopbackBackend::new(10, 0.5, 0.0, 42);
+    /// assert_eq!(b.delay_samples, 10);
+    /// assert_eq!(b.gain, 0.5);
+    /// ```
     pub fn new(delay_samples: usize, gain: f64, noise_amp: f64, seed: u64) -> Self {
         Self {
             delay_samples,
@@ -231,7 +334,7 @@ impl DuplexAudioBackend for SimulatedLoopbackBackend {
 }
 
 // ============================================================================
-// Optionales cpal-Hardware-Backend (Feature `audio`)
+// Optional cpal hardware backend (feature `audio`)
 // ============================================================================
 
 #[cfg(feature = "audio")]
@@ -244,18 +347,32 @@ mod cpal_backend {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{Device, SampleFormat, SampleRate, StreamConfig};
 
-    /// Beschreibung eines verfügbaren System-Audiogeräts.
+    /// Description of an available system audio device.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct AudioDeviceInfo {
-        /// Anzeigename des Geräts.
+        /// Display name of the device.
         pub name: String,
-        /// `true`, falls Eingabekanäle vorhanden sind.
+        /// `true` if input channels are available.
         pub supports_input: bool,
-        /// `true`, falls Ausgabekanäle vorhanden sind.
+        /// `true` if output channels are available.
         pub supports_output: bool,
     }
 
-    /// Listet sämtliche verfügbaren Audio-Ein- und -Ausgabegeräte des Systems auf.
+    /// Lists all available audio input and output devices of the system.
+    ///
+    /// # Errors
+    /// [`MeasureError::AudioDeviceError`] if the host cannot enumerate devices.
+    ///
+    /// # Examples
+    /// Requires audio hardware access, therefore only compiled, not run:
+    /// ```no_run
+    /// use filter_design_measure::list_audio_devices;
+    ///
+    /// for dev in list_audio_devices()? {
+    ///     println!("{} (in: {}, out: {})", dev.name, dev.supports_input, dev.supports_output);
+    /// }
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
     pub fn list_audio_devices() -> MeasureResult<Vec<AudioDeviceInfo>> {
         let host = cpal::default_host();
         let devices = host
@@ -275,15 +392,28 @@ mod cpal_backend {
         Ok(out)
     }
 
-    /// Reales Duplex-Audio-Backend auf Basis von [`cpal`] mit vorab allokierten Puffern
-    /// (keine Heap-Allokationen im Echtzeit-Audio-Callback).
+    /// Real duplex audio backend based on [`cpal`] with pre-allocated buffers
+    /// (no heap allocations in the real-time audio callback).
     pub struct CpalDuplexBackend {
         input_device_name: Option<String>,
         output_device_name: Option<String>,
     }
 
     impl CpalDuplexBackend {
-        /// Nutzt die System-Standardgeräte für Ein- und Ausgabe.
+        /// Uses the system default devices for input and output.
+        ///
+        /// # Examples
+        /// Requires audio hardware, therefore only compiled, not run:
+        /// ```no_run
+        /// use filter_design_measure::{
+        ///     CpalDuplexBackend, DuplexAudioBackend, DuplexCaptureConfig,
+        /// };
+        ///
+        /// let mut backend = CpalDuplexBackend::default_devices();
+        /// let cap = backend.play_and_record(&[0.0; 480], DuplexCaptureConfig::default())?;
+        /// assert_eq!(cap.recorded.len(), 1);
+        /// # Ok::<(), Box<dyn std::error::Error>>(())
+        /// ```
         pub fn default_devices() -> Self {
             Self {
                 input_device_name: None,
@@ -291,7 +421,21 @@ mod cpal_backend {
             }
         }
 
-        /// Wählt benannte Ein- und Ausgabegeräte (`None` = System-Standard).
+        /// Selects named input and output devices (`None` = system default).
+        ///
+        /// # Arguments
+        /// * `input_device_name` – exact name of the input device, or `None`.
+        /// * `output_device_name` – exact name of the output device, or `None`.
+        ///
+        /// # Examples
+        /// ```no_run
+        /// use filter_design_measure::CpalDuplexBackend;
+        ///
+        /// let _backend = CpalDuplexBackend::with_device_names(
+        ///     Some("USB Audio Interface".to_owned()),
+        ///     None,
+        /// );
+        /// ```
         pub fn with_device_names(
             input_device_name: Option<String>,
             output_device_name: Option<String>,
@@ -386,7 +530,7 @@ mod cpal_backend {
             let in_done = Arc::new(AtomicBool::new(false));
             let err_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
-            // Vorab allokierter Aufnahmepuffer -> keine Heap-Allokation im Callback.
+            // Pre-allocated recording buffer -> no heap allocation in the callback.
             let rec_buf = Arc::new(Mutex::new(vec![vec![0.0_f64; total_frames]; rec_ch_count]));
 
             let rec_buf_cb = Arc::clone(&rec_buf);

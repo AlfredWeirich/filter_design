@@ -19,6 +19,21 @@
 //! - Interactive window: `cargo run -p filter_design --example 03_fir_windowed_sinc`
 //! - Open in browser:    `cargo run -p filter_design --example 03_fir_windowed_sinc -- --browser`
 //! - Save static HTML:   `cargo run -p filter_design --example 03_fir_windowed_sinc -- --save-html <path>`
+//!
+//! No extra Cargo features are required (the `cartesius` plotting crate is a dev-dependency).
+//!
+//! # Expected Console Output
+//! ```text
+//! === Automatic Kaiser FIR Mask Design (fs = 48000 Hz, gstop = 60 dB) ===
+//!   LP (1.5 / 3.0 kHz)   -> 119 taps, β = 5.65, delay = 59.0 samples (1.229 ms)
+//!   HP (16 / 18 kHz)     -> 91 taps, β = 5.82, delay = 45.0 samples (0.938 ms)
+//!   BP (5..10 kHz)       -> 121 taps, β = 5.82, delay = 60.0 samples (1.250 ms)
+//!   BS (12..14 kHz)      -> 119 taps, β = 5.65, delay = 59.0 samples (1.229 ms)
+//!
+//! Same LP mask comparison: FIR 119 taps (linear-phase) vs. Elliptic IIR order N = 5
+//! ```
+//! Afterwards the 2x2 dashboard opens (or `Saved HTML: <path>` / `Opened in browser: <path>`
+//! is printed when a flag is used).
 
 use core::f64::consts::TAU;
 use std::error::Error;
