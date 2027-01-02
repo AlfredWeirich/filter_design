@@ -12,8 +12,8 @@ use crate::error::{FilterError, FilterResult};
 use crate::prelude::*;
 use crate::prototypes::{FilterFamily, prototype_zpk};
 use crate::transform::{
-    FilterBand, allpass_1st_order_zpk, allpass_2nd_order_zpk, lp2bp_zpk, lp2bs_zpk, lp2hp_zpk,
-    lp2lp_zpk,
+    FilterBand, allpass_1st_order_zpk, allpass_2nd_order_zpk, map_quadratic_roots,
+    partition_nonzero_zeros,
 };
 use crate::zpk::{AnalogZpk, DigitalZpk};
 
@@ -169,43 +169,241 @@ fn bilinear_zpk_with_c(analog: &AnalogZpk, c: f64) -> FilterResult<DigitalZpk> {
 /// .is_err());
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
+/// Accumulates `ln |prod (-nz) / prod (-p)|` and the real sign into `(phase, ln_abs)` without
+/// intermediate scalar `f64` overflow or underflow.
+fn accumulate_neg_ratio_log(
+    non_zero_zeros: &[Complex64],
+    poles: &[Complex64],
+    phase: &mut Complex64,
+    ln_abs: &mut f64,
+) {
+    for &z in non_zero_zeros {
+        let f = -z;
+        let n = f.norm();
+        if n > 0.0 {
+            *ln_abs += n.ln();
+            *phase *= f / n;
+        } else {
+            *phase = Complex64::new(0.0, 0.0);
+            *ln_abs = f64::NEG_INFINITY;
+            return;
+        }
+    }
+    for &p in poles {
+        let f = -p;
+        let n = f.norm();
+        *ln_abs -= n.ln();
+        *phase *= (f / n).conj();
+    }
+}
+
+/// Designs digital poles, zeros, and gain in log-magnitude form `(zeros, poles, sign, ln_abs_gain)`.
+///
+/// Keeping the gain in log-domain prevents intermediate `wc^N` or `(bw)^N` underflow to `0.0`
+/// (dead filters) or overflow to `Inf` at high prototype orders and extreme `fc / fs` ratios.
+pub(crate) fn design_digital_zpk_log_gain(
+    family: FilterFamily,
+    order: usize,
+    band: FilterBand,
+    sample_rate_hz: f64,
+) -> FilterResult<(Vec<Complex64>, Vec<Complex64>, f64, f64)> {
+    if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
+        return Err(FilterError::InvalidSampleRate(sample_rate_hz));
+    }
+    let nyquist_hz = 0.5 * sample_rate_hz;
+    let one = Complex64::new(1.0, 0.0);
+
+    // Pre-warp to normalized s-plane (`c = 1.0`) and accumulate gain in log domain.
+    let (a_zeros, a_poles, mut phase, mut ln_abs) = match band {
+        FilterBand::Lowpass { cutoff_hz } => {
+            let wc = prewarp_norm(cutoff_hz, sample_rate_hz, nyquist_hz)?;
+            let proto = prototype_zpk(family, order)?;
+            let rel_deg = proto.poles().len() - proto.zeros().len();
+            let zeros: Vec<Complex64> = proto.zeros().iter().map(|&z| z * wc).collect();
+            let poles: Vec<Complex64> = proto.poles().iter().map(|&p| p * wc).collect();
+            let (ph, ln_g) = if proto.gain() == 0.0 {
+                (Complex64::new(0.0, 0.0), f64::NEG_INFINITY)
+            } else {
+                (
+                    Complex64::new(proto.gain().signum(), 0.0),
+                    proto.gain().abs().ln() + (rel_deg as f64) * wc.ln(),
+                )
+            };
+            (zeros, poles, ph, ln_g)
+        }
+        FilterBand::Highpass { cutoff_hz } => {
+            let wc = prewarp_norm(cutoff_hz, sample_rate_hz, nyquist_hz)?;
+            let proto = prototype_zpk(family, order)?;
+            if proto.poles().iter().any(|p| p.norm_sqr() == 0.0) {
+                return Err(FilterError::DegeneratePolynomial {
+                    context: "lp2hp_zpk: pole at s = 0",
+                });
+            }
+            let rel_deg = proto.poles().len() - proto.zeros().len();
+            let (nz_zeros, origin_zero_count) = partition_nonzero_zeros(proto.zeros());
+            let mut ph = Complex64::new(proto.gain().signum(), 0.0);
+            let mut ln_g = if proto.gain() == 0.0 {
+                f64::NEG_INFINITY
+            } else {
+                proto.gain().abs().ln() + (origin_zero_count as f64) * wc.ln()
+            };
+            if proto.gain() != 0.0 {
+                accumulate_neg_ratio_log(&nz_zeros, proto.poles(), &mut ph, &mut ln_g);
+            }
+            let wc_c = Complex64::new(wc, 0.0);
+            let mut zeros = Vec::with_capacity(nz_zeros.len() + rel_deg);
+            for z in nz_zeros {
+                zeros.push(wc_c / z);
+            }
+            for _ in 0..rel_deg {
+                zeros.push(Complex64::new(0.0, 0.0));
+            }
+            let poles: Vec<Complex64> = proto.poles().iter().map(|&p| wc_c / p).collect();
+            (zeros, poles, ph, ln_g)
+        }
+        FilterBand::Bandpass { low_hz, high_hz } => {
+            let (w0, bw) = prewarp_band_edges_norm(low_hz, high_hz, sample_rate_hz, nyquist_hz)?;
+            let proto = prototype_zpk(family, order)?;
+            let rel_deg = proto.poles().len() - proto.zeros().len();
+            let mut zeros = Vec::with_capacity(2 * proto.zeros().len() + rel_deg);
+            for &z in proto.zeros() {
+                let (z1, z2) = map_quadratic_roots(z, bw, w0);
+                zeros.push(z1);
+                zeros.push(z2);
+            }
+            for _ in 0..rel_deg {
+                zeros.push(Complex64::new(0.0, 0.0));
+            }
+            let mut poles = Vec::with_capacity(2 * proto.poles().len());
+            for &p in proto.poles() {
+                let (p1, p2) = map_quadratic_roots(p, bw, w0);
+                poles.push(p1);
+                poles.push(p2);
+            }
+            let (ph, ln_g) = if proto.gain() == 0.0 {
+                (Complex64::new(0.0, 0.0), f64::NEG_INFINITY)
+            } else {
+                (
+                    Complex64::new(proto.gain().signum(), 0.0),
+                    proto.gain().abs().ln() + (rel_deg as f64) * bw.ln(),
+                )
+            };
+            (zeros, poles, ph, ln_g)
+        }
+        FilterBand::Bandstop { low_hz, high_hz } => {
+            let (w0, bw) = prewarp_band_edges_norm(low_hz, high_hz, sample_rate_hz, nyquist_hz)?;
+            let proto = prototype_zpk(family, order)?;
+            if proto.poles().iter().any(|p| p.norm_sqr() == 0.0) {
+                return Err(FilterError::DegeneratePolynomial {
+                    context: "lp2bs_zpk: pole at s = 0",
+                });
+            }
+            let rel_deg = proto.poles().len() - proto.zeros().len();
+            let (nz_zeros, origin_zero_count) = partition_nonzero_zeros(proto.zeros());
+            let mut ph = Complex64::new(proto.gain().signum(), 0.0);
+            let mut ln_g = if proto.gain() == 0.0 {
+                f64::NEG_INFINITY
+            } else {
+                proto.gain().abs().ln() + (origin_zero_count as f64) * bw.ln()
+            };
+            if proto.gain() != 0.0 {
+                accumulate_neg_ratio_log(&nz_zeros, proto.poles(), &mut ph, &mut ln_g);
+            }
+            let mut zeros = Vec::with_capacity(2 * proto.poles().len());
+            for &z in &nz_zeros {
+                let (z1, z2) = map_quadratic_roots(one / z, bw, w0);
+                zeros.push(z1);
+                zeros.push(z2);
+            }
+            for _ in 0..origin_zero_count {
+                zeros.push(Complex64::new(0.0, 0.0));
+            }
+            for _ in 0..rel_deg {
+                zeros.push(Complex64::new(0.0, w0));
+                zeros.push(Complex64::new(0.0, -w0));
+            }
+            let mut poles = Vec::with_capacity(2 * proto.poles().len());
+            for &p in proto.poles() {
+                let (p1, p2) = map_quadratic_roots(one / p, bw, w0);
+                poles.push(p1);
+                poles.push(p2);
+            }
+            (zeros, poles, ph, ln_g)
+        }
+    };
+
+    // Bilinear map at c = 1.0, accumulating gain in log-magnitude + unit-phasor form.
+    let pole_tol = 1e-14;
+    let rel_deg = a_poles.len() - a_zeros.len();
+    let mut d_poles = Vec::with_capacity(a_poles.len());
+    for &p in &a_poles {
+        let diff = one - p;
+        let n = diff.norm();
+        if n <= pole_tol {
+            return Err(FilterError::DegeneratePolynomial {
+                context: "bilinear_zpk: pole lies exactly at s = +2*fs",
+            });
+        }
+        d_poles.push(map_bilinear_sym(p, one));
+        if ln_abs.is_finite() {
+            ln_abs -= n.ln();
+            phase *= (diff / n).conj();
+        }
+    }
+
+    let mut d_zeros = Vec::with_capacity(a_poles.len());
+    for &z in &a_zeros {
+        let diff = one - z;
+        let n = diff.norm();
+        if n <= pole_tol {
+            if ln_abs.is_finite() {
+                ln_abs += 2.0_f64.ln();
+                phase = -phase;
+            }
+        } else {
+            d_zeros.push(map_bilinear_sym(z, one));
+            if ln_abs.is_finite() {
+                ln_abs += n.ln();
+                phase *= diff / n;
+            }
+        }
+    }
+    for _ in 0..rel_deg {
+        d_zeros.push(Complex64::new(-1.0, 0.0));
+    }
+
+    // Validate poles and zeros are finite.
+    if d_zeros.iter().chain(&d_poles).any(|c| !c.re.is_finite() || !c.im.is_finite()) {
+        return Err(FilterError::NonFinitePoleOrZero);
+    }
+
+    let gain_sign = if !ln_abs.is_finite() {
+        0.0
+    } else if phase.re >= 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    Ok((d_zeros, d_poles, gain_sign, ln_abs))
+}
+
 pub fn design_digital_zpk(
     family: FilterFamily,
     order: usize,
     band: FilterBand,
     sample_rate_hz: f64,
 ) -> FilterResult<DigitalZpk> {
-    if !sample_rate_hz.is_finite() || sample_rate_hz <= 0.0 {
-        return Err(FilterError::InvalidSampleRate(sample_rate_hz));
-    }
-    let nyquist_hz = 0.5 * sample_rate_hz;
-
-    // Scale-invariant normalized pre-warping w_tilde = tan(pi * f / fs) with c = 1.0
-    // avoids any (2 * fs)^N intermediate overflow or underflow at extreme sample rates.
-    let analog = match band {
-        FilterBand::Lowpass { cutoff_hz } => {
-            let wc = prewarp_norm(cutoff_hz, sample_rate_hz, nyquist_hz)?;
-            let proto = prototype_zpk(family, order)?;
-            lp2lp_zpk(&proto, wc)?
-        }
-        FilterBand::Highpass { cutoff_hz } => {
-            let wc = prewarp_norm(cutoff_hz, sample_rate_hz, nyquist_hz)?;
-            let proto = prototype_zpk(family, order)?;
-            lp2hp_zpk(&proto, wc)?
-        }
-        FilterBand::Bandpass { low_hz, high_hz } => {
-            let (w0, bw) = prewarp_band_edges_norm(low_hz, high_hz, sample_rate_hz, nyquist_hz)?;
-            let proto = prototype_zpk(family, order)?;
-            lp2bp_zpk(&proto, w0, bw)?
-        }
-        FilterBand::Bandstop { low_hz, high_hz } => {
-            let (w0, bw) = prewarp_band_edges_norm(low_hz, high_hz, sample_rate_hz, nyquist_hz)?;
-            let proto = prototype_zpk(family, order)?;
-            lp2bs_zpk(&proto, w0, bw)?
-        }
+    let (d_zeros, d_poles, gain_sign, ln_abs_gain) =
+        design_digital_zpk_log_gain(family, order, band, sample_rate_hz)?;
+    let gain = if gain_sign == 0.0 {
+        0.0
+    } else {
+        gain_sign * ln_abs_gain.exp()
     };
-
-    bilinear_zpk_with_c(&analog, 1.0)
+    if gain_sign != 0.0 && (gain == 0.0 || !gain.is_finite()) {
+        return Err(FilterError::InvalidTransferGain(gain));
+    }
+    DigitalZpk::new(d_zeros, d_poles, gain)
 }
 
 /// Designs a first-order digital all-pass phase corrector in ZPK form.

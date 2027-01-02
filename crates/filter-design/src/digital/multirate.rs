@@ -17,8 +17,9 @@ use crate::transform::FilterBand;
 /// Default stop-band attenuation for automatic anti-aliasing/anti-imaging FIR prototypes.
 const DEFAULT_RESAMPLE_ATTEN_DB: f64 = 60.0;
 
-/// Half filter length per unit factor (`num_taps = 2 * HALF_LEN_PER_FACTOR * max(L, M) + 1`).
-const HALF_LEN_PER_FACTOR: usize = 10;
+/// Relative transition width (fraction of output Nyquist `0.5 / max_factor`) used by
+/// [`design_resample_prototype`].
+const DEFAULT_TRANSITION_FRAC: f64 = 0.20;
 
 /// Greatest common divisor (Euclidean algorithm).
 #[inline]
@@ -50,7 +51,8 @@ fn validate_ratio(up: usize, down: usize) -> FilterResult<()> {
 }
 
 /// Builds the symmetric Kaiser low-pass prototype filter (gain `1.0` at DC)
-/// for the maximum rate factor `max_factor = max(up, down)`.
+/// for the maximum rate factor `max_factor = max(up, down)` using `kaiserord` so that
+/// increasing `stopband_atten_db` actually increases the filter length to meet the spec.
 fn design_resample_prototype(max_factor: usize, stopband_atten_db: f64) -> FilterResult<FirFilter> {
     if !stopband_atten_db.is_finite() || stopband_atten_db <= 0.0 {
         return Err(FilterError::InvalidStopbandAttenuation(stopband_atten_db));
@@ -58,16 +60,20 @@ fn design_resample_prototype(max_factor: usize, stopband_atten_db: f64) -> Filte
     if max_factor <= 1 {
         return FirFilter::from_taps(vec![1.0]);
     }
-    let half_len = HALF_LEN_PER_FACTOR.saturating_mul(max_factor);
-    let num_taps = half_len.saturating_mul(2).saturating_add(1);
+    let f_nyq = 0.5 / (max_factor as f64);
+    let transition_hz = DEFAULT_TRANSITION_FRAC * f_nyq;
+    let cutoff = (1.0 - 0.5 * DEFAULT_TRANSITION_FRAC) * f_nyq;
+    let est = kaiserord(stopband_atten_db, transition_hz, 1.0)?;
+    let mut num_taps = est.num_taps;
+    if num_taps.is_multiple_of(2) {
+        num_taps = num_taps.saturating_add(1);
+    }
     if num_taps > MAX_FIR_TAPS {
         return Err(FilterError::OrderTooHigh {
             order: num_taps,
             max: MAX_FIR_TAPS,
         });
     }
-    let est = kaiserord(stopband_atten_db, 0.5 / (max_factor as f64), 2.0)?;
-    let cutoff = 0.5 / (max_factor as f64);
     FirFilter::lowpass(num_taps, cutoff, 1.0, FirWindow::Kaiser { beta: est.beta })
 }
 
@@ -143,7 +149,13 @@ impl PolyphaseFir {
 
         let num_taps = taps.len();
         let taps_per_phase = num_taps.div_ceil(up);
-        let mut branches_rev = vec![0.0_f64; up * taps_per_phase];
+        let branch_len = up
+            .checked_mul(taps_per_phase)
+            .ok_or(FilterError::OrderTooHigh {
+                order: usize::MAX,
+                max: MAX_FIR_TAPS,
+            })?;
+        let mut branches_rev = vec![0.0_f64; branch_len];
         for phi in 0..up {
             let base = phi * taps_per_phase;
             for p in 0..taps_per_phase {
@@ -235,8 +247,8 @@ impl PolyphaseFir {
     /// let low = PolyphaseFir::decimator_with_atten(2, 40.0)?;
     /// let high = PolyphaseFir::decimator_with_atten(2, 80.0)?;
     /// assert_eq!(low.down(), 2);
-    /// // Higher attenuation needs a (non-shorter) filter.
-    /// assert!(high.num_taps() >= low.num_taps());
+    /// // Higher attenuation requires a strictly longer filter.
+    /// assert!(high.num_taps() > low.num_taps());
     /// assert!(PolyphaseFir::decimator_with_atten(2, -1.0).is_err());
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
@@ -475,11 +487,13 @@ impl PolyphaseFir {
     /// ```
     #[inline]
     pub fn next_output_len(&self, input_len: usize) -> usize {
-        let ticks = input_len.saturating_mul(self.up);
-        if ticks <= self.phase {
+        let ticks = (input_len as u128) * (self.up as u128);
+        let phase = self.phase as u128;
+        if ticks <= phase {
             0
         } else {
-            (ticks - self.phase).div_ceil(self.down)
+            let n = (ticks - phase).div_ceil(self.down as u128);
+            usize::try_from(n).unwrap_or(usize::MAX)
         }
     }
 
@@ -496,7 +510,8 @@ impl PolyphaseFir {
     /// ```
     #[inline]
     pub fn max_output_len(&self, input_len: usize) -> usize {
-        input_len.saturating_mul(self.up).div_ceil(self.down)
+        let n = ((input_len as u128) * (self.up as u128)).div_ceil(self.down as u128);
+        usize::try_from(n).unwrap_or(usize::MAX)
     }
 
     /// Processes `input` statefully and allocation-free into `out` and returns the number of
@@ -705,7 +720,12 @@ pub fn upfirdn(input: &[f64], taps: &[f64], up: usize, down: usize) -> FilterRes
         return Ok(Vec::new());
     }
 
-    let n_out = ((input.len() - 1) * up + taps.len()).div_ceil(down);
+    let n_out_u128 = (((input.len() - 1) as u128) * (up as u128) + (taps.len() as u128))
+        .div_ceil(down as u128);
+    let n_out = usize::try_from(n_out_u128).map_err(|_| FilterError::OrderTooHigh {
+        order: usize::MAX,
+        max: MAX_FIR_TAPS,
+    })?;
     let mut engine = PolyphaseFir::from_raw_taps(taps, up, down)?;
     let mut out = vec![0.0_f64; n_out];
 
@@ -837,16 +857,21 @@ pub fn resample_poly_with_fir(
     padded_taps.resize(n_pre_pad, 0.0);
     padded_taps.extend(fir.taps().iter().map(|&h| h * gain));
 
-    let full = upfirdn(input, &padded_taps, u, d)?;
+    let mut full = upfirdn(input, &padded_taps, u, d)?;
     let offset = (half_len + n_pre_pad) / d;
-    let n_out = (input.len() * u).div_ceil(d);
-    let end = (offset + n_out).min(full.len());
-    let mut out = vec![0.0_f64; n_out];
-    if offset < end {
-        let len = end - offset;
-        out[..len].copy_from_slice(&full[offset..end]);
+    let n_out_u128 = ((input.len() as u128) * (u as u128)).div_ceil(d as u128);
+    let n_out = usize::try_from(n_out_u128).map_err(|_| FilterError::OrderTooHigh {
+        order: usize::MAX,
+        max: MAX_FIR_TAPS,
+    })?;
+    let end = offset.saturating_add(n_out).min(full.len());
+    let copy_len = end.saturating_sub(offset);
+    if copy_len > 0 && offset > 0 {
+        full.copy_within(offset..end, 0);
     }
-    Ok(out)
+    full.truncate(copy_len);
+    full.resize(n_out, 0.0);
+    Ok(full)
 }
 
 /// FIR-based anti-aliasing decimation by the integer `factor`
@@ -869,8 +894,8 @@ pub fn decimate_fir(input: &[f64], factor: usize) -> FilterResult<Vec<f64>> {
     resample_poly(input, 1, factor)
 }
 
-/// Zero-phase IIR decimation by `factor` using an 8th-order Chebyshev type I filter
-/// (`ripple_db = 0.05 dB`, `cutoff = 0.8 * nyquist / factor`) applied with `filtfilt`
+/// Zero-phase IIR decimation by `factor` using a 9th-order (odd, unity DC gain) Chebyshev type I
+/// filter (`ripple_db = 0.05 dB`, `cutoff = 0.8 * nyquist / factor`) applied with `filtfilt`
 /// (falls back to Gustafsson's method for very short signals; like `scipy.signal.decimate`).
 ///
 /// # Errors
@@ -882,8 +907,8 @@ pub fn decimate_fir(input: &[f64], factor: usize) -> FilterResult<Vec<f64>> {
 ///
 /// let y = decimate_zero_phase_iir(&vec![1.0; 400], 4)?;
 /// assert_eq!(y.len(), 100);
-/// // Forward-backward filtering applies the 0.05 dB ripple dip twice (DC gain about 0.989).
-/// assert!((y[50] - 1.0).abs() < 2e-2);
+/// // Odd-order Chebyshev I has exact unity gain at DC.
+/// assert!((y[50] - 1.0).abs() < 1e-6);
 /// // A factor of 1 is the identity.
 /// assert_eq!(decimate_zero_phase_iir(&[1.0, 2.0], 1)?, vec![1.0, 2.0]);
 /// assert!(decimate_zero_phase_iir(&[1.0], 0).is_err());
@@ -894,7 +919,7 @@ pub fn decimate_zero_phase_iir(input: &[f64], factor: usize) -> FilterResult<Vec
         return Err(FilterError::InvalidParameter {
             name: "factor",
             value: 0.0,
-            reason: "Dezimationsfaktor muss >= 1 sein",
+            reason: "decimation factor must be >= 1",
         });
     }
     if input.is_empty() || factor == 1 {
@@ -903,7 +928,7 @@ pub fn decimate_zero_phase_iir(input: &[f64], factor: usize) -> FilterResult<Vec
     let cutoff = 0.8 / (factor as f64);
     let sos = SosFilter::design(
         FilterFamily::Chebyshev1 { ripple_db: 0.05 },
-        8,
+        9,
         FilterBand::Lowpass { cutoff_hz: cutoff },
         2.0,
     )?;
@@ -1057,5 +1082,22 @@ mod tests {
         let short: Vec<f64> = (0..24).map(|n| (0.1 * (n as f64)).sin()).collect();
         let d_short = decimate_zero_phase_iir(&short, 3).unwrap();
         assert_eq!(d_short.len(), 8);
+
+        // Higher stopband attenuation must increase tap count and achieve deeper alias rejection.
+        let d50 = PolyphaseFir::decimator_with_atten(4, 50.0).unwrap();
+        let d90 = PolyphaseFir::decimator_with_atten(4, 90.0).unwrap();
+        assert!(d90.num_taps() > d50.num_taps());
+        let mut d90_mut = d90;
+        let alias_in: Vec<f64> = (0..4_000)
+            .map(|n| (TAU * 0.14 * (n as f64)).sin()) // above output Nyquist 0.125
+            .collect();
+        let alias_out = d90_mut.process(&alias_in);
+        let rms90 = (alias_out[200..800].iter().map(|v| v * v).sum::<f64>() / 600.0).sqrt();
+        let db90 = 20.0 * (rms90 / core::f64::consts::FRAC_1_SQRT_2).log10();
+        assert!(db90 < -85.0, "90 dB decimator alias rejection too weak: {db90:.1} dB");
+
+        // Odd-order decimate_zero_phase_iir preserves DC exactly.
+        let dc_out = decimate_zero_phase_iir(&vec![1.0; 400], 4).unwrap();
+        assert_abs_diff_eq!(dc_out[50], 1.0, epsilon = 1e-9);
     }
 }

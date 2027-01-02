@@ -2,6 +2,27 @@
 
 Alle wesentlichen Änderungen an `filter_design` und `filter_design_lsp` werden in dieser Datei dokumentiert.
 
+## [filter_design 0.4.3] - 2027-01-02
+
+### Behoben & Numerisch gehärtet
+- **`Poly` & `serde` (`src/math/poly.rs`, `src/serde_tests.rs`):** Validierender Konstruktor `Poly::try_new` und invariantensichere `serde`-Deserialisierung (`TryFrom<PolySerde>` lehnt `NaN`/`±Inf` ab); `Poly::div_rem` entfernt vorzeitige globale Nullschwelle in der euklidischen Schleife und führt einen koeffizientenweisen Fehlerschranken-Track; `Poly::roots` berechnet den Skalierungsradius über `ln` (geklemmt auf `[-300, 300]`).
+- **Konjugierten-Paarung & Log-Gain-Design-Pipeline (`src/zpk.rs`, `src/tf.rs`, `src/transform.rs`, `src/digital/bilinear.rs`, `src/digital/zpk2sos.rs`, `src/digital/sos.rs`):**
+  - `split_conjugate_pairs` paart per nächstgelegenem euklidischem Nachbarn `|p - n.conj()|` (verhindert Kreuzpaarung von $j\omega$-Nullstellen bei ±1 ULP Jitter); `real_poly_from_roots` in `AnalogTf::from_zpk` / `DigitalTf::from_zpk` weist ungepaarte komplexe Wurzeln ab.
+  - Relativer Schutz in `AnalogZpk::group_delay_omega` (`denom > 1e-30 * (1 + omega^2)`).
+  - Über-/Unterlauf-Schutz in `lp2lp_zpk`, `lp2hp_zpk`, `lp2bp_zpk`, `lp2bs_zpk`.
+  - Log-Gain-Pipeline (`design_digital_zpk_log_gain`, `zpk_parts_to_sos_log_gain`) vermeidet `f64`-Gain-Underflow bei hohen Ordnungen und tiefen Grenzfrequenzen (z. B. LR128 @ 20 Hz / 96 kHz).
+- **Multirate (`src/digital/multirate.rs`):** `design_resample_prototype` nutzt konsistente `sample_rate_hz = 1.0`, `transition_hz = 0.20 * f_nyq`, `cutoff = 0.90 * f_nyq` und berücksichtigt `est.num_taps` (gerundet auf ungerade, geprüft gegen `MAX_FIR_TAPS`); `checked_mul` / `u128`-Zwischenwerte für 32-Bit-Sicherheit; In-Place-Wiederverwendung in `resample_poly_with_fir`; `decimate_zero_phase_iir` auf ungerade Ordnung 9 umgestellt (exakte DC-Verstärkung 1).
+- **FIR & Remez (`src/digital/fir_opt.rs`, `src/digital/fir.rs`):**
+  - `remez_with_config` erkennt diskrete Gitter-Fixpunkte; `remezord` und `FirFilter::design_remez_from_mask` erzwingen ungerade Tap-Zahl (`force_odd = true`) für alle vier Bandtypen.
+  - `minimum_phase_with_config` nutzt `RealFftPlan`, entfernt das `65_536`-FFT-Limit, behandelt `n == 1` und nutzt für `half_magnitude: true` auf Typ-I-FIRs angehobene nichtnegative Spektralfaktorisierung sowie einen adaptiven `-300 dB`-Floor.
+  - 4-fach ausgerollte FMA-Skalarprodukte (`dot_symmetric_unrolled`, `dot_antisymmetric_unrolled`, `dot_general_rev_unrolled`), reduzierte Ringpuffer-Speicherbelegung in `into_streaming` und neues `FirFilter::filtfilt` für gerade/antisymmetrische/allgemeine/Minimalphasen-FIRs.
+- **LTI, Ordnungsschätzung, Biquad, SOS & Bessel (`src/lti.rs`, `src/order.rs`, `src/digital/biquad.rs`, `src/digital/sos.rs`, `src/prototypes/bessel.rs`):**
+  - Skaleninvariantes `is_uniform_grid` (`tol = 1e-9 * dt`); auslöschungsfreies `WarpedEdges::Bandpass`/`Bandstop` und `nyquist_hz`-Clamping in `order.rs`; `exp()`-Skalierung und Overflow-Schutz in `estimate_bessel_order_and_gamma`.
+  - Halbwinkelformeln in `Biquad::lowpass_q` / `highpass_q` und exakter DC-Null-Pfad in `steady_state_zi`.
+  - Allokationsfreies `StreamingSos::set_steady_state` und Subnormal-Flush (`< 1e-300` / `< f32::MIN_POSITIVE`).
+  - Statische 80-stellige `const`-Tabellen für Bessel-Pole (`1..=24`) statt Laufzeit-Double-Double-Wurzelsuche (im Test gegen den Solver verifiziert).
+- **Englische Fehlermeldungen & Doku (`src/error.rs`, `src/zpk.rs`, `src/tf.rs`):** Alle 26 `FilterError`-Display-Meldungen sowie verbleibende deutsche `///`-Kommentare und Kontextstrings ins Englische übersetzt.
+
 ## [filter_design 0.4.2] - 2027-01-02
 
 ### Hinzugefügt & Optimiert

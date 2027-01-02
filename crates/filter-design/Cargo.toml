@@ -23,7 +23,7 @@ levenberg-marquardt = { workspace = true, optional = true }
 [features]
 default = ["std"]
 std = ["num-complex/std", "num-traits/std", "thiserror/std", "serde?/std"]
-libm = []
+libm = ["num-complex/libm", "num-traits/libm"]
 serde = ["dep:serde", "num-complex/serde"]
 fitting = ["std", "dep:chifit", "dep:levenberg-marquardt"]
 

@@ -499,10 +499,11 @@ fn is_uniform_grid(times_s: &[f64]) -> Option<f64> {
         return None;
     }
     let dt = times_s[1] - times_s[0];
-    if dt < 0.0 {
+    if dt <= 0.0 {
         return None;
     }
-    let tol = 1e-12 * dt.max(1.0);
+    // Scale-invariant tolerance so sub-picosecond / RF non-uniform grids are never misclassified.
+    let tol = 1e-9 * dt;
     for (k, &t) in times_s.iter().enumerate().skip(2) {
         if (t - (times_s[0] + (k as f64) * dt)).abs() > tol {
             return None;

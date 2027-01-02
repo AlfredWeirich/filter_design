@@ -12,7 +12,36 @@ use crate::lti::{analog_impulse_response_at, analog_step_response_at, default_ti
 use crate::math::poly::Poly;
 #[allow(unused_imports)]
 use crate::prelude::*;
-use crate::zpk::{AnalogZpk, DigitalZpk, digital_freq_to_omega, mag_to_db};
+use crate::zpk::{
+    AnalogZpk, DigitalZpk, digital_freq_to_omega, mag_to_db, split_conjugate_pairs,
+};
+
+/// Expands a real-coefficient root set into a real polynomial after validating
+/// complex-conjugate symmetry via [`split_conjugate_pairs`].
+fn real_poly_from_roots(roots: &[Complex64]) -> FilterResult<Poly> {
+    let (pairs, reals) = split_conjugate_pairs(roots)?;
+    let mut coeffs = vec![1.0_f64];
+    for r in reals {
+        let mut next = vec![0.0_f64; coeffs.len() + 1];
+        for (i, &c) in coeffs.iter().enumerate() {
+            next[i] -= r * c;
+            next[i + 1] += c;
+        }
+        coeffs = next;
+    }
+    for c in pairs {
+        let c0 = c.norm_sqr();
+        let c1 = -2.0 * c.re;
+        let mut next = vec![0.0_f64; coeffs.len() + 2];
+        for (i, &v) in coeffs.iter().enumerate() {
+            next[i] += c0 * v;
+            next[i + 1] += c1 * v;
+            next[i + 2] += v;
+        }
+        coeffs = next;
+    }
+    Ok(Poly::new(coeffs))
+}
 
 #[cfg(feature = "serde")]
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -94,7 +123,7 @@ impl AnalogTf {
     pub fn new(num: Poly, den: Poly) -> FilterResult<Self> {
         if den.is_zero() {
             return Err(FilterError::DegeneratePolynomial {
-                context: "AnalogTf::new: Nullpolynom im Nenner",
+                context: "AnalogTf::new: zero denominator polynomial",
             });
         }
         if !num.coeffs().iter().chain(den.coeffs()).all(|c| c.is_finite()) {
@@ -178,8 +207,8 @@ impl AnalogTf {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
     pub fn from_zpk(zpk: &AnalogZpk) -> FilterResult<Self> {
-        let num = Poly::from_roots_symmetric(zpk.zeros()).scale(zpk.gain());
-        let den = Poly::from_roots_symmetric(zpk.poles());
+        let num = real_poly_from_roots(zpk.zeros())?.scale(zpk.gain());
+        let den = real_poly_from_roots(zpk.poles())?;
         Self::new(num, den)
     }
 
@@ -228,7 +257,7 @@ impl AnalogTf {
         self.num.coeffs()
     }
 
-    /// Nennerkoeffizienten in aufsteigender Potenzordnung.
+    /// Denominator coefficients in ascending power order.
 ///
 /// # Examples
 ///
@@ -373,7 +402,7 @@ impl AnalogTf {
         self.freq_response_omega(TAU * freq_hz)
     }
 
-    /// Linearer Betragsgang $|H(j\omega)|$.
+    /// Linear magnitude $|H(j\omega)|$.
 ///
 /// # Examples
 ///
@@ -387,7 +416,7 @@ impl AnalogTf {
         self.freq_response_omega(omega).norm()
     }
 
-    /// Linearer Betragsgang $|H(j 2\pi f)|$.
+    /// Linear magnitude $|H(j 2\pi f)|$.
 ///
 /// # Examples
 ///
@@ -402,7 +431,7 @@ impl AnalogTf {
         self.freq_response_hz(freq_hz).norm()
     }
 
-    /// Betragsgang $20 \log_{10}|H(j\omega)|$ in dB.
+    /// Magnitude response $20 \log_{10}|H(j\omega)|$ in dB.
 ///
 /// # Examples
 ///
@@ -416,7 +445,7 @@ impl AnalogTf {
         mag_to_db(self.magnitude_omega(omega))
     }
 
-    /// Betragsgang $20 \log_{10}|H(j 2\pi f)|$ in dB.
+    /// Magnitude response $20 \log_{10}|H(j 2\pi f)|$ in dB.
 ///
 /// # Examples
 ///
@@ -431,7 +460,7 @@ impl AnalogTf {
         mag_to_db(self.magnitude_hz(freq_hz))
     }
 
-    /// Phasengang $\arg H(j\omega)$ in Radiant.
+    /// Phase response $\arg H(j\omega)$ in radians.
 ///
 /// # Examples
 ///
@@ -445,7 +474,7 @@ impl AnalogTf {
         self.freq_response_omega(omega).arg()
     }
 
-    /// Phasengang $\arg H(j 2\pi f)$ in Grad.
+    /// Phase response $\arg H(j 2\pi f)$ in degrees.
 ///
 /// # Examples
 ///
@@ -645,8 +674,8 @@ impl DigitalTf {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
     pub fn from_zpk(zpk: &DigitalZpk) -> FilterResult<Self> {
-        let p_num_z = Poly::from_roots_symmetric(zpk.zeros()).scale(zpk.gain());
-        let p_den_z = Poly::from_roots_symmetric(zpk.poles());
+        let p_num_z = real_poly_from_roots(zpk.zeros())?.scale(zpk.gain());
+        let p_den_z = real_poly_from_roots(zpk.poles())?;
         let n = p_num_z.degree().max(p_den_z.degree());
 
         let mut b = vec![0.0_f64; n + 1];
@@ -726,7 +755,7 @@ impl DigitalTf {
         &self.b_poly
     }
 
-    /// Nennerpolynom in $q = z^{-1}$.
+    /// Denominator polynomial in $q = z^{-1}$.
 ///
 /// # Examples
 ///
@@ -742,7 +771,7 @@ impl DigitalTf {
         &self.a_poly
     }
 
-    /// Filterordnung `max(deg(b), deg(a))`.
+    /// Filter order `max(deg(b), deg(a))`.
 ///
 /// # Examples
 ///
@@ -912,7 +941,7 @@ impl DigitalTf {
         Ok(self.freq_response(digital_freq_to_omega(freq_hz, sample_rate_hz)?))
     }
 
-    /// Linearer Betrag $|H(e^{j\omega})|$.
+    /// Linear magnitude $|H(e^{j\omega})|$.
 ///
 /// # Examples
 ///
@@ -927,7 +956,7 @@ impl DigitalTf {
         self.freq_response(omega).norm()
     }
 
-    /// Linearer Betrag $|H(e^{j 2\pi f / f_s})|$.
+    /// Linear magnitude $|H(e^{j 2\pi f / f_s})|$.
 ///
 /// # Examples
 ///
@@ -943,7 +972,7 @@ impl DigitalTf {
         Ok(self.freq_response_hz(freq_hz, sample_rate_hz)?.norm())
     }
 
-    /// Pegel $20\log_{10}|H(e^{j\omega})|$ in dB.
+    /// Magnitude response $20\log_{10}|H(e^{j\omega})|$ in dB.
 ///
 /// # Examples
 ///
@@ -959,7 +988,7 @@ impl DigitalTf {
         mag_to_db(self.magnitude(omega))
     }
 
-    /// Pegel $20\log_{10}|H(e^{j 2\pi f / f_s})|$ in dB.
+    /// Magnitude response $20\log_{10}|H(e^{j 2\pi f / f_s})|$ in dB.
 ///
 /// # Examples
 ///
@@ -974,7 +1003,7 @@ impl DigitalTf {
         Ok(mag_to_db(self.magnitude_hz(freq_hz, sample_rate_hz)?))
     }
 
-    /// Phase in Radiant.
+    /// Phase in radians.
 ///
 /// # Examples
 ///
@@ -989,7 +1018,7 @@ impl DigitalTf {
         self.freq_response(omega).arg()
     }
 
-    /// Phase in Grad.
+    /// Phase in degrees.
 ///
 /// # Examples
 ///
@@ -1075,7 +1104,7 @@ impl DigitalTf {
             .collect()
     }
 
-    /// Diskrete Impulsantwort $h[0..num\_samples]$ per direkter Differenzengleichung.
+    /// Discrete impulse response $h[0..num\_samples]$ via the direct difference equation.
 ///
 /// # Examples
 ///
@@ -1093,7 +1122,7 @@ impl DigitalTf {
         self.filter_sequence(num_samples, true)
     }
 
-    /// Diskrete Sprungantwort $s[0..num\_samples]$ per direkter Differenzengleichung.
+    /// Discrete step response $s[0..num\_samples]$ via the direct difference equation.
 ///
 /// # Examples
 ///
@@ -1373,7 +1402,7 @@ mod tests {
 
     #[test]
     fn scipy_golden_butter_2_and_3_tf_coefficients() {
-        let fs = 2.0; // normierte Nyquist-Frequenz = 1.0, Wn = 0.5 -> fc = 0.5 Hz
+        let fs = 2.0; // normalised Nyquist frequency = 1.0, Wn = 0.5 -> fc = 0.5 Hz
 
         let zpk2 = design_digital_zpk(
             FilterFamily::Butterworth,
@@ -1619,5 +1648,14 @@ mod tests {
             rc.step_response_at(&[-0.1]),
             Err(FilterError::InvalidParameter { name: "t_s", .. })
         ));
+
+        // 4. Sub-picosecond non-uniform grid must not be misclassified as uniform.
+        let p_fast = 1e12_f64;
+        let fast = AnalogZpk::new(vec![], vec![Complex64::new(-p_fast, 0.0)], p_fast).unwrap();
+        let fast_t = [0.0, 1e-14, 1e-13, 5e-13];
+        let fast_h = fast.impulse_response_at(&fast_t).unwrap();
+        for (&t, &h) in fast_t.iter().zip(&fast_h) {
+            assert_abs_diff_eq!(h, p_fast * (-p_fast * t).exp(), epsilon = 1e-10 * p_fast);
+        }
     }
 }

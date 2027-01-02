@@ -342,10 +342,20 @@ impl Biquad {
         let w0 = validate_f0_q_fs(f0_hz, q, sample_rate_hz)?;
         let (sw, cw) = w0.sin_cos();
         let alpha = sw / (2.0 * q);
-        Self::new(
-            [0.5 * (1.0 - cw), 1.0 - cw, 0.5 * (1.0 - cw)],
-            [1.0 + alpha, -2.0 * cw, 1.0 - alpha],
-        )
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        let a1 = (-2.0 * cw) * inv_a0;
+        let a2 = (1.0 - alpha) * inv_a0;
+        // Exact Sterbenz sum matching `dc_gain()` parenthesization; fall back to half-angle
+        // when `1 + a1 + a2` loses most precision at ultra-low cutoffs (< ~1e-7 * fs).
+        let den_dc = (1.0 + a1) + a2;
+        let half_sin = (0.5 * w0).sin();
+        let one_minus_cw = 2.0 * half_sin * half_sin;
+        let b0 = if den_dc > 1e-13 {
+            0.25 * den_dc
+        } else {
+            0.5 * one_minus_cw * inv_a0
+        };
+        Self::new([b0, 2.0 * b0, b0], [1.0, a1, a2])
     }
 
     /// Creates a second-order RBJ high-pass biquad with freely selectable quality factor `q`.
@@ -377,10 +387,19 @@ impl Biquad {
         let w0 = validate_f0_q_fs(f0_hz, q, sample_rate_hz)?;
         let (sw, cw) = w0.sin_cos();
         let alpha = sw / (2.0 * q);
-        Self::new(
-            [0.5 * (1.0 + cw), -(1.0 + cw), 0.5 * (1.0 + cw)],
-            [1.0 + alpha, -2.0 * cw, 1.0 - alpha],
-        )
+        let inv_a0 = 1.0 / (1.0 + alpha);
+        let a1 = (-2.0 * cw) * inv_a0;
+        let a2 = (1.0 - alpha) * inv_a0;
+        // Exact Sterbenz sum at Nyquist (z = -1); fall back to half-angle near Nyquist.
+        let den_nyq = (1.0 - a1) + a2;
+        let half_cos = (0.5 * w0).cos();
+        let one_plus_cw = 2.0 * half_cos * half_cos;
+        let b0 = if den_nyq > 1e-13 {
+            0.25 * den_nyq
+        } else {
+            0.5 * one_plus_cw * inv_a0
+        };
+        Self::new([b0, -2.0 * b0, b0], [1.0, a1, a2])
     }
 
     /// Creates an RBJ band-pass biquad with constant skirt gain (peak gain = `q`).
@@ -764,12 +783,25 @@ impl Biquad {
         let a1 = self.a[1] / a0;
         let a2 = self.a[2] / a0;
 
+        let b_sum = b0 + b1 + b2;
+        let b_max = b0.abs().max(b1.abs()).max(b2.abs());
+        // Exact DC-zero fast path (highpass/bandpass): avoids dividing by tiny `1 + a1 + a2`.
+        if b_sum.abs() <= 1e-15 * b_max {
+            let z1 = -b0;
+            let z2 = b2;
+            return if z1.is_finite() && z2.is_finite() {
+                [z1, z2]
+            } else {
+                [0.0, 0.0]
+            };
+        }
         let denom = 1.0 + a1 + a2;
         if !denom.is_finite() || denom.abs() <= 1e-15 {
             return [0.0, 0.0];
         }
-        let z1 = ((b1 + b2) - (a1 + a2) * b0) / denom;
-        let z2 = b2 - a2 * (b0 + z1);
+        let dc_h = b_sum / denom;
+        let z1 = dc_h - b0;
+        let z2 = b2 - a2 * dc_h;
         if z1.is_finite() && z2.is_finite() {
             [z1, z2]
         } else {
@@ -972,5 +1004,23 @@ mod tests {
         assert!(Biquad::peaking(0.0, q, gain_db, fs).is_err());
         assert!(Biquad::peaking(f0, -1.0, gain_db, fs).is_err());
         assert!(Biquad::peaking(f0, q, f64::NAN, fs).is_err());
+
+        // Ultra-low normalized cutoff precision (half-angle formula & exact DC-zero steady_state_zi).
+        let lp_low = Biquad::lowpass_q(0.5, core::f64::consts::FRAC_1_SQRT_2, 192_000.0).unwrap();
+        assert_abs_diff_eq!(lp_low.dc_gain(), 1.0, epsilon = 1e-12);
+
+        let hp_hi =
+            Biquad::highpass_q(95_999.5, core::f64::consts::FRAC_1_SQRT_2, 192_000.0).unwrap();
+        assert_abs_diff_eq!(hp_hi.freq_response(PI).norm(), 1.0, epsilon = 1e-12);
+
+        let hp_low = Biquad::highpass_q(0.5, core::f64::consts::FRAC_1_SQRT_2, 192_000.0).unwrap();
+        let zi = hp_low.steady_state_zi();
+        let (b, a) = hp_low.coeffs();
+        let y0 = b[0] * 1.0 + zi[0];
+        let s0 = b[1] * 1.0 - a[1] * y0 + zi[1];
+        let s1 = b[2] * 1.0 - a[2] * y0;
+        assert!(y0.abs() < 1e-14);
+        assert!((s0 - zi[0]).abs() < 1e-14);
+        assert!((s1 - zi[1]).abs() < 1e-14);
     }
 }

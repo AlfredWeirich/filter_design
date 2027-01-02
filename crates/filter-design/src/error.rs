@@ -47,11 +47,11 @@ pub type FilterResult<T> = Result<T, FilterError>;
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum FilterError {
     /// The filter order must be at least `1`.
-    #[error("Filterordnung muss >= 1 sein, erhalten: {0}")]
+    #[error("filter order must be >= 1, got {0}")]
     InvalidOrder(usize),
 
     /// Some filter families (e.g. Linkwitz-Riley) only support even orders.
-    #[error("Filterfamilie {family} erfordert eine gerade Ordnung, erhalten: {order}")]
+    #[error("filter family {family} requires an even order, got {order}")]
     OddOrderNotSupported {
         /// Name of the affected filter family.
         family: &'static str,
@@ -60,7 +60,7 @@ pub enum FilterError {
     },
 
     /// The requested filter order exceeds the numerically stable limit.
-    #[error("Filterordnung {order} überschreitet das numerisch unterstützte Maximum ({max})")]
+    #[error("filter order {order} exceeds the numerically supported maximum ({max})")]
     OrderTooHigh {
         /// The filter order that was passed in.
         order: usize,
@@ -69,16 +69,16 @@ pub enum FilterError {
     },
 
     /// A digital mask design requires a sampling rate, but `sample_rate_hz` is missing.
-    #[error("Fehlende Abtastrate: digitaler Entwurf erfordert sample_rate_hz = Some(fs)")]
+    #[error("missing sample rate: digital design requires sample_rate_hz = Some(fs)")]
     MissingSampleRate,
 
     /// The sampling rate must be finite and strictly positive.
-    #[error("Ungültige Abtastrate: {0} Hz (muss endlich und > 0 sein)")]
+    #[error("invalid sample rate: {0} Hz (must be finite and > 0)")]
     InvalidSampleRate(f64),
 
     /// The digital cutoff frequency must lie strictly between `0` and the Nyquist frequency.
     #[error(
-        "Grenzfrequenz {cutoff_hz} Hz muss strikt zwischen 0 und Nyquist ({nyquist_hz} Hz) liegen"
+        "cutoff frequency {cutoff_hz} Hz must lie strictly between 0 and Nyquist ({nyquist_hz} Hz)"
     )]
     InvalidCutoff {
         /// The cutoff frequency that was passed in, in Hz.
@@ -88,12 +88,12 @@ pub enum FilterError {
     },
 
     /// The analog cutoff frequency must be finite and strictly positive.
-    #[error("Ungültige Analoggrenzfrequenz: {0} Hz (muss endlich und > 0 sein)")]
+    #[error("invalid analog cutoff frequency: {0} Hz (must be finite and > 0)")]
     InvalidAnalogFrequency(f64),
 
     /// Invalid frequency interval for a band-pass or band-stop filter.
     #[error(
-        "Ungültiger Frequenzbereich: low_hz ({low_hz} Hz) muss > 0 und strikt kleiner als high_hz ({high_hz} Hz) sein"
+        "invalid frequency band: low_hz ({low_hz} Hz) must be > 0 and strictly less than high_hz ({high_hz} Hz)"
     )]
     InvalidBandEdges {
         /// Lower edge frequency in Hz.
@@ -104,7 +104,7 @@ pub enum FilterError {
 
     /// Invalid passband / stopband attenuation specification.
     #[error(
-        "Ungültige Welligkeit / Dämpfung: gpass_db = {gpass_db} dB, gstop_db = {gstop_db} dB (erfordert 0 < gpass_db < gstop_db)"
+        "invalid ripple / attenuation spec: gpass_db = {gpass_db} dB, gstop_db = {gstop_db} dB (requires 0 < gpass_db < gstop_db)"
     )]
     InvalidRippleSpec {
         /// Maximum allowed attenuation in the passband in dB.
@@ -114,26 +114,26 @@ pub enum FilterError {
     },
 
     /// The passband ripple must be finite and strictly positive.
-    #[error("Ungültiger Durchlass-Ripple: {0} dB (muss endlich und > 0 sein)")]
+    #[error("invalid passband ripple: {0} dB (must be finite and > 0)")]
     InvalidPassbandRipple(f64),
 
     /// The stopband attenuation must be finite and strictly positive.
-    #[error("Ungültige Sperrdämpfung: {0} dB (muss endlich und > 0 sein)")]
+    #[error("invalid stopband attenuation: {0} dB (must be finite and > 0)")]
     InvalidStopbandAttenuation(f64),
 
     /// The quality factor must be finite and strictly positive.
-    #[error("Ungültiger Gütefaktor Q: {0} (muss endlich und > 0 sein)")]
+    #[error("invalid quality factor Q: {0} (must be finite and > 0)")]
     InvalidQualityFactor(f64),
 
     /// Invalid filter coefficients (non-finite, `a[0] == 0`, or non-conjugate roots).
-    #[error("Ungültige Filterkoeffizienten ({context}): Werte müssen endlich sein und a[0] != 0")]
+    #[error("invalid filter coefficients ({context}): values must be finite and a[0] != 0")]
     InvalidCoefficients {
         /// Context in which the coefficient check failed.
         context: &'static str,
     },
 
     /// A general numeric parameter lies outside its permitted range.
-    #[error("Ungültiger Parameter {name} = {value} ({reason})")]
+    #[error("invalid parameter {name} = {value} ({reason})")]
     InvalidParameter {
         /// Name of the parameter.
         name: &'static str,
@@ -144,7 +144,7 @@ pub enum FilterError {
     },
 
     /// High-pass and band-stop FIR filters require an odd number of taps (type I).
-    #[error("{band} erfordert eine ungerade Tap-Zahl (Typ-I-Linearphase), erhalten: {num_taps}")]
+    #[error("{band} requires an odd tap count (Type I linear phase), got {num_taps}")]
     EvenTapsNotSupported {
         /// Name of the affected filter band.
         band: &'static str,
@@ -153,7 +153,7 @@ pub enum FilterError {
     },
 
     /// The requested number of grid points (or search samples) is too small.
-    #[error("Ungültige Stützstellenanzahl: {count} (benötigt mindestens {min})")]
+    #[error("invalid grid size: {count} (requires at least {min})")]
     InvalidGridSize {
         /// The count that was actually passed in.
         count: usize,
@@ -162,22 +162,22 @@ pub enum FilterError {
     },
 
     /// An operation requires an asymptotically stable or symmetric filter.
-    #[error("Operation ({context}) erfordert ein asymptotisch stabiles bzw. symmetrisches Filter")]
+    #[error("operation ({context}) requires an asymptotically stable or symmetric filter")]
     UnstableFilter {
         /// Name or context of the operation.
         context: &'static str,
     },
 
     /// The transfer gain `gain` must be finite.
-    #[error("Ungültiger Verstärkungsfaktor (Gain): {0} (muss endlich sein)")]
+    #[error("invalid transfer gain: {0} (must be finite)")]
     InvalidTransferGain(f64),
 
     /// At least one pole or zero contains `NaN` or `±Inf`.
-    #[error("Pol- oder Nullstelle enthält nicht-endliche Werte (NaN / Inf)")]
+    #[error("pole or zero contains non-finite values (NaN / Inf)")]
     NonFinitePoleOrZero,
 
     /// A causal transfer function must not have more zeros than poles.
-    #[error("Nicht-kausale Übertragungsfunktion: {num_zeros} Nullstellen > {num_poles} Pole")]
+    #[error("improper transfer function: {num_zeros} zeros > {num_poles} poles")]
     ImproperTransferFunction {
         /// Number of finite zeros.
         num_zeros: usize,
@@ -186,7 +186,7 @@ pub enum FilterError {
     },
 
     /// The input signal is too short for the edge padding required by `filtfilt`.
-    #[error("Signal zu kurz für filtfilt: Länge {len}, benötigt mindestens {min_len}")]
+    #[error("signal too short for filtfilt: length {len}, requires at least {min_len}")]
     SignalTooShort {
         /// Actual signal length in samples.
         len: usize,
@@ -195,7 +195,7 @@ pub enum FilterError {
     },
 
     /// Input and output buffers have different lengths.
-    #[error("Pufferlängen stimmen nicht überein: erwartet {expected}, erhalten {actual}")]
+    #[error("buffer length mismatch: expected {expected}, got {actual}")]
     BufferLengthMismatch {
         /// Expected length.
         expected: usize,
@@ -204,7 +204,7 @@ pub enum FilterError {
     },
 
     /// An iterative numerical method did not reach its convergence tolerance.
-    #[error("Numerisches Verfahren ({context}) ist nach {iterations} Iterationen nicht konvergiert")]
+    #[error("numerical method ({context}) failed to converge after {iterations} iterations")]
     ConvergenceFailure {
         /// Name or context of the numerical method.
         context: &'static str,
@@ -213,17 +213,17 @@ pub enum FilterError {
     },
 
     /// A polynomial operation (e.g. division or root finding) was attempted on a degenerate polynomial.
-    #[error("Polynomdivision durch das Nullpolynom oder entarteten Grad ({context})")]
+    #[error("polynomial division by zero polynomial or degenerate degree ({context})")]
     DegeneratePolynomial {
         /// Context of the failed polynomial operation.
         context: &'static str,
     },
 
     /// The elliptic modulus $k$ lies outside its valid domain.
-    #[error("Ungültiger elliptischer Modul k = {0} (erfordert 0 <= k < 1)")]
+    #[error("invalid elliptic modulus k = {0} (requires 0 <= k < 1)")]
     InvalidEllipticModulus(f64),
 
     /// Failure during a nonlinear parameter optimisation.
-    #[error("Optimierung fehlgeschlagen: {0}")]
+    #[error("optimization failed: {0}")]
     OptimizationFailed(String),
 }

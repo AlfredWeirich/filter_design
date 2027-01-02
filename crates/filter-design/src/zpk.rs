@@ -235,7 +235,7 @@ impl AnalogZpk {
         self.freq_response_omega(TAU * freq_hz)
     }
 
-    /// Linearer Betragsfrequenzgang $|H(j\omega)|$.
+    /// Linear magnitude response $|H(j\omega)|$.
 ///
 /// # Examples
 ///
@@ -250,7 +250,7 @@ impl AnalogZpk {
         self.freq_response_omega(omega).norm()
     }
 
-    /// Linearer Betragsfrequenzgang $|H(j 2\pi f)|$.
+    /// Linear magnitude response $|H(j 2\pi f)|$.
 ///
 /// # Examples
 ///
@@ -265,7 +265,7 @@ impl AnalogZpk {
         self.freq_response_hz(freq_hz).norm()
     }
 
-    /// Logarithmischer Betragsfrequenzgang $20\log_{10}|H(j\omega)|$ in $\text{dB}$.
+    /// Logarithmic magnitude response $20\log_{10}|H(j\omega)|$ in $\text{dB}$.
 ///
 /// # Examples
 ///
@@ -281,7 +281,7 @@ impl AnalogZpk {
         mag_to_db(self.magnitude_omega(omega))
     }
 
-    /// Logarithmischer Betragsfrequenzgang $20\log_{10}|H(j 2\pi f)|$ in $\text{dB}$.
+    /// Logarithmic magnitude response $20\log_{10}|H(j 2\pi f)|$ in $\text{dB}$.
 ///
 /// # Examples
 ///
@@ -326,7 +326,7 @@ impl AnalogZpk {
         self.freq_response_hz(freq_hz).arg().to_degrees()
     }
 
-    /// Analytische Gruppenlaufzeit $\tau_g(\omega) = -\frac{d\varphi}{d\omega}$ in Sekunden.
+    /// Analytic group delay $\tau_g(\omega) = -\frac{d\varphi}{d\omega}$ in seconds.
     ///
     /// $$\tau_g(\omega) = \sum_{p \in \text{Poles}} \frac{-\operatorname{Re}(p)}{(\operatorname{Re}(p))^2 + (\omega - \operatorname{Im}(p))^2} - \sum_{z \in \text{Zeros}} \frac{-\operatorname{Re}(z)}{(\operatorname{Re}(z))^2 + (\omega - \operatorname{Im}(z))^2}$$
 ///
@@ -345,14 +345,14 @@ impl AnalogZpk {
         for p in &self.poles {
             let d_im = omega - p.im;
             let denom = p.re * p.re + d_im * d_im;
-            if denom > 0.0 {
+            if denom > 1e-30 * (1.0 + omega * omega) {
                 delay += -p.re / denom;
             }
         }
         for z in &self.zeros {
             let d_im = omega - z.im;
             let denom = z.re * z.re + d_im * d_im;
-            if denom > 0.0 {
+            if denom > 1e-30 * (1.0 + omega * omega) {
                 delay -= -z.re / denom;
             }
         }
@@ -684,7 +684,7 @@ impl DigitalZpk {
         Ok(self.freq_response(omega))
     }
 
-    /// Linearer Betragsfrequenzgang $|H(e^{j\omega})|$.
+    /// Linear magnitude response $|H(e^{j\omega})|$.
 ///
 /// # Examples
 ///
@@ -701,7 +701,7 @@ impl DigitalZpk {
         self.freq_response(omega).norm()
     }
 
-    /// Linearer Betragsfrequenzgang $|H(e^{j 2\pi f / f_s})|$.
+    /// Linear magnitude response $|H(e^{j 2\pi f / f_s})|$.
 ///
 /// # Examples
 ///
@@ -718,7 +718,7 @@ impl DigitalZpk {
         Ok(self.freq_response_hz(freq_hz, sample_rate_hz)?.norm())
     }
 
-    /// Logarithmischer Betragsfrequenzgang $20\log_{10}|H(e^{j\omega})|$ in $\text{dB}$.
+    /// Logarithmic magnitude response $20\log_{10}|H(e^{j\omega})|$ in $\text{dB}$.
 ///
 /// # Examples
 ///
@@ -735,7 +735,7 @@ impl DigitalZpk {
         mag_to_db(self.magnitude(omega))
     }
 
-    /// Logarithmischer Betragsfrequenzgang $20\log_{10}|H(e^{j 2\pi f / f_s})|$ in $\text{dB}$.
+    /// Logarithmic magnitude response $20\log_{10}|H(e^{j 2\pi f / f_s})|$ in $\text{dB}$.
 ///
 /// # Examples
 ///
@@ -786,7 +786,7 @@ impl DigitalZpk {
         self.phase_rad(omega).to_degrees()
     }
 
-    /// Phasengang $\arg H(e^{j 2\pi f / f_s})$ in Radiant.
+    /// Phase response $\arg H(e^{j 2\pi f / f_s})$ in radians.
 ///
 /// # Examples
 ///
@@ -804,7 +804,7 @@ impl DigitalZpk {
         Ok(self.freq_response_hz(freq_hz, sample_rate_hz)?.arg())
     }
 
-    /// Phasengang $\arg H(e^{j 2\pi f / f_s})$ in Grad.
+    /// Phase response $\arg H(e^{j 2\pi f / f_s})$ in degrees.
 ///
 /// # Examples
 ///
@@ -825,7 +825,7 @@ impl DigitalZpk {
             .to_degrees())
     }
 
-    /// Analytische Gruppenlaufzeit $\tau_g(\omega)$ in Samples.
+    /// Analytic group delay $\tau_g(\omega)$ in samples.
     ///
     /// $$\tau_{g,\text{samples}}(\omega) = \sum_{p \in \text{Poles}} \operatorname{Re}\!\left\{\frac{z}{z - p}\right\} - \sum_{q \in \text{Zeros}} \operatorname{Re}\!\left\{\frac{z}{z - q}\right\}, \quad z = e^{j\omega}.$$
     ///
@@ -1128,24 +1128,42 @@ pub(crate) fn split_conjugate_pairs(
 
     if pos.len() != neg.len() {
         return Err(FilterError::InvalidCoefficients {
-            context: "nicht-konjugierte komplexe Wurzeln",
+            context: "non-conjugate complex roots",
         });
     }
 
-    let cmp = |a: &Complex64, b: &Complex64| {
-        a.re.total_cmp(&b.re)
-            .then_with(|| a.im.abs().total_cmp(&b.im.abs()))
-    };
-    pos.sort_by(cmp);
-    neg.sort_by(cmp);
+    // Match each upper-half-plane root greedily to its closest conjugate partner
+    // in `neg` so pairs sharing an equal real part (e.g. j*omega stopband zeros
+    // perturbed by ±1 ULP) never cross-pair under lexicographic sorting.
+    pos.sort_by(|a, b| a.re.total_cmp(&b.re).then_with(|| a.im.total_cmp(&b.im)));
+    let mut used = vec![false; neg.len()];
 
     let mut pairs = Vec::with_capacity(pos.len());
-    for (p, n) in pos.into_iter().zip(neg) {
-        if (p - n.conj()).norm() > 1e-6 * (1.0 + p.norm()) {
+    for p in pos {
+        let mut best_j = None;
+        let mut best_dist = f64::INFINITY;
+        for (j, &n) in neg.iter().enumerate() {
+            if used[j] {
+                continue;
+            }
+            let d = (p - n.conj()).norm();
+            if d < best_dist {
+                best_dist = d;
+                best_j = Some(j);
+            }
+        }
+        let Some(j) = best_j else {
             return Err(FilterError::InvalidCoefficients {
-                context: "nicht-konjugierte komplexe Wurzeln",
+                context: "non-conjugate complex roots",
+            });
+        };
+        let n = neg[j];
+        if best_dist > 1e-6 * (1.0 + p.norm()) {
+            return Err(FilterError::InvalidCoefficients {
+                context: "non-conjugate complex roots",
             });
         }
+        used[j] = true;
         pairs.push(Complex64::new(0.5 * (p.re + n.re), 0.5 * (p.im - n.im)));
     }
 
@@ -1322,5 +1340,26 @@ mod tests {
         let got = eval_zpk_ratio(s, &z, &p, 3.0);
         let expected = 3.0 * (s - z[0]) * (s - z[1]) / (s - p[0]);
         assert_abs_diff_eq!((got - expected).norm(), 0.0, epsilon = 1e-14);
+    }
+
+    #[test]
+    fn split_conjugate_pairs_handles_equal_real_parts_with_ulp_jitter() {
+        let roots = [
+            Complex64::new(-1e-16, 2.0),
+            Complex64::new(1e-16, -2.0),
+            Complex64::new(0.0, 5.0),
+            Complex64::new(0.0, -5.0),
+            Complex64::new(-3.0, 0.0),
+        ];
+        let (pairs, reals) = split_conjugate_pairs(&roots).unwrap();
+        assert_eq!(reals, vec![-3.0]);
+        assert_eq!(pairs.len(), 2);
+        let mut ims: Vec<f64> = pairs.iter().map(|c| c.im).collect();
+        ims.sort_by(|a, b| a.total_cmp(b));
+        assert_abs_diff_eq!(ims[0], 2.0, epsilon = 1e-14);
+        assert_abs_diff_eq!(ims[1], 5.0, epsilon = 1e-14);
+
+        // Unpaired complex root must still fail.
+        assert!(split_conjugate_pairs(&[Complex64::new(-1.0, 2.0)]).is_err());
     }
 }

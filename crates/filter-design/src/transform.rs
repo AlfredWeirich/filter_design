@@ -85,6 +85,9 @@ pub fn lp2lp_zpk(proto: &AnalogZpk, wc_rad_s: f64) -> FilterResult<AnalogZpk> {
     let zeros = proto.zeros().iter().map(|&z| z * wc_rad_s).collect();
     let poles = proto.poles().iter().map(|&p| p * wc_rad_s).collect();
     let gain = proto.gain() * wc_rad_s.powi(rel_deg as i32);
+    if proto.gain() != 0.0 && (gain == 0.0 || !gain.is_finite()) {
+        return Err(FilterError::InvalidTransferGain(gain));
+    }
 
     AnalogZpk::new(zeros, poles, gain)
 }
@@ -134,6 +137,9 @@ pub fn lp2hp_zpk(proto: &AnalogZpk, wc_rad_s: f64) -> FilterResult<AnalogZpk> {
 
     let poles = proto.poles().iter().map(|&p| wc / p).collect();
     let gain = proto.gain() * wc_rad_s.powi(origin_zero_count as i32) * ratio_at_zero;
+    if proto.gain() != 0.0 && (gain == 0.0 || !gain.is_finite()) {
+        return Err(FilterError::InvalidTransferGain(gain));
+    }
 
     AnalogZpk::new(zeros, poles, gain)
 }
@@ -186,6 +192,9 @@ pub fn lp2bp_zpk(proto: &AnalogZpk, w0_rad_s: f64, bw_rad_s: f64) -> FilterResul
     }
 
     let gain = proto.gain() * bw_rad_s.powi(rel_deg as i32);
+    if proto.gain() != 0.0 && (gain == 0.0 || !gain.is_finite()) {
+        return Err(FilterError::InvalidTransferGain(gain));
+    }
     AnalogZpk::new(zeros, poles, gain)
 }
 
@@ -251,6 +260,9 @@ pub fn lp2bs_zpk(proto: &AnalogZpk, w0_rad_s: f64, bw_rad_s: f64) -> FilterResul
     }
 
     let gain = proto.gain() * bw_rad_s.powi(origin_zero_count as i32) * ratio_at_zero;
+    if proto.gain() != 0.0 && (gain == 0.0 || !gain.is_finite()) {
+        return Err(FilterError::InvalidTransferGain(gain));
+    }
     AnalogZpk::new(zeros, poles, gain)
 }
 
@@ -402,7 +414,7 @@ pub fn band_edges_to_w0_bw_rad(low_hz: f64, high_hz: f64) -> FilterResult<(f64, 
 
 /// Solves $s^2 - r_{\text{eff}} B s + \omega_0^2 = 0$ without cancellation while
 /// exactly preserving the complex-conjugate symmetry.
-fn map_quadratic_roots(r_eff: Complex64, bw: f64, w0: f64) -> (Complex64, Complex64) {
+pub(crate) fn map_quadratic_roots(r_eff: Complex64, bw: f64, w0: f64) -> (Complex64, Complex64) {
     if r_eff.im < 0.0 {
         let (s1, s2) = map_quadratic_roots(r_eff.conj(), bw, w0);
         return (s1.conj(), s2.conj());
@@ -438,7 +450,7 @@ fn map_quadratic_roots(r_eff: Complex64, bw: f64, w0: f64) -> (Complex64, Comple
     }
 }
 
-fn partition_nonzero_zeros(zeros: &[Complex64]) -> (Vec<Complex64>, usize) {
+pub(crate) fn partition_nonzero_zeros(zeros: &[Complex64]) -> (Vec<Complex64>, usize) {
     let mut non_zero = Vec::with_capacity(zeros.len());
     let mut origin_count = 0;
     for &z in zeros {

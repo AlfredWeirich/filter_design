@@ -13,7 +13,7 @@ use crate::digital::fir::{
     validate_digital_band, validate_sample_rate,
 };
 use crate::error::{FilterError, FilterResult};
-use crate::math::fft::fft_in_place;
+use crate::math::fft::{RealFftPlan, fft_in_place};
 use crate::order::{BandEdgesSpec, FilterMaskSpec};
 #[allow(unused_imports)]
 use crate::prelude::*;
@@ -1241,7 +1241,7 @@ pub fn remez_with_config(
     let mut beta = vec![0.0_f64; r + 1];
     let mut err = vec![0.0_f64; ng];
 
-    for _ in 0..config.max_iter {
+    for iter in 0..config.max_iter {
         let xs: Vec<f64> = ext.iter().map(|&idx| grid_x[idx]).collect();
 
         // Logarithmically scaled barycentric weights (overflow/underflow safe for high r).
@@ -1354,7 +1354,9 @@ pub fn remez_with_config(
             break;
         }
         if cand == ext {
-            converged = (max_abs_err - abs_delta) <= 1e-6 * abs_delta.max(1e-12);
+            // Accept exact discrete-grid fixed points when the inter-grid gap is small.
+            converged = (max_abs_err - abs_delta) <= 1e-6 * abs_delta.max(1e-12)
+                || (iter >= 2 && max_abs_err <= 1.05 * abs_delta);
             break;
         }
         ext = cand;
@@ -1620,7 +1622,7 @@ pub fn remezord(spec: &FilterMaskSpec) -> FilterResult<RemezOrderEstimate> {
                     FirBandSpec::stopband(stop_hz, nyquist, stop_weight),
                 ],
                 stop_hz - pass_hz,
-                false,
+                true,
             )
         }
         BandEdgesSpec::Highpass { stop_hz, pass_hz } => {
@@ -1672,7 +1674,7 @@ pub fn remezord(spec: &FilterMaskSpec) -> FilterResult<RemezOrderEstimate> {
                     FirBandSpec::stopband(stop_high_hz, nyquist, stop_weight),
                 ],
                 (pass_low_hz - stop_low_hz).min(stop_high_hz - pass_high_hz),
-                false,
+                true,
             )
         }
         BandEdgesSpec::Bandstop {
@@ -1789,7 +1791,12 @@ pub fn minimum_phase_with_config(
     let taps = fir.taps();
     let n = taps.len();
     if n == 1 {
-        return FirFilter::from_taps(vec![taps[0].abs()]);
+        let v = if config.half_magnitude {
+            taps[0].abs().sqrt()
+        } else {
+            taps[0].abs()
+        };
+        return FirFilter::from_taps(vec![v]);
     }
 
     let n_fft = match config.n_fft {
@@ -1802,58 +1809,95 @@ pub fn minimum_phase_with_config(
             }
             custom.max(4).next_power_of_two()
         }
-        None => (256usize.saturating_mul(n))
-            .clamp(4_096, 65_536)
-            .next_power_of_two(),
+        // Keep >= 16x oversampling for all filter lengths without silently truncating at 65,536.
+        None => {
+            let target = if n <= 256 {
+                256usize.saturating_mul(n).max(4_096)
+            } else {
+                16usize.saturating_mul(n).max(65_536)
+            };
+            target.next_power_of_two()
+        }
     };
 
-    let mut buf = vec![Complex64::new(0.0, 0.0); n_fft];
-    for (dst, &h) in buf.iter_mut().zip(taps.iter()) {
-        dst.re = h;
-    }
+    let plan = RealFftPlan::new(n_fft)?;
+    let spec_len = plan.spectrum_len();
+    let mut time_buf = vec![0.0_f64; n_fft];
+    time_buf[..n].copy_from_slice(taps);
 
-    fft_in_place(&mut buf, false);
-    let m_max = buf.iter().map(|z| z.norm()).fold(0.0_f64, f64::max);
-    if m_max == 0.0 {
-        let out_len = if config.half_magnitude {
-            n.div_ceil(2)
-        } else {
-            n
-        };
-        return FirFilter::from_taps(vec![0.0; out_len]);
-    }
-
-    let eps_sq = (1e-10 * m_max).powi(2);
-    let scale = if config.half_magnitude { 0.25 } else { 0.5 };
-    for bin in &mut buf {
-        let mag_sq = bin.norm_sqr();
-        *bin = Complex64::new(scale * (mag_sq + eps_sq).ln(), 0.0);
-    }
-
-    // Real cepstrum and causal minimum-phase folding.
-    fft_in_place(&mut buf, true);
-    let half = n_fft / 2;
-    for bin in &mut buf[1..half] {
-        *bin *= 2.0;
-    }
-    for bin in &mut buf[(half + 1)..n_fft] {
-        *bin = Complex64::new(0.0, 0.0);
-    }
-
-    // Back to the frequency domain, exponentiate and transform into the time-domain filter.
-    fft_in_place(&mut buf, false);
-    for bin in &mut buf {
-        *bin = bin.exp();
-    }
-    fft_in_place(&mut buf, true);
+    let mut spec = vec![Complex64::new(0.0, 0.0); spec_len];
+    plan.rfft(&time_buf, &mut spec)?;
 
     let out_len = if config.half_magnitude {
         n.div_ceil(2)
     } else {
         n
     };
-    let out: Vec<f64> = buf.into_iter().take(out_len).map(|z| z.re).collect();
-    FirFilter::from_taps(out)
+
+    let is_type1 = fir.symmetry() == FirSymmetry::Symmetric && !n.is_multiple_of(2);
+    if config.half_magnitude && is_type1 {
+        // Spectral factorization of a lifted non-negative Type-I zero-phase response
+        // avoids sqrt(|A(w)|) cusps at simple sign-changing stopband zeros.
+        let delay = ((n - 1) / 2) as f64;
+        let mut amp = Vec::with_capacity(spec_len);
+        let mut a_hi = f64::NEG_INFINITY;
+        let mut a_lo = f64::INFINITY;
+        for (k, &s) in spec.iter().enumerate() {
+            let angle = TAU * (k as f64) * delay / (n_fft as f64);
+            let (si, co) = angle.sin_cos();
+            let a = s.re * co - s.im * si;
+            a_hi = a_hi.max(a);
+            a_lo = a_lo.min(a);
+            amp.push(a);
+        }
+        let a_max = a_hi.abs().max(a_lo.abs());
+        if a_max == 0.0 {
+            return FirFilter::from_taps(vec![0.0; out_len]);
+        }
+        let sign = if a_hi >= -a_lo { 1.0 } else { -1.0 };
+        let a_peak = if sign > 0.0 { a_hi } else { -a_lo };
+        let lift = if sign > 0.0 {
+            (-a_lo).max(0.0)
+        } else {
+            a_hi.max(0.0)
+        };
+        let norm = a_peak / (a_peak + lift);
+        let eps = (1e-12 * a_peak).max(1e-30);
+        for (dst, a) in spec.iter_mut().zip(amp) {
+            let a_pos = (sign * a + lift).max(0.0) * norm + eps;
+            *dst = Complex64::new(0.5 * a_pos.ln(), 0.0);
+        }
+    } else {
+        let m_max = spec.iter().map(|z| z.norm()).fold(0.0_f64, f64::max);
+        if m_max == 0.0 {
+            return FirFilter::from_taps(vec![0.0; out_len]);
+        }
+        // Adaptive floor (-300 dB) avoids clamping high-attenuation Dolph-Chebyshev windows.
+        let eps_sq = (1e-15 * m_max).powi(2);
+        let scale = if config.half_magnitude { 0.25 } else { 0.5 };
+        for bin in &mut spec {
+            let mag_sq = bin.norm_sqr();
+            *bin = Complex64::new(scale * (mag_sq + eps_sq).ln(), 0.0);
+        }
+    }
+
+    // Real cepstrum and causal minimum-phase folding.
+    plan.irfft(&mut spec, &mut time_buf)?;
+    let half = n_fft / 2;
+    for s in &mut time_buf[1..half] {
+        *s *= 2.0;
+    }
+    time_buf[(half + 1)..n_fft].fill(0.0);
+
+    // Back to the frequency domain, exponentiate and transform into the time-domain filter.
+    plan.rfft(&time_buf, &mut spec)?;
+    for bin in &mut spec {
+        *bin = bin.exp();
+    }
+    plan.irfft(&mut spec, &mut time_buf)?;
+
+    time_buf.truncate(out_len);
+    FirFilter::from_taps(time_buf)
 }
 
 // ---------------------------------------------------------------------------
@@ -2030,7 +2074,7 @@ impl FirFilter {
         let fs = spec.sample_rate_hz.ok_or(FilterError::MissingSampleRate)?;
         let nyquist = 0.5 * fs;
         let (transition_hz, force_odd) = match spec.edges {
-            BandEdgesSpec::Lowpass { pass_hz, stop_hz } => (stop_hz - pass_hz, false),
+            BandEdgesSpec::Lowpass { pass_hz, stop_hz } => (stop_hz - pass_hz, true),
             BandEdgesSpec::Highpass { stop_hz, pass_hz } => (pass_hz - stop_hz, true),
             BandEdgesSpec::Bandpass {
                 stop_low_hz,
@@ -2039,7 +2083,7 @@ impl FirFilter {
                 stop_high_hz,
             } => (
                 (pass_low_hz - stop_low_hz).min(stop_high_hz - pass_high_hz),
-                false,
+                true,
             ),
             BandEdgesSpec::Bandstop {
                 pass_low_hz,
@@ -2578,6 +2622,8 @@ mod tests {
             let (est_k, _) = FirFilter::design_from_mask(spec).unwrap();
             let (est_r, fir_r) = FirFilter::design_remez_from_mask(spec).unwrap();
             assert_eq!(fir_r.symmetry(), FirSymmetry::Symmetric);
+            assert_eq!(fir_r.num_taps() % 2, 1);
+            assert!(fir_r.filter_zero_phase(&vec![1.0; 256]).is_ok());
             assert!(
                 est_r.num_taps * 4 <= est_k.num_taps * 3,
                 "Erwartete >= 25% Tap-Einsparung: remez={}, kaiser={}",

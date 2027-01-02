@@ -31,7 +31,7 @@ const MAX_ABERTH_ITER: usize = 500;
 /// ```
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "serde", serde(from = "PolySerde", into = "PolySerde"))]
+#[cfg_attr(feature = "serde", serde(try_from = "PolySerde", into = "PolySerde"))]
 pub struct Poly {
     /// Coefficients `[c_0, c_1, ..., c_n]` without leading zeros (zero polynomial: `[0.0]`).
     coeffs: Vec<f64>,
@@ -51,9 +51,11 @@ impl From<Poly> for PolySerde {
 }
 
 #[cfg(feature = "serde")]
-impl From<PolySerde> for Poly {
-    fn from(p: PolySerde) -> Self {
-        Self::new(p.coeffs)
+impl TryFrom<PolySerde> for Poly {
+    type Error = FilterError;
+
+    fn try_from(p: PolySerde) -> Result<Self, Self::Error> {
+        Self::try_new(p.coeffs)
     }
 }
 
@@ -86,6 +88,39 @@ impl Poly {
             coeffs.push(0.0);
         }
         Self { coeffs }
+    }
+
+    /// Creates a validated polynomial from ascending coefficients, rejecting non-finite values.
+    ///
+    /// An empty vector is interpreted as the zero polynomial `[0.0]`. Leading zeros are stripped.
+    ///
+    /// # Arguments
+    /// * `coeffs` – coefficients `[c_0, c_1, ..., c_n]` in ascending order of powers.
+    ///
+    /// # Returns
+    /// The normalized polynomial.
+    ///
+    /// # Errors
+    /// Returns [`FilterError::InvalidCoefficients`] if any coefficient is `NaN` or `±Inf`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use filter_design::math::poly::Poly;
+    ///
+    /// let p = Poly::try_new(vec![1.0, 2.0, 0.0])?;
+    /// assert_eq!(p.coeffs(), &[1.0, 2.0]);
+    /// assert!(Poly::try_new(vec![1.0, f64::NAN]).is_err());
+    /// assert!(Poly::try_new(vec![f64::INFINITY]).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn try_new(coeffs: Vec<f64>) -> FilterResult<Self> {
+        if !coeffs.iter().all(|c| c.is_finite()) {
+            return Err(FilterError::InvalidCoefficients {
+                context: "Poly::try_new: coefficients must be finite",
+            });
+        }
+        Ok(Self::new(coeffs))
     }
 
     /// The zero polynomial $P(s) = 0$.
@@ -415,8 +450,6 @@ impl Poly {
         let div_deg = divisor.degree();
         let div_lead = divisor.leading_coeff();
         let mut rem = self.coeffs.clone();
-        let max_coeff = rem.iter().fold(0.0_f64, |acc, &c| acc.max(c.abs()));
-        let noise_tol = 1e-13 * max_coeff;
 
         if self.degree() < div_deg {
             return Ok((Self::zero(), Self::new(rem)));
@@ -424,23 +457,29 @@ impl Poly {
 
         let quot_len = self.degree() - div_deg + 1;
         let mut quot = vec![0.0; quot_len];
+        // Track per-coefficient accumulated magnitudes so frequency-scaled polynomials
+        // (e.g. (s + 1e4)^4) never drop valid high-degree terms during Euclidean reduction.
+        let mut scale: Vec<f64> = rem.iter().map(|c| c.abs()).collect();
 
         for k in (0..quot_len).rev() {
             let lead = rem[k + div_deg];
-            if lead.abs() <= noise_tol {
-                rem[k + div_deg] = 0.0;
-                continue;
-            }
             let q = lead / div_lead;
             quot[k] = q;
             rem[k + div_deg] = 0.0;
             for (j, &dc) in divisor.coeffs[..div_deg].iter().enumerate() {
-                rem[k + j] -= q * dc;
+                let prod = q * dc;
+                rem[k + j] -= prod;
+                scale[k + j] += prod.abs();
             }
         }
 
-        while rem.len() > 1 && rem.last().is_some_and(|&c| c.abs() <= noise_tol) {
-            rem.pop();
+        while rem.len() > 1 {
+            let idx = rem.len() - 1;
+            if rem[idx].abs() <= 32.0 * f64::EPSILON * scale[idx] {
+                rem.pop();
+            } else {
+                break;
+            }
         }
 
         Ok((Self::new(quot), Self::new(rem)))
@@ -528,20 +567,33 @@ impl Poly {
             _ => {}
         }
 
-        // 2. Normalization and geometric scaling s = R * w to avoid overflow at high degree.
+        // 2. Normalization and log-domain geometric scaling s = R * w to avoid overflow/underflow.
         let lead = reduced[n];
-        let radius = (reduced[0] / lead).abs().powf(1.0 / n as f64);
-        let scale_r = if radius.is_finite() && radius > 0.0 {
-            radius
+        let mut scale_r = if reduced[0] != 0.0 && lead != 0.0 {
+            let ln_r = ((reduced[0].abs().ln() - lead.abs().ln()) / (n as f64)).clamp(-300.0, 300.0);
+            let r = ln_r.exp();
+            if r.is_finite() && r > 0.0 { r } else { 1.0 }
         } else {
             1.0
         };
 
         let mut scaled = vec![0.0_f64; n + 1];
-        let mut pow_r = 1.0_f64;
+        let mut scaling_ok = true;
+        let mut inv_pow = 1.0_f64;
         for k in (0..=n).rev() {
-            scaled[k] = (reduced[k] / lead) / pow_r;
-            pow_r *= scale_r;
+            let val = (reduced[k] / lead) * inv_pow;
+            if !val.is_finite() || (reduced[k] != 0.0 && val == 0.0) {
+                scaling_ok = false;
+                break;
+            }
+            scaled[k] = val;
+            inv_pow /= scale_r;
+        }
+        if !scaling_ok {
+            scale_r = 1.0;
+            for k in 0..=n {
+                scaled[k] = reduced[k] / lead;
+            }
         }
         scaled[n] = 1.0;
 
@@ -869,6 +921,22 @@ mod tests {
             a.div_rem(&Poly::zero()),
             Err(FilterError::DegeneratePolynomial { .. })
         ));
+
+        // Frequency-scaled polynomial division: (s + 1e4)^4 / (s + 1e4) == (s + 1e4)^3.
+        let lin = Poly::new(vec![1e4, 1.0]);
+        let sq = &lin * &lin;
+        let cube = &sq * &lin;
+        let quart = &cube * &lin;
+        let (q_hi, r_hi) = quart.div_rem(&lin).unwrap();
+        assert_eq!(q_hi.degree(), 3);
+        for (&got, &exp) in q_hi.coeffs().iter().zip(cube.coeffs().iter()) {
+            assert_abs_diff_eq!(got, exp, epsilon = 1e-12 * exp.abs().max(1.0));
+        }
+        assert!(r_hi.is_zero() || r_hi.leading_coeff().abs() < 1e-12 * 1e16);
+        let recon_hi = &(&q_hi * &lin) + &r_hi;
+        for (&got, &exp) in recon_hi.coeffs().iter().zip(quart.coeffs().iter()) {
+            assert_abs_diff_eq!(got, exp, epsilon = 1e-12 * exp.abs().max(1.0));
+        }
     }
 
     #[test]

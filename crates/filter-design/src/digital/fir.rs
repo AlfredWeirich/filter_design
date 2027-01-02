@@ -1631,30 +1631,12 @@ impl FirFilter {
                 let win = &input[(i + 1 - m)..=i];
                 out[i] = match self.symmetry {
                     FirSymmetry::Symmetric => {
-                        let mut acc = if has_center {
-                            center_tap * win[pairs]
-                        } else {
-                            0.0
-                        };
-                        for k in 0..pairs {
-                            acc += taps[k] * (win[k] + win[m - 1 - k]);
-                        }
-                        acc
+                        dot_symmetric_unrolled(&taps[..pairs], win, center_tap, has_center)
                     }
                     FirSymmetry::Antisymmetric => {
-                        let mut acc = 0.0;
-                        for k in 0..pairs {
-                            acc += taps[k] * (win[m - 1 - k] - win[k]);
-                        }
-                        acc
+                        dot_antisymmetric_unrolled(&taps[..pairs], win)
                     }
-                    FirSymmetry::General => {
-                        let mut acc = 0.0;
-                        for (k, &h) in taps.iter().enumerate() {
-                            acc += h * win[m - 1 - k];
-                        }
-                        acc
-                    }
+                    FirSymmetry::General => dot_general_rev_unrolled(taps, win),
                 };
             }
         }
@@ -1751,13 +1733,10 @@ impl FirFilter {
         let t_len = taps.len();
         let center_tap = taps[delay];
 
+        let half_taps = &taps[..delay];
         for (i, dst) in out.iter_mut().enumerate().take(n) {
             let win = &padded[i..(i + t_len)];
-            let mut acc = center_tap * win[delay];
-            for k in 0..delay {
-                acc += taps[k] * (win[k] + win[t_len - 1 - k]);
-            }
-            *dst = acc;
+            *dst = dot_symmetric_unrolled(half_taps, win, center_tap, true);
         }
         Ok(())
     }
@@ -1843,6 +1822,61 @@ impl FirFilter {
         Ok(out)
     }
 
+    /// Forward-backward zero-phase offline filtering (`|H(e^{jω})|²`, zero phase shift) for
+    /// **any** FIR filter — including even-length (type-II/IV), antisymmetric, and minimum-phase
+    /// filters that [`Self::filter_zero_phase`] cannot shift by an integer delay.
+    ///
+    /// Applies odd-reflection edge padding of length `min(3 * num_taps, input.len() - 1)` on both
+    /// ends, runs the filter forward, reverses, runs it backward, and returns the central `input.len()`
+    /// samples.
+    ///
+    /// # Arguments
+    /// * `input` - Input signal (at least 2 samples for filters with `num_taps > 1`).
+    ///
+    /// # Returns
+    /// The zero-phase filtered signal with the same length as `input`.
+    ///
+    /// # Errors
+    /// [`FilterError::SignalTooShort`] if `num_taps > 1` and `input.len() < 2`.
+    ///
+    /// # Examples
+    /// ```
+    /// use filter_design::FirFilter;
+    ///
+    /// // Works on even-length (type-II) FIR filters where `filter_zero_phase` is rejected.
+    /// let even = FirFilter::from_taps(vec![0.5, 0.5])?;
+    /// let ramp: Vec<f64> = (0..16).map(f64::from).collect();
+    /// let y = even.filtfilt(&ramp)?;
+    /// assert_eq!(y.len(), ramp.len());
+    /// assert!((y[8] - ramp[8]).abs() < 1e-12);
+    /// assert!(even.filtfilt(&[1.0]).is_err());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn filtfilt(&self, input: &[f64]) -> FilterResult<Vec<f64>> {
+        let n = input.len();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if self.taps.len() == 1 {
+            let g2 = self.taps[0] * self.taps[0];
+            return Ok(input.iter().map(|&x| x * g2).collect());
+        }
+        if n < 2 {
+            return Err(FilterError::SignalTooShort { len: n, min_len: 2 });
+        }
+
+        let pad = (3 * self.taps.len()).min(n - 1);
+        let mut padded = Vec::with_capacity(n + 2 * pad);
+        fill_odd_padded(&mut padded, input, pad);
+        let mut fwd = self.filter_causal(&padded);
+        fwd.reverse();
+        let mut bwd = self.filter_causal(&fwd);
+        bwd.reverse();
+        bwd.copy_within(pad..(pad + n), 0);
+        bwd.truncate(n);
+        Ok(bwd)
+    }
+
     /// Creates a stateful overlap-save FFT convolver for this filter.
     ///
     /// # Examples
@@ -1897,9 +1931,18 @@ impl FirFilter {
         let pairs = len / 2;
         let has_center = !len.is_multiple_of(2);
         let center_tap = if has_center { self.taps[pairs] } else { 0.0 };
-        let half_taps = self.taps[..pairs].to_vec();
-        let mut taps_rev = self.taps;
-        taps_rev.reverse();
+        let half_taps = if self.symmetry == FirSymmetry::General {
+            Vec::new()
+        } else {
+            self.taps[..pairs].to_vec()
+        };
+        let taps_rev = if self.symmetry == FirSymmetry::General {
+            let mut v = self.taps;
+            v.reverse();
+            v
+        } else {
+            Vec::new()
+        };
 
         StreamingFir {
             taps_rev,
@@ -2255,6 +2298,95 @@ impl StreamingFir {
     }
 }
 
+/// 4-accumulator unrolled dot product for symmetric linear-phase FIR filters.
+///
+/// Breaks the serial IEEE-754 `fadd` dependency chain so out-of-order CPUs keep
+/// multiple FMA pipes saturated even without `-ffast-math`.
+#[inline]
+fn dot_symmetric_unrolled(
+    half_taps: &[f64],
+    window: &[f64],
+    center_tap: f64,
+    has_center: bool,
+) -> f64 {
+    let m = window.len();
+    let pairs = half_taps.len();
+    let mut a0 = if has_center {
+        center_tap * window[pairs]
+    } else {
+        0.0
+    };
+    let mut a1 = 0.0;
+    let mut a2 = 0.0;
+    let mut a3 = 0.0;
+    let mut k = 0usize;
+    let limit = pairs & !3;
+    while k < limit {
+        a0 += half_taps[k] * (window[k] + window[m - 1 - k]);
+        a1 += half_taps[k + 1] * (window[k + 1] + window[m - 2 - k]);
+        a2 += half_taps[k + 2] * (window[k + 2] + window[m - 3 - k]);
+        a3 += half_taps[k + 3] * (window[k + 3] + window[m - 4 - k]);
+        k += 4;
+    }
+    let mut acc = (a0 + a1) + (a2 + a3);
+    while k < pairs {
+        acc += half_taps[k] * (window[k] + window[m - 1 - k]);
+        k += 1;
+    }
+    acc
+}
+
+/// 4-accumulator unrolled dot product for antisymmetric linear-phase FIR filters.
+#[inline]
+fn dot_antisymmetric_unrolled(half_taps: &[f64], window: &[f64]) -> f64 {
+    let m = window.len();
+    let pairs = half_taps.len();
+    let mut a0 = 0.0;
+    let mut a1 = 0.0;
+    let mut a2 = 0.0;
+    let mut a3 = 0.0;
+    let mut k = 0usize;
+    let limit = pairs & !3;
+    while k < limit {
+        a0 += half_taps[k] * (window[m - 1 - k] - window[k]);
+        a1 += half_taps[k + 1] * (window[m - 2 - k] - window[k + 1]);
+        a2 += half_taps[k + 2] * (window[m - 3 - k] - window[k + 2]);
+        a3 += half_taps[k + 3] * (window[m - 4 - k] - window[k + 3]);
+        k += 4;
+    }
+    let mut acc = (a0 + a1) + (a2 + a3);
+    while k < pairs {
+        acc += half_taps[k] * (window[m - 1 - k] - window[k]);
+        k += 1;
+    }
+    acc
+}
+
+/// 4-accumulator unrolled reversed dot product for general (asymmetric) FIR filters.
+#[inline]
+fn dot_general_rev_unrolled(taps: &[f64], window: &[f64]) -> f64 {
+    let m = taps.len();
+    let mut a0 = 0.0;
+    let mut a1 = 0.0;
+    let mut a2 = 0.0;
+    let mut a3 = 0.0;
+    let mut k = 0usize;
+    let limit = m & !3;
+    while k < limit {
+        a0 += taps[k] * window[m - 1 - k];
+        a1 += taps[k + 1] * window[m - 2 - k];
+        a2 += taps[k + 2] * window[m - 3 - k];
+        a3 += taps[k + 3] * window[m - 4 - k];
+        k += 4;
+    }
+    let mut acc = (a0 + a1) + (a2 + a3);
+    while k < m {
+        acc += taps[k] * window[m - 1 - k];
+        k += 1;
+    }
+    acc
+}
+
 #[inline]
 fn eval_fir_window(
     window: &[f64],
@@ -2264,26 +2396,9 @@ fn eval_fir_window(
     center_tap: f64,
     has_center: bool,
 ) -> f64 {
-    let m = window.len();
     match symmetry {
-        FirSymmetry::Symmetric => {
-            let mut acc = if has_center {
-                center_tap * window[half_taps.len()]
-            } else {
-                0.0
-            };
-            for (k, &h) in half_taps.iter().enumerate() {
-                acc += h * (window[k] + window[m - 1 - k]);
-            }
-            acc
-        }
-        FirSymmetry::Antisymmetric => {
-            let mut acc = 0.0;
-            for (k, &h) in half_taps.iter().enumerate() {
-                acc += h * (window[m - 1 - k] - window[k]);
-            }
-            acc
-        }
+        FirSymmetry::Symmetric => dot_symmetric_unrolled(half_taps, window, center_tap, has_center),
+        FirSymmetry::Antisymmetric => dot_antisymmetric_unrolled(half_taps, window),
         FirSymmetry::General => {
             let mut a0 = 0.0;
             let mut a1 = 0.0;

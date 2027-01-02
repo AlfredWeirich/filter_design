@@ -345,4 +345,44 @@ fn serde_roundtrips_preserve_values_and_reject_invalid_invariants() {
 
     let empty_fir = Val::Map(alloc::vec![(Val::Str("taps".to_string()), Val::Seq(Vec::new()))]);
     assert!(FirFilter::deserialize(ValDe(empty_fir)).is_err());
+
+    let poly = crate::math::poly::Poly::try_new(alloc::vec![1.0, -2.0, 3.0]).unwrap();
+    assert_eq!(roundtrip(&poly), poly);
+
+    let nan_poly = Val::Map(alloc::vec![(
+        Val::Str("coeffs".to_string()),
+        Val::Seq(alloc::vec![Val::F64(1.0), Val::F64(f64::NAN)]),
+    )]);
+    assert!(crate::math::poly::Poly::deserialize(ValDe(nan_poly)).is_err());
+
+    let inf_poly = Val::Map(alloc::vec![(
+        Val::Str("coeffs".to_string()),
+        Val::Seq(alloc::vec![Val::F64(f64::INFINITY)]),
+    )]);
+    assert!(crate::math::poly::Poly::deserialize(ValDe(inf_poly)).is_err());
+
+    let empty_sos = Val::Map(alloc::vec![(
+        Val::Str("sections".to_string()),
+        Val::Seq(Vec::new()),
+    )]);
+    assert!(SosFilter::deserialize(ValDe(empty_sos)).is_err());
+
+    let improper_azpk = Val::Map(alloc::vec![
+        (
+            Val::Str("zeros".to_string()),
+            Val::Seq(alloc::vec![Val::Seq(alloc::vec![
+                Val::F64(-1.0),
+                Val::F64(0.0)
+            ])]),
+        ),
+        (Val::Str("poles".to_string()), Val::Seq(Vec::new())),
+        (Val::Str("gain".to_string()), Val::F64(1.0)),
+    ]);
+    assert!(AnalogZpk::deserialize(ValDe(improper_azpk)).is_err());
+
+    let zero_den_dtf = Val::Map(alloc::vec![
+        (Val::Str("b".to_string()), Val::Seq(alloc::vec![Val::F64(1.0)])),
+        (Val::Str("a".to_string()), Val::Seq(alloc::vec![Val::F64(0.0)])),
+    ]);
+    assert!(DigitalTf::deserialize(ValDe(zero_den_dtf)).is_err());
 }

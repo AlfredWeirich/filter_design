@@ -22,10 +22,12 @@ use core::f64::consts::PI;
 use num_complex::Complex64;
 
 use crate::digital::bilinear::{
-    design_digital_allpass_1st_zpk, design_digital_allpass_2nd_zpk, design_digital_zpk,
+    design_digital_allpass_1st_zpk, design_digital_allpass_2nd_zpk, design_digital_zpk_log_gain,
 };
 use crate::digital::biquad::Biquad;
-use crate::digital::zpk2sos::{SosPairing, zpk2sos, zpk2sos_with_pairing};
+use crate::digital::zpk2sos::{
+    SosPairing, zpk_parts_to_sos_log_gain, zpk2sos, zpk2sos_with_pairing,
+};
 use crate::error::{FilterError, FilterResult};
 use crate::order::{FilterMaskSpec, OrderEstimate, OrderFamily, estimate_filter_order};
 #[allow(unused_imports)]
@@ -249,8 +251,11 @@ impl SosFilter {
         band: FilterBand,
         sample_rate_hz: f64,
     ) -> FilterResult<Self> {
-        let zpk = design_digital_zpk(family, order, band, sample_rate_hz)?;
-        Self::from_digital_zpk(&zpk)
+        let (zeros, poles, gain_sign, ln_abs_gain) =
+            design_digital_zpk_log_gain(family, order, band, sample_rate_hz)?;
+        let sections =
+            zpk_parts_to_sos_log_gain(&zeros, &poles, gain_sign, ln_abs_gain, SosPairing::Nearest)?;
+        Ok(Self { sections })
     }
 
     /// Designs a minimum-order digital SOS filter from a digital tolerance mask
@@ -1281,9 +1286,12 @@ impl StreamingSos {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn set_steady_state(&mut self, x0: f64) {
-        let unit_zi = self.filter.steady_state_zi();
-        for (state, zi) in self.states.iter_mut().zip(unit_zi.iter()) {
-            *state = [zi[0] * x0, zi[1] * x0];
+        let mut dc_scale = x0;
+        for (sec, state) in self.filter.sections.iter().zip(self.states.iter_mut()) {
+            let s_zi = sec.steady_state_zi();
+            *state = [s_zi[0] * dc_scale, s_zi[1] * dc_scale];
+            let g = sec.dc_gain();
+            dc_scale = if g.is_finite() { dc_scale * g } else { 0.0 };
         }
     }
 
@@ -1310,8 +1318,17 @@ impl StreamingSos {
         for (sec, state) in self.filter.sections.iter().zip(self.states.iter_mut()) {
             let (b, a) = sec.coeffs();
             let y = b[0] * x + state[0];
-            state[0] = b[1] * x - a[1] * y + state[1];
-            state[1] = b[2] * x - a[2] * y;
+            let mut s0 = b[1] * x - a[1] * y + state[1];
+            let mut s1 = b[2] * x - a[2] * y;
+            // Flush subnormal states to zero to avoid microcode stalls during silence.
+            if s0.abs() < 1e-300 {
+                s0 = 0.0;
+            }
+            if s1.abs() < 1e-300 {
+                s1 = 0.0;
+            }
+            state[0] = s0;
+            state[1] = s1;
             x = y;
         }
         x
@@ -1418,7 +1435,8 @@ impl StreamingSos {
     /// ```
     #[inline]
     pub fn process_sample_f32(&mut self, x: f32) -> f32 {
-        self.process_sample(f64::from(x)) as f32
+        let y = self.process_sample(f64::from(x)) as f32;
+        if y.abs() < f32::MIN_POSITIVE { 0.0 } else { y }
     }
 
     /// Filters an `f32` slice *in place* (internal `f64` states, allocation-free).

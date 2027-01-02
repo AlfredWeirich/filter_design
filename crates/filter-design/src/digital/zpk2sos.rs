@@ -137,26 +137,51 @@ pub fn zpk2sos(zpk: &DigitalZpk) -> FilterResult<Vec<Biquad>> {
 /// # Ok::<(), Box<dyn std::error::Error>>(())
 /// ```
 pub fn zpk2sos_with_pairing(zpk: &DigitalZpk, pairing: SosPairing) -> FilterResult<Vec<Biquad>> {
-    if zpk.zeros().len() > zpk.poles().len() {
+    let (sign, ln_abs_gain) = if zpk.gain() == 0.0 {
+        (0.0, f64::NEG_INFINITY)
+    } else {
+        (zpk.gain().signum(), zpk.gain().abs().ln())
+    };
+    zpk_parts_to_sos_log_gain(zpk.zeros(), zpk.poles(), sign, ln_abs_gain, pairing)
+}
+
+/// Internal log-gain SOS factorizer that avoids scalar `f64` gain underflow/overflow at high
+/// orders and extreme normalized cutoffs.
+pub(crate) fn zpk_parts_to_sos_log_gain(
+    zeros: &[Complex64],
+    poles: &[Complex64],
+    gain_sign: f64,
+    ln_abs_gain: f64,
+    pairing: SosPairing,
+) -> FilterResult<Vec<Biquad>> {
+    if zeros.len() > poles.len() {
         return Err(FilterError::ImproperTransferFunction {
-            num_zeros: zpk.zeros().len(),
-            num_poles: zpk.poles().len(),
+            num_zeros: zeros.len(),
+            num_poles: poles.len(),
         });
     }
-    if zpk.poles().is_empty() {
-        return Ok(vec![Biquad::new([zpk.gain(), 0.0, 0.0], [1.0, 0.0, 0.0])?]);
+    if poles.is_empty() {
+        let g = if gain_sign == 0.0 {
+            0.0
+        } else {
+            gain_sign * ln_abs_gain.exp()
+        };
+        if gain_sign != 0.0 && !g.is_finite() {
+            return Err(FilterError::InvalidTransferGain(g));
+        }
+        return Ok(vec![Biquad::new([g, 0.0, 0.0], [1.0, 0.0, 0.0])?]);
     }
 
-    let (complex_poles, mut real_poles) = split_conjugate_pairs(zpk.poles())?;
-    let (mut complex_zeros, mut finite_real_zeros) = split_conjugate_pairs(zpk.zeros())?;
+    let (complex_poles, mut real_poles) = split_conjugate_pairs(poles)?;
+    let (mut complex_zeros, mut finite_real_zeros) = split_conjugate_pairs(zeros)?;
 
     if pairing == SosPairing::Minimal {
-        let mut zero_poles = real_poles.iter().filter(|p| p.abs() <= 1e-14).count();
-        let mut zero_zeros = finite_real_zeros
+        let zero_poles = real_poles.iter().filter(|p| p.abs() <= 1e-14).count();
+        let zero_zeros = finite_real_zeros
             .iter()
             .filter(|z| z.abs() <= 1e-14)
             .count();
-        let mut cancel = zero_poles.min(zero_zeros);
+        let cancel = zero_poles.min(zero_zeros);
         if cancel > 0 {
             let mut rem_p = cancel;
             real_poles.retain(|p| {
@@ -167,8 +192,6 @@ pub fn zpk2sos_with_pairing(zpk: &DigitalZpk, pairing: SosPairing) -> FilterResu
                     true
                 }
             });
-            zero_poles -= cancel;
-            let _ = zero_poles;
             let mut rem_z = cancel;
             finite_real_zeros.retain(|z| {
                 if rem_z > 0 && z.abs() <= 1e-14 {
@@ -178,13 +201,17 @@ pub fn zpk2sos_with_pairing(zpk: &DigitalZpk, pairing: SosPairing) -> FilterResu
                     true
                 }
             });
-            zero_zeros -= cancel;
-            let _ = zero_zeros;
-            cancel = 0;
-            let _ = cancel;
         }
         if complex_poles.is_empty() && real_poles.is_empty() {
-            return Ok(vec![Biquad::new([zpk.gain(), 0.0, 0.0], [1.0, 0.0, 0.0])?]);
+            let g = if gain_sign == 0.0 {
+                0.0
+            } else {
+                gain_sign * ln_abs_gain.exp()
+            };
+            if gain_sign != 0.0 && !g.is_finite() {
+                return Err(FilterError::InvalidTransferGain(g));
+            }
+            return Ok(vec![Biquad::new([g, 0.0, 0.0], [1.0, 0.0, 0.0])?]);
         }
     }
 
@@ -201,15 +228,15 @@ pub fn zpk2sos_with_pairing(zpk: &DigitalZpk, pairing: SosPairing) -> FilterResu
 
     // Joint pole pool sorted ascending by magnitude; `.pop()` yields the
     // pole closest to the unit circle (most critical) first. After `.reverse()` it comes last.
-    let mut poles: Vec<PoleItem> = Vec::with_capacity(complex_poles.len() + real_poles.len());
-    poles.extend(complex_poles.into_iter().map(PoleItem::Complex));
-    poles.extend(real_poles.into_iter().map(PoleItem::Real));
-    poles.sort_by(|a, b| a.radius().total_cmp(&b.radius()));
+    let mut pole_pool: Vec<PoleItem> = Vec::with_capacity(complex_poles.len() + real_poles.len());
+    pole_pool.extend(complex_poles.into_iter().map(PoleItem::Complex));
+    pole_pool.extend(real_poles.into_iter().map(PoleItem::Real));
+    pole_pool.sort_by(|a, b| a.radius().total_cmp(&b.radius()));
 
     let mut sections = Vec::with_capacity(total_poles.div_ceil(2));
 
-    while let Some(item) = poles.pop() {
-        let rem_deg_after = poles
+    while let Some(item) = pole_pool.pop() {
+        let rem_deg_after = pole_pool
             .iter()
             .map(|p| match p {
                 PoleItem::Complex(_) => 2,
@@ -229,7 +256,7 @@ pub fn zpk2sos_with_pairing(zpk: &DigitalZpk, pairing: SosPairing) -> FilterResu
                 sections.push(Biquad::new(b, a)?);
             }
             PoleItem::Real(p1) => {
-                let best_real_partner = poles
+                let best_real_partner = pole_pool
                     .iter()
                     .enumerate()
                     .filter_map(|(idx, it)| match it {
@@ -251,7 +278,7 @@ pub fn zpk2sos_with_pairing(zpk: &DigitalZpk, pairing: SosPairing) -> FilterResu
                     let a = [1.0, -p1, 0.0];
                     sections.push(Biquad::new(b, a)?);
                 } else if let Some((partner_idx, p2, _)) = best_real_partner {
-                    poles.remove(partner_idx);
+                    pole_pool.remove(partner_idx);
                     let a = [1.0, -(p1 + p2), p1 * p2];
                     let b = pick_zero_quad(
                         Complex64::new(p1, 0.0),
@@ -267,12 +294,12 @@ pub fn zpk2sos_with_pairing(zpk: &DigitalZpk, pairing: SosPairing) -> FilterResu
 
     sections.reverse();
 
-    if zpk.gain() == 0.0 {
+    if gain_sign == 0.0 {
         sections[0].scale_b(0.0);
         return Ok(sections);
     }
 
-    distribute_and_polish_gain(zpk, &mut sections);
+    distribute_and_polish_gain_log(zeros, poles, gain_sign, ln_abs_gain, &mut sections);
     Ok(sections)
 }
 
@@ -342,8 +369,8 @@ fn take_nearest_real_token(
 
 /// Builds a frequency grid logarithmically refined near DC and Nyquist, including
 /// neighborhoods of all pole and zero angles, for robust $L_\infty$ scaling.
-fn build_scaling_omegas(zpk: &DigitalZpk) -> Vec<f64> {
-    let mut omegas = Vec::with_capacity(260 + 3 * (zpk.poles().len() + zpk.zeros().len()));
+fn build_scaling_omegas_from_parts(zeros: &[Complex64], poles: &[Complex64]) -> Vec<f64> {
+    let mut omegas = Vec::with_capacity(260 + 3 * (poles.len() + zeros.len()));
     omegas.push(0.0);
     omegas.push(PI);
 
@@ -358,7 +385,7 @@ fn build_scaling_omegas(zpk: &DigitalZpk) -> Vec<f64> {
     for j in 0..=64 {
         omegas.push(PI * j as f64 / 64.0);
     }
-    for &p in zpk.poles().iter().chain(zpk.zeros().iter()) {
+    for &p in poles.iter().chain(zeros.iter()) {
         let w0 = p.arg().abs().clamp(0.0, PI);
         let bw = (1.0 - p.norm()).abs().max(1e-6);
         omegas.push(w0);
@@ -368,30 +395,55 @@ fn build_scaling_omegas(zpk: &DigitalZpk) -> Vec<f64> {
     omegas
 }
 
+/// Evaluates `ln |H(e^{j omega})|` in log-magnitude domain to avoid underflow/overflow at high orders.
+fn zpk_ln_magnitude(zeros: &[Complex64], poles: &[Complex64], ln_gain: f64, omega: f64) -> f64 {
+    let (s, c) = omega.sin_cos();
+    let z_w = Complex64::new(c, s);
+    let mut acc = ln_gain;
+    for &z in zeros {
+        let d = (z_w - z).norm();
+        if d == 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        acc += d.ln();
+    }
+    for &p in poles {
+        let d = (z_w - p).norm();
+        if d == 0.0 {
+            return f64::INFINITY;
+        }
+        acc -= d.ln();
+    }
+    acc
+}
+
 /// Performs cumulative $L_\infty$ node scaling across all intermediate cascade nodes
-/// and polishes the last section at the peak of the ZPK magnitude response.
-fn distribute_and_polish_gain(zpk: &DigitalZpk, sections: &mut [Biquad]) {
+/// in log-magnitude domain and polishes the last section at the peak of the response.
+fn distribute_and_polish_gain_log(
+    zeros: &[Complex64],
+    poles: &[Complex64],
+    sign: f64,
+    ln_gain: f64,
+    sections: &mut [Biquad],
+) {
     let k_len = sections.len();
     if k_len == 1 {
-        sections[0].scale_b(zpk.gain());
+        sections[0].scale_b(sign * ln_gain.exp());
         return;
     }
 
-    let test_omegas = build_scaling_omegas(zpk);
-    let mut g_target = 0.0_f64;
+    let test_omegas = build_scaling_omegas_from_parts(zeros, poles);
+    let mut ln_target = f64::NEG_INFINITY;
     let mut w_best = 0.0_f64;
     for &w in &test_omegas {
-        let mag = zpk.magnitude(w);
-        if mag > g_target {
-            g_target = mag;
+        let lm = zpk_ln_magnitude(zeros, poles, ln_gain, w);
+        if lm.is_finite() && lm > ln_target {
+            ln_target = lm;
             w_best = w;
         }
     }
 
-    let ln_gain = zpk.gain().abs().ln();
-    let sign = zpk.gain().signum();
-
-    if !g_target.is_finite() || g_target <= 0.0 {
+    if !ln_target.is_finite() {
         let s_each = (ln_gain / k_len as f64).exp();
         for sec in sections.iter_mut() {
             sec.scale_b(s_each);
@@ -400,28 +452,38 @@ fn distribute_and_polish_gain(zpk: &DigitalZpk, sections: &mut [Biquad]) {
         return;
     }
 
-    let ln_target = g_target.ln();
-    let mut cum_h = vec![Complex64::new(1.0, 0.0); test_omegas.len()];
-    let mut applied_scales = vec![1.0_f64; k_len - 1];
+    // Store cumulative section responses in log-magnitude to prevent overflow/underflow
+    // across very high-order cascades (e.g. LR128).
+    let mut cum_ln = vec![0.0_f64; test_omegas.len()];
+    let mut applied_ln = vec![0.0_f64; k_len - 1];
     let mut log_s_sum = 0.0_f64;
     let mut ok = true;
 
-    for (m, applied) in applied_scales.iter_mut().enumerate() {
-        let mut peak_m = 0.0_f64;
-        for (ch, &w) in cum_h.iter_mut().zip(&test_omegas) {
-            *ch *= sections[m].freq_response(w);
-            peak_m = peak_m.max(ch.norm());
+    for (m, applied) in applied_ln.iter_mut().enumerate() {
+        let mut peak_ln = f64::NEG_INFINITY;
+        for (cln, &w) in cum_ln.iter_mut().zip(&test_omegas) {
+            let mag = sections[m].freq_response(w).norm();
+            if mag > 0.0 && mag.is_finite() {
+                *cln += mag.ln();
+                if *cln > peak_ln {
+                    peak_ln = *cln;
+                }
+            } else if mag == 0.0 {
+                *cln = f64::NEG_INFINITY;
+            }
         }
         let desired_ln_m = ln_target * ((m + 1) as f64 / k_len as f64);
-        if peak_m.is_finite() && peak_m > 1e-300 {
-            let ln_s = desired_ln_m - peak_m.ln();
+        if peak_ln.is_finite() {
+            let ln_s = desired_ln_m - peak_ln;
             if (-700.0..=700.0).contains(&ln_s) {
                 let s_m = ln_s.exp();
                 sections[m].scale_b(s_m);
-                for ch in &mut cum_h {
-                    *ch *= s_m;
+                for cln in &mut cum_ln {
+                    if cln.is_finite() {
+                        *cln += ln_s;
+                    }
                 }
-                *applied = s_m;
+                *applied = ln_s;
                 log_s_sum += ln_s;
             } else {
                 ok = false;
@@ -435,8 +497,8 @@ fn distribute_and_polish_gain(zpk: &DigitalZpk, sections: &mut [Biquad]) {
         sections[k_len - 1].scale_b(sign * ln_last.exp());
     } else {
         // Fallback: undo cumulative intermediate scaling and distribute logarithmically evenly.
-        for (sec, &s_m) in sections.iter_mut().zip(&applied_scales) {
-            sec.scale_b(1.0 / s_m);
+        for (sec, &ln_s) in sections.iter_mut().zip(&applied_ln) {
+            sec.scale_b((-ln_s).exp());
         }
         let s_each = (ln_gain / k_len as f64).exp();
         for sec in sections.iter_mut() {
@@ -445,15 +507,15 @@ fn distribute_and_polish_gain(zpk: &DigitalZpk, sections: &mut [Biquad]) {
         sections[0].scale_b(sign);
     }
 
-    // Fine adjustment of the last section at the peak of the ZPK magnitude response.
-    let target_h = zpk.freq_response(w_best);
-    let actual_h = sections.iter().fold(Complex64::new(1.0, 0.0), |acc, s| {
-        acc * s.freq_response(w_best)
+    // Fine adjustment of the last section at the peak of the magnitude response.
+    let actual_ln = sections.iter().fold(0.0_f64, |acc, s| {
+        let m = s.freq_response(w_best).norm();
+        if m > 0.0 { acc + m.ln() } else { f64::NEG_INFINITY }
     });
-    if target_h.norm() > 0.0 && actual_h.norm() > 0.0 {
-        let corr = (target_h / actual_h).re;
-        if corr.is_finite() && (corr - 1.0).abs() < 1e-4 {
-            sections[k_len - 1].scale_b(corr);
+    if ln_target.is_finite() && actual_ln.is_finite() {
+        let diff = ln_target - actual_ln;
+        if diff.abs() < 1e-4 {
+            sections[k_len - 1].scale_b(diff.exp());
         }
     }
 }
@@ -530,5 +592,31 @@ mod tests {
                 assert_abs_diff_eq!(db_got, db_ref, epsilon = 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn log_gain_sos_design_avoids_underflow_at_high_order_low_cutoff() {
+        let fs = 96_000.0;
+        let sos = crate::SosFilter::design(
+            FilterFamily::LinkwitzRiley,
+            128,
+            FilterBand::Lowpass { cutoff_hz: 20.0 },
+            fs,
+        )
+        .unwrap();
+        assert_eq!(sos.sections().len(), 64);
+        let dc = sos.magnitude_hz(0.0, fs).unwrap();
+        assert_abs_diff_eq!(dc, 1.0, epsilon = 1e-6);
+
+        // Scalar ZPK endpoint must reject gain underflow rather than returning a dead 0-gain filter.
+        assert!(matches!(
+            design_digital_zpk(
+                FilterFamily::LinkwitzRiley,
+                128,
+                FilterBand::Lowpass { cutoff_hz: 20.0 },
+                fs,
+            ),
+            Err(FilterError::InvalidTransferGain(0.0))
+        ));
     }
 }

@@ -229,7 +229,10 @@ pub fn estimate_filter_order(
 
     let from_warped = |w: f64| -> f64 {
         match fs_opt {
-            Some(fs) => (w.atan() * fs) / PI,
+            Some(fs) => {
+                let f = (w.atan() * fs) / PI;
+                f.min(0.5 * fs * (1.0 - 2.0 * f64::EPSILON))
+            }
             None => w / TAU,
         }
     };
@@ -423,18 +426,20 @@ pub fn estimate_filter_order(
         WarpedEdges::Bandpass { wp1, wp2 } => {
             let w0_sq = wp1 * wp2;
             let half_bc = 0.5 * (wp2 - wp1) * gamma;
-            let rad = (half_bc * half_bc + w0_sq).sqrt();
+            let high_w = half_bc.hypot(w0_sq.sqrt()) + half_bc;
+            let low_w = w0_sq / high_w;
             FilterBand::Bandpass {
-                low_hz: from_warped(rad - half_bc),
-                high_hz: from_warped(rad + half_bc),
+                low_hz: from_warped(low_w),
+                high_hz: from_warped(high_w),
             }
         }
         WarpedEdges::Bandstop { w0_sq, bw_pass } => {
             let half_bc = 0.5 * (bw_pass / gamma);
-            let rad = (half_bc * half_bc + w0_sq).sqrt();
+            let high_w = half_bc.hypot(w0_sq.sqrt()) + half_bc;
+            let low_w = w0_sq / high_w;
             FilterBand::Bandstop {
-                low_hz: from_warped(rad - half_bc),
-                high_hz: from_warped(rad + half_bc),
+                low_hz: from_warped(low_w),
+                high_hz: from_warped(high_w),
             }
         }
     };
@@ -519,18 +524,16 @@ fn estimate_bessel_order_and_gamma(
     gpass_db: f64,
     gstop_db: f64,
 ) -> FilterResult<(usize, f64)> {
-    let target_pass = 10.0_f64.powf(-gpass_db / 20.0);
-    for order in 1..=MAX_BESSEL_ORDER {
+    let target_pass = (-gpass_db * LN_10 / 20.0).exp();
+    'order_loop: for order in 1..=MAX_BESSEL_ORDER {
         let proto = besselap(order, BesselNorm::Cutoff3dB)?;
         let mut lo = 0.0_f64;
         let mut hi = 1.0_f64;
         while proto.magnitude_omega(hi) > target_pass {
             hi *= 2.0;
             if hi > 1e6 {
-                return Err(FilterError::ConvergenceFailure {
-                    context: "besselord Klammersuche",
-                    iterations: 64,
-                });
+                // Skip low orders that cannot bracket extreme passband attenuation (e.g. > 120 dB).
+                continue 'order_loop;
             }
         }
         for _ in 0..64 {
@@ -598,8 +601,7 @@ pub fn besselord(spec: &FilterMaskSpec) -> FilterResult<OrderEstimate> {
 
 /// Designs a purely analogue filter directly from a tolerance mask (`sample_rate_hz == None`).
 ///
-/// For digital masks with `sample_rate_hz == Some(fs)`, use the digital
-/// SOS design function in phase 4.
+/// For digital masks with `sample_rate_hz == Some(fs)`, use [`crate::SosFilter::design_from_mask`].
 ///
 /// # Examples
 ///
@@ -990,5 +992,37 @@ mod tests {
 
         let sub = crate::SosFilter::design(est.family, est.order - 1, est.band, fs).unwrap();
         assert!(-sub.magnitude_db_hz(5_000.0, fs).unwrap() < 40.0);
+
+        // Wideband bandpass with tiny gpass_db must not cancel low_hz to 0.0.
+        let wide_bp = FilterMaskSpec {
+            edges: BandEdgesSpec::Bandpass {
+                stop_low_hz: 10.0,
+                pass_low_hz: 100.0,
+                pass_high_hz: 10_000.0,
+                stop_high_hz: 20_000.0,
+            },
+            gpass_db: 1e-4,
+            gstop_db: 40.0,
+            sample_rate_hz: Some(48_000.0),
+        };
+        let est_bp = buttord(&wide_bp).unwrap();
+        if let FilterBand::Bandpass { low_hz, high_hz } = est_bp.band {
+            assert!(low_hz > 0.0 && low_hz < high_hz && high_hz < 24_000.0);
+        } else {
+            panic!("expected bandpass estimate");
+        }
+
+        // Extreme passband attenuation (> 120 dB) must skip order 1 instead of aborting early.
+        let deep_bessel = FilterMaskSpec {
+            edges: BandEdgesSpec::Lowpass {
+                pass_hz: 1_000.0,
+                stop_hz: 2_000.0,
+            },
+            gpass_db: 130.0,
+            gstop_db: 150.0,
+            sample_rate_hz: None,
+        };
+        let est_db = besselord(&deep_bessel).unwrap();
+        assert!(est_db.order >= 2);
     }
 }
