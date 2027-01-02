@@ -16,7 +16,7 @@ use crate::digital::fir_opt::{
     validate_gaussian_std, validate_tukey_alpha,
 };
 use crate::error::{FilterError, FilterResult};
-use crate::math::fft::{Radix2FftPlan, fft_in_place};
+use crate::math::fft::{RealFftPlan, fft_in_place};
 use crate::order::{BandEdgesSpec, FilterMaskSpec};
 #[allow(unused_imports)]
 use crate::prelude::*;
@@ -2309,7 +2309,9 @@ fn eval_fir_window(
 /// Fast stateful overlap-save FFT convolver for long FIR filters.
 ///
 /// After construction, [`Self::process_into`] is completely allocation-free and supports
-/// arbitrary chunk sizes.
+/// arbitrary chunk sizes. Internally it uses an `(N / 2)`-packed [`RealFftPlan`] with the
+/// `1 / N` inverse-FFT normalization pre-multiplied into the kernel spectrum so the hot path
+/// needs neither full complex spectra nor a per-block scaling loop.
 ///
 /// # Examples
 ///
@@ -2325,9 +2327,13 @@ fn eval_fir_window(
 /// ```
 #[derive(Debug, Clone)]
 pub struct FirConvolver {
-    plan: Radix2FftPlan,
+    plan: RealFftPlan,
+    /// Pre-scaled (`1 / fft_size`) Hermitian R2C spectrum of the zero-padded FIR taps.
     h_spec: Vec<Complex64>,
-    work: Vec<Complex64>,
+    /// Frequency-domain scratch buffer of length `fft_size / 2 + 1`.
+    spec: Vec<Complex64>,
+    /// Real time-domain block scratch buffer of length `fft_size`.
+    time_buf: Vec<f64>,
     history: Vec<f64>,
     num_taps: usize,
     block_step: usize,
@@ -2385,18 +2391,27 @@ impl FirConvolver {
     }
 
     fn build(filter: &FirFilter, fft_size: usize) -> Self {
-        let plan = Radix2FftPlan::new(fft_size).unwrap_or_else(|_| unreachable!());
-        let mut h_spec = vec![Complex64::new(0.0, 0.0); fft_size];
-        for (dst, &h) in h_spec.iter_mut().zip(filter.taps()) {
-            dst.re = h;
+        let plan = RealFftPlan::new(fft_size).unwrap_or_else(|_| unreachable!());
+        let spec_len = plan.spectrum_len();
+        let mut time_buf = vec![0.0_f64; fft_size];
+        time_buf[..filter.num_taps()].copy_from_slice(filter.taps());
+
+        let mut h_spec = vec![Complex64::new(0.0, 0.0); spec_len];
+        let _ = plan.rfft(&time_buf, &mut h_spec);
+
+        // Fold the `1 / fft_size` IFFT normalization into the kernel spectrum once at setup time.
+        let inv_n = 1.0 / (fft_size as f64);
+        for c in &mut h_spec {
+            *c *= inv_n;
         }
-        plan.fft_in_place(&mut h_spec);
+
         let overlap = filter.num_taps().saturating_sub(1);
         let block_step = fft_size - overlap;
         Self {
             plan,
             h_spec,
-            work: vec![Complex64::new(0.0, 0.0); fft_size],
+            spec: vec![Complex64::new(0.0, 0.0); spec_len],
+            time_buf,
             history: vec![0.0; overlap],
             num_taps: filter.num_taps(),
             block_step,
@@ -2417,7 +2432,7 @@ impl FirConvolver {
     /// ```
     #[inline]
     pub fn fft_size(&self) -> usize {
-        self.plan.len()
+        self.plan.fft_size()
     }
 
     /// Maximum number of new samples per FFT block (`fft_size - (num_taps - 1)`).
@@ -2506,38 +2521,25 @@ impl FirConvolver {
             });
         }
         let overlap = self.history.len();
-        let fft_size = self.plan.len();
+        let fft_size = self.plan.fft_size();
         let mut offset = 0usize;
 
         while offset < input.len() {
             let chunk_len = (input.len() - offset).min(self.block_step);
             let chunk = &input[offset..offset + chunk_len];
 
-            for (dst, &h) in self.work[..overlap].iter_mut().zip(self.history.iter()) {
-                *dst = Complex64::new(h, 0.0);
-            }
-            for (dst, &x) in self.work[overlap..overlap + chunk_len]
-                .iter_mut()
-                .zip(chunk.iter())
-            {
-                *dst = Complex64::new(x, 0.0);
-            }
-            for dst in &mut self.work[(overlap + chunk_len)..fft_size] {
-                *dst = Complex64::new(0.0, 0.0);
-            }
+            self.time_buf[..overlap].copy_from_slice(&self.history);
+            self.time_buf[overlap..overlap + chunk_len].copy_from_slice(chunk);
+            self.time_buf[(overlap + chunk_len)..fft_size].fill(0.0);
 
-            self.plan.fft_in_place(&mut self.work);
-            for (w, &hs) in self.work.iter_mut().zip(self.h_spec.iter()) {
+            self.plan.rfft(&self.time_buf, &mut self.spec)?;
+            for (w, &hs) in self.spec.iter_mut().zip(self.h_spec.iter()) {
                 *w *= hs;
             }
-            self.plan.ifft_in_place(&mut self.work);
+            self.plan.irfft_unscaled(&mut self.spec, &mut self.time_buf)?;
 
-            for (dst, src) in out[offset..offset + chunk_len]
-                .iter_mut()
-                .zip(&self.work[overlap..overlap + chunk_len])
-            {
-                *dst = src.re;
-            }
+            out[offset..offset + chunk_len]
+                .copy_from_slice(&self.time_buf[overlap..overlap + chunk_len]);
 
             if overlap > 0 {
                 if chunk_len >= overlap {
@@ -3354,6 +3356,31 @@ mod tests {
         }
         assert!(FirConvolver::with_fft_size(&sym_odd, 128).is_err());
         assert!(FirConvolver::with_fft_size(&sym_odd, 300).is_err());
+
+        // Asymmetric (General) filters across small and medium explicit FFT sizes (N = 2, 4, 8, 16)
+        // verify R2C/C2R conjugation and pre-scaled 1/N kernel accuracy against direct StreamingFir.
+        let asym2 = FirFilter::from_taps(vec![0.75, -0.35]).unwrap();
+        let mut ref2 = vec![0.0; 64];
+        asym2.streaming().process_into(&long32k[..64], &mut ref2).unwrap();
+        for &fft_sz in &[2, 4, 8, 16] {
+            let mut c2 = FirConvolver::with_fft_size(&asym2, fft_sz).unwrap();
+            let got = c2.convolve_causal(&long32k[..64]);
+            for (a, b) in got.iter().zip(&ref2) {
+                assert_abs_diff_eq!(a, b, epsilon = 1e-12);
+            }
+        }
+
+        let asym7 = FirFilter::from_taps(vec![1.0, -0.42, 0.19, 0.71, -0.15, 0.08, -0.31]).unwrap();
+        assert_eq!(asym7.symmetry(), FirSymmetry::General);
+        let mut ref7 = vec![0.0; 256];
+        asym7.streaming().process_into(&long32k[..256], &mut ref7).unwrap();
+        for &fft_sz in &[8, 16, 32, 64] {
+            let mut c7 = FirConvolver::with_fft_size(&asym7, fft_sz).unwrap();
+            let got = c7.convolve_causal(&long32k[..256]);
+            for (a, b) in got.iter().zip(&ref7) {
+                assert_abs_diff_eq!(a, b, epsilon = 1e-12);
+            }
+        }
     }
 
     #[test]

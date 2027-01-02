@@ -36,7 +36,8 @@ Design, analysis and optimisation of **analog filters** and **digital IIR and FI
 - **Automatic order estimation (`*ord`):** `buttord`, `cheb1ord`, `cheb2ord`, `ellipord`, `besselord` (`OrderFamily::Bessel`) for analog and pre-warped digital tolerance masks.
 - **Complete representation triangle (`tf`, `zpk`, `sos`):** `AnalogTf`, `DigitalTf`, `zpk2tf`, `tf2zpk`, `analog_zpk2tf`, `analog_tf2zpk`, `tf2sos`, `tf2sos_with_pairing`, `sos2tf`, `sos2zpk` as well as batch `freqs` / `freqz` and continuous/discrete impulse and step responses (`impulse_response`, `step_response`).
 - **Digital IIR pipeline & audio cookbook:** Scale-invariant bilinear transform, `zpk2sos_with_pairing` (`SosPairing::{Nearest, KeepOdd, Minimal}` + cumulative $L_\infty$ node scaling), complete `Biquad` toolkit (`peaking`, `low_shelf`, `high_shelf`, `allpass`, `lowpass_q`, `highpass_q`, `bandpass_skirt`, `bandpass_peak`, `iirnotch`, `iirpeak`), `iircomb` (`CombKind::{Notch, Peak}`), `SosFilter`, causal real-time `StreamingSos` (*Direct Form II Transposed*) and zero-phase `filtfilt` (`FiltfiltConfig`, `PadType::{Odd, Even, Constant, None}`, Gustafsson `FiltfiltMethod::Gust`).
-- **Linear-phase & optimal digital FIR filters (`digital::fir`, `digital::fir_opt`):** Windowed-sinc synthesis (`FirFilter`) for `LP`, `HP`, `BP`, `BS` with 10 windows (`Rectangular`, `Hann`, `Hamming`, `Blackman`, `BlackmanHarris`, `Kaiser`, `Tukey`, `FlatTop`, `Gaussian`, `DolphChebyshev`), cached `FirSymmetry` (`Symmetric`, `Antisymmetric`, `General`), `kaiserord`, `design_from_mask`, weighted least squares (`firls`, type I–IV), Parks-McClellan/Remez (`remez`, `remezord`, `design_remez_from_mask`, Hilbert, differentiator), homomorphic minimum-phase transform (`minimum_phase`, `to_minimum_phase`), FFT batch `freqz_fft`, branch-free `StreamingFir` with symmetry folding, allocation-free `filter_causal_into` / `filter_zero_phase_with_scratch` and an overlap-save FFT convolver (`FirConvolver`).
+- **Linear-phase & optimal digital FIR filters (`digital::fir`, `digital::fir_opt`):** Windowed-sinc synthesis (`FirFilter`) for `LP`, `HP`, `BP`, `BS` with 10 windows (`Rectangular`, `Hann`, `Hamming`, `Blackman`, `BlackmanHarris`, `Kaiser`, `Tukey`, `FlatTop`, `Gaussian`, `DolphChebyshev`), cached `FirSymmetry` (`Symmetric`, `Antisymmetric`, `General`), `kaiserord`, `design_from_mask`, weighted least squares (`firls`, type I–IV), Parks-McClellan/Remez (`remez`, `remezord`, `design_remez_from_mask`, Hilbert, differentiator), homomorphic minimum-phase transform (`minimum_phase`, `to_minimum_phase`), FFT batch `freqz_fft`, branch-free `StreamingFir` with symmetry folding, allocation-free `filter_causal_into` / `filter_zero_phase_with_scratch` and a real-FFT overlap-save convolver (`FirConvolver` using `RealFftPlan` with `1 / N` pre-scaled into the kernel spectrum).
+- **Zero-allocation FFT primitives (`math::fft`):** `fft_in_place` (iterative radix-2 Cooley–Tukey + exact Bluestein chirp-z for arbitrary lengths) and precomputed `RealFftPlan` (`N/2`-packed R2C/C2R `rfft`, `irfft`, `irfft_unscaled`, completely `no_std` + `alloc` compatible with no external FFT dependencies).
 - **Multirate DSP & `f32` real-time streaming (`digital::multirate`, `StreamingSos`, `StreamingFir`):** Doubly mirrored, allocation-free `PolyphaseFir` engine (`1/M`, `L`, `L/M`) as well as `upfirdn`, `resample_poly`, `resample_poly_with_fir`, `decimate_fir` and `decimate_zero_phase_iir`; `process_sample_f32` / `process_chunk_f32` / `process_into_f32` with internal `f64` state arithmetic.
 - **`#![no_std]` + `alloc` & optional `serde`:** By default `default = ["std"]`; with `--no-default-features` the entire DSP crate runs purely in `no_std` + `alloc` (via `libm`). Optional feature `serde` with invariant checks on deserialization.
 - **Optional feature `fitting` (via [`chifit`](https://crates.io/crates/chifit)):**
@@ -223,7 +224,7 @@ fn main() -> FilterResult<()> {
     assert_eq!(lp.linear_phase_delay_samples(), Some(40.0));
 
     let est = kaiserord(60.0, 1_500.0, fs)?;
-    println!("kaiserord(60 dB, 1.5 kHz): {} Taps, β = {:.2}", est.num_taps, est.beta);
+    println!("kaiserord(60 dB, 1.5 kHz): {} taps, β = {:.2}", est.num_taps, est.beta);
 
     let spec = FilterMaskSpec {
         edges: BandEdgesSpec::Lowpass {
@@ -258,6 +259,32 @@ fn main() -> FilterResult<()> {
     let mut fft_out = vec![0.0; signal.len()];
     conv.convolve_causal_into(&signal, &mut fft_out)?;
     assert_eq!(fft_out.len(), signal.len());
+    Ok(())
+}
+```
+
+#### 2.3 Precomputed real-valued FFT (`RealFftPlan`)
+
+For custom frequency-domain DSP or fast convolution without external FFT crates, `filter_design::math::fft::RealFftPlan` computes allocation-free `R2C` and `C2R` transforms via `N / 2` complex packing (plus `irfft_unscaled` when `1 / N` is folded into a fixed kernel spectrum):
+
+```rust
+use filter_design::FilterResult;
+use filter_design::math::fft::RealFftPlan;
+use num_complex::Complex64;
+
+fn main() -> FilterResult<()> {
+    let plan = RealFftPlan::new(16)?;
+    let input: Vec<f64> = (0..16).map(|n| (n as f64 * 0.4).sin()).collect();
+    let mut spectrum = vec![Complex64::new(0.0, 0.0); plan.spectrum_len()];
+
+    plan.rfft(&input, &mut spectrum)?;
+
+    // Scaled round trip (1 / N normalization applied automatically):
+    let mut restored = vec![0.0; plan.fft_size()];
+    plan.irfft(&mut spectrum, &mut restored)?;
+    for (a, b) in input.iter().zip(&restored) {
+        assert!((a - b).abs() < 1e-12);
+    }
     Ok(())
 }
 ```
@@ -350,7 +377,7 @@ cargo run -p filter_design --example 03_fir_windowed_sinc -- --save-html /tmp/fi
 | Module | Responsibility |
 | :--- | :--- |
 | `error` | Unified error type `FilterError` (`thiserror`) & `FilterResult<T>`. |
-| `math` | Elliptic integrals (AGM, Carlson), Jacobi functions, polynomial arithmetic (Aberth-Ehrlich) & FFT/IFFT (radix-2 + Bluestein). |
+| `math` | Elliptic integrals (AGM, Carlson), Jacobi functions, polynomial arithmetic (Aberth-Ehrlich) & FFT/IFFT (`fft_in_place` radix-2 + Bluestein, `RealFftPlan` `N/2`-packed R2C/C2R). |
 | `zpk` | `AnalogZpk`, `DigitalZpk`, analytic group delay, phase unwrapping & `log_freq_grid`. |
 | `prototypes` | Normalised low-pass prototypes for all 6 filter families. |
 | `transform` | Analog frequency transformations (`lp2lp`, `lp2hp`, `lp2bp`, `lp2bs`) & 1st/2nd-order all-pass. |

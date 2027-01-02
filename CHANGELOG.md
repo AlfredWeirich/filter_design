@@ -2,6 +2,12 @@
 
 Alle wesentlichen Änderungen an `filter_design` und `filter_design_lsp` werden in dieser Datei dokumentiert.
 
+## [filter_design 0.4.2] - 2027-01-02
+
+### Hinzugefügt & Optimiert
+- **Reelle FFT (`RealFftPlan` in `src/math/fft.rs`):** Vorberechneter, allokations- und trigonometriefreier Real-to-Complex- / Complex-to-Real-Radix-2-Plan per $N/2$-Packing (`rfft`, `irfft`, `irfft_unscaled`, `fft_size`, `spectrum_len`), vollständig `no_std` + `alloc`-kompatibel ohne externe FFT-Abhängigkeit.
+- **`FirConvolver`-Beschleunigung (`src/digital/fir.rs`):** Umstellung der Overlap-Save-Faltung auf `RealFftPlan` (nur $N/2 + 1$ hermitesche Frequenzbins statt komplexer $N$-Punkt-FFT, Slice-`memcpy`/`memset` statt `Complex64`-Kopierschleifen) sowie einmaliges Einmultiplizieren der `1 / N`-IFFT-Normierung in das Kernelspektrum `h_spec` (`irfft_unscaled` im Hot-Path ohne Skalierungsschleife).
+
 ## [filter_design 0.4.1 / filter_design_lsp 0.3.1] - 2026-12-31
 
 ### Behoben

@@ -14,7 +14,7 @@ Cargo workspace for the design, analysis, simulation and nonlinear optimisation 
 
 | Crate (crates.io) | Path | Contents & default features | README |
 | :--- | :--- | :--- | :--- |
-| **`filter_design`** | `crates/filter-design` | Analog ZPK prototypes (6 families), `*ord` incl. `besselord`, `TF`/`ZPK`/`SOS` converters, `freqs`/`freqz`/impulse and step responses, RBJ cookbook & `iirnotch`/`iirpeak`/`iircomb`, digital IIR (`SosFilter`, `SosPairing`, `StreamingSos` `f64`/`f32`, `filtfilt` incl. `PadType` & `Gust`), linear-phase & optimal FIR (`FirFilter`, `FirSymmetry`, 10 Fenster, `kaiserord`, `firls`, `remez`, `remezord`, `minimum_phase`, `freqz_fft`, `StreamingFir` `f64`/`f32`, `FirConvolver`), multirate (`PolyphaseFir`, `upfirdn`, `resample_poly`, `decimate_*`), `no_std` + `alloc` (`default = ["std"]`), optional `serde`. Optional (`features = ["fitting"]`): Brent extremum search & parametric EQ fitting v2 (unbounded, mixed topologies). | [crates/filter-design/README.md](crates/filter-design/README.md) |
+| **`filter_design`** | `crates/filter-design` | Analog ZPK prototypes (6 families), `*ord` incl. `besselord`, `TF`/`ZPK`/`SOS` converters, `freqs`/`freqz`/impulse and step responses, RBJ cookbook & `iirnotch`/`iirpeak`/`iircomb`, digital IIR (`SosFilter`, `SosPairing`, `StreamingSos` `f64`/`f32`, `filtfilt` incl. `PadType` & `Gust`), linear-phase & optimal FIR (`FirFilter`, `FirSymmetry`, 10 windows, `kaiserord`, `firls`, `remez`, `remezord`, `minimum_phase`, `freqz_fft`, `StreamingFir` `f64`/`f32`, real-FFT `FirConvolver`), zero-allocation `RealFftPlan` (`N/2`-packed R2C/C2R), multirate (`PolyphaseFir`, `upfirdn`, `resample_poly`, `decimate_*`), `no_std` + `alloc` (`default = ["std"]`), optional `serde`. Optional (`features = ["fitting"]`): Brent extremum search & parametric EQ fitting v2 (unbounded, mixed topologies). | [crates/filter-design/README.md](crates/filter-design/README.md) |
 | **`filter_design_lsp`** | `crates/filter-design-lsp` | Passive LC ladder synthesis (Darlington/Fujisawa, even-order Cauer/Chebyshev-II type B/C, T/Pi, `PiSection`/`pi_chain`/`cascade_coupled`, acceptor/rejector circuits, baffle step, bridged-T all-pass, E6..E96 incl. `C1 \|\| C2`, losses incl. `with_inductor_losses_scaled`), `.frd`/`.zma` I/O incl. minimum-phase reconstruction, loudspeaker driver models (Leach, `EddyLr2`, bass reflex), Zobel/L-pad, 2-/3-way crossover simulation (electrical & acoustic incl. off-axis angle/reverse null, Monte Carlo tolerance analysis, FFT time domain with Bluestein FFT), LTspice/ngspice `.cir` export (`to_spice_netlist`), automatic schematics (ASCII/SVG/`RawImage`, feature `schematic`) and `chifit` optimisation (5-/6-/7-parameter `.zma` fit, unbounded & acoustic crossover optimiser, discrete E-series polishing, `default = ["fitting", "schematic"]`). Re-exports the required types from `filter_design`. | [crates/filter-design-lsp/README.md](crates/filter-design-lsp/README.md) |
 | **`filter_design_measure`** | `crates/filter-design-measure` | Acoustic & electrical measurement (`default = []`): Farina log sweep incl. inverse filter & THD/$k_2$/$k_3$, MLS (`4..=20`, FHT), white/pink noise, Welch $H_1(f)$ & coherence, quasi-anechoic gating, fractional-octave smoothing, shunt impedance → `.zma`, WAV I/O, `.cal` compensation, loopback latency calibration, optional `cpal` backend (`audio`) and direct `filter_design_lsp` integration (`fitting`). | [crates/filter-design-measure/README.md](crates/filter-design-measure/README.md) |
 
@@ -41,7 +41,7 @@ filter_design_lsp = "0.3"
 
 ## All examples (`examples/`)
 
-All 8 examples use [`cartesius`](https://crates.io/crates/cartesius) (GUI, `-- --browser`, `-- --save-html out.html`; LC examples additionally `-- --save-svg out.svg`).
+All 9 examples use [`cartesius`](https://crates.io/crates/cartesius) (GUI, `-- --browser`, `-- --save-html out.html`; LC examples additionally `-- --save-svg out.svg`).
 
 ### `filter_design`
 - `01_prototype_comparison` — Comparison of all 6 filter families (N = 4, f<sub>c</sub> = 1 kHz)
@@ -55,21 +55,26 @@ All 8 examples use [`cartesius`](https://crates.io/crates/cartesius) (GUI, `-- -
 - `04_fourth_order_three_way_speaker_crossover` — Real 3-way LR4 crossover, **4th order** (24 dB/oct) incl. transient burst currents
 - `05_chifit_driver_and_crossover_opt` *(Feature `fitting`)* — 5-parameter driver fit, Zobel tuning & 3-way post-optimisation
 
+### `filter_design_measure`
+- `01_loudspeaker_measurement` — Complete CLI measurement tool (`sweep`, `noise`, `mls`, `impedance`, `loopback`, `devices`) with built-in loudspeaker + room simulator, offline WAV I/O, live `cpal` capture (`--features audio`), automatic `EddyLr2` driver fit (`--features fitting`), `.frd`/`.zma`/`.wav` export and 2×2 `cartesius` dashboards
+
 ```bash
 cargo run -p filter_design --example 03_fir_windowed_sinc
 cargo run -p filter_design_lsp --example 04_fourth_order_three_way_speaker_crossover
 cargo run -p filter_design_lsp --example 05_chifit_driver_and_crossover_opt -- --browser
+cargo run --release -p filter_design_measure --example 01_loudspeaker_measurement
 ```
 
 ---
 
 ## Publishing to crates.io
 
-Because of the workspace dependency, the base crate must be published first:
+Because of the workspace dependencies, publish in dependency order:
 
 ```bash
 cargo publish -p filter_design
 cargo publish -p filter_design_lsp
+cargo publish -p filter_design_measure
 ```
 
 ---
