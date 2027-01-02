@@ -72,6 +72,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     // ------------------------------------------------------------------------
     // Part 1: Automatic tolerance-mask sizing (*ord) across all 4 band types
     // ------------------------------------------------------------------------
+    // 1a) Steep lowpass mask (transition ratio 1.5): Elliptic achieves the lowest possible order
+    //     because it uses equiripple in both passband (<= 0.5 dB) and stopband (>= 50 dB).
     let lp_spec = FilterMaskSpec {
         edges: BandEdgesSpec::Lowpass {
             pass_hz: 1_200.0,
@@ -82,6 +84,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         // Setting `sample_rate_hz` enables digital bilinear pre-warping of the mask edges.
         sample_rate_hz: Some(fs_audio),
     };
+    // 1b) Highpass mask: Chebyshev Type II keeps the passband completely monotonic while placing
+    //     transmission zeros in the stopband below 2.2 kHz.
     let hp_spec = FilterMaskSpec {
         edges: BandEdgesSpec::Highpass {
             stop_hz: 2_200.0,
@@ -91,6 +95,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         gstop_db: 45.0,
         sample_rate_hz: Some(fs_audio),
     };
+    // 1c) Telephony/speech bandpass (300..3400 Hz): analog lp2bp doubles the prototype order N_proto
+    //     to total digital order 2 * N_proto, creating two conjugate pole pairs per prototype pole.
     let bp_spec = FilterMaskSpec {
         edges: BandEdgesSpec::Bandpass {
             pass_low_hz: 300.0,
@@ -102,6 +108,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         gstop_db: 45.0,
         sample_rate_hz: Some(fs_audio),
     };
+    // 1d) Narrow 50 Hz mains-hum notch: analog lp2bs likewise doubles N_proto -> 2 * N_proto.
     let bs_spec = FilterMaskSpec {
         edges: BandEdgesSpec::Bandstop {
             pass_low_hz: 40.0,
@@ -114,7 +121,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         sample_rate_hz: Some(fs_audio),
     };
 
-    // Estimate the lowest order for each family and immediately synthesize its digital SOS chain.
+    // Estimate the lowest order for each family (`*ord`) and immediately synthesize its digital SOS chain.
     let (lp_est, lp_sos) = SosFilter::design_from_mask(OrderFamily::Elliptic, &lp_spec)?;
     let (hp_est, hp_sos) = SosFilter::design_from_mask(OrderFamily::Chebyshev2, &hp_spec)?;
     let (bp_est, bp_sos) = SosFilter::design_from_mask(OrderFamily::Chebyshev1, &bp_spec)?;
@@ -235,7 +242,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         noisy.push(r_wave + hum_50 + hf_320);
     }
 
-    // Build a composite filter by cascading the biquad sections of a 50 Hz notch and 110 Hz LP.
+    // Build a composite filter by cascading the biquad sections of a 50 Hz notch (suppresses
+    // power-line interference) and a 110 Hz 4th-order Butterworth lowpass (suppresses 320 Hz
+    // muscle/EMI noise while retaining the QRS diagnostic bandwidth).
     let notch = SosFilter::design(
         FilterFamily::Butterworth,
         2,
@@ -251,17 +260,22 @@ fn main() -> Result<(), Box<dyn Error>> {
         FilterBand::Lowpass { cutoff_hz: 110.0 },
         fs_ecg,
     )?;
+    // Concatenating section lists yields an exact series cascade H_total(z) = H_notch(z) * H_lp(z).
     let mut combined_sections = notch.sections().to_vec();
     combined_sections.extend_from_slice(lp_ecg.sections());
     let ecg_filter = SosFilter::from_sections(combined_sections)?;
 
-    // Run causal real-time filtering vs. offline forward-backward zero-phase filtering.
+    // Run causal real-time filtering vs. offline forward-backward zero-phase filtering:
+    // - `StreamingSos` processes strictly forward in time -> introduces nonlinear phase lag (~3.5 ms).
+    // - `filtfilt` runs forward then time-reversed backward with odd-reflected boundary padding ->
+    //   cancels all phase shift (`∠H_eff = 0`, 0.00 ms peak lag) at the cost of squaring `|H|^2`.
     let mut stream = ecg_filter.streaming();
     let mut causal = vec![0.0; n_ecg];
     stream.process_into(&noisy, &mut causal)?;
     let zero_phase = ecg_filter.filtfilt(&noisy)?;
 
-    // Locate the middle R-peak (centered near 150 ms) to quantify timing skew caused by phase lag.
+    // Locate the middle R-peak (centered near 150 ms, well away from start/end boundaries)
+    // to quantify the timing distortion introduced by causal IIR group delay.
     let win = (0.120 * fs_ecg) as usize..(0.200 * fs_ecg) as usize;
     let peak_time_ms = |sig: &[f64]| -> f64 {
         let (idx, _) = sig[win.clone()]

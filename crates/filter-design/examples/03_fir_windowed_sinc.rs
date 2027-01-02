@@ -70,6 +70,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     // ------------------------------------------------------------------------
     // Panel 1: Window comparison (fixed 65-tap lowpass at 2 kHz)
     // ------------------------------------------------------------------------
+    // Every window trades transition-band width (main-lobe width) against stopband attenuation
+    // (peak sidelobe height): Rectangular gives the narrowest transition (~-21 dB stopband),
+    // Blackman-Harris pushes sidelobes below -92 dB with a wider transition, and Kaiser lets
+    // you dial the exact trade-off continuously via β.
     let win_defs: &[(&str, FirWindow, [u8; 3])] = &[
         ("Rectangular", FirWindow::Rectangular, [148, 163, 184]),
         ("Hann", FirWindow::Hann, [66, 165, 245]),
@@ -116,6 +120,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     // ------------------------------------------------------------------------
     // Panel 2: Automatic Kaiser mask design across LP, HP, BP, and BS @ 60 dB
     // ------------------------------------------------------------------------
+    // `FirFilter::design_from_mask` estimates `(num_taps, beta)` via `kaiserord`, forces odd
+    // Type-I symmetry (so HP and BS have no forced Nyquist null), and refines the tap count
+    // until both passband ripple and stopband attenuation are strictly met at the band edges.
     let mask_defs: &[(&str, BandEdgesSpec, [u8; 3])] = &[
         (
             "LP (1.5 / 3.0 kHz)",
@@ -206,6 +213,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     // ------------------------------------------------------------------------
     // Panel 3: Constant FIR group delay vs. dispersive Elliptic IIR group delay
     // ------------------------------------------------------------------------
+    // Compare a linear-phase Kaiser FIR against an Elliptic IIR sized to the exact same mask:
+    // the IIR needs only order N = 5 (3 biquads) instead of 119 FIR taps, but its poles near
+    // the unit circle create a pronounced group-delay peak right at the 1.5 kHz passband edge.
     let lp_spec = FilterMaskSpec {
         edges: BandEdgesSpec::Lowpass {
             pass_hz: 1_500.0,
@@ -270,6 +280,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     // ------------------------------------------------------------------------
     // Panel 4: Time-domain Gaussian pulse + 10 kHz tone interference test
     // ------------------------------------------------------------------------
+    // A smooth Gaussian pulse is broad-band up to ~1.5 kHz (inside the passband), while the
+    // superimposed 10 kHz sine lies deep inside the stopband and should vanish cleanly.
     let n_sig = 360usize; // 7.5 ms at 48 kHz
     let center = 140.0;
     let input: Vec<f64> = (0..n_sig)
@@ -279,16 +291,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         })
         .collect();
 
-    // An 81-tap symmetric FIR lowpass has a constant delay of (81 - 1) / 2 = 40 samples.
+    // An 81-tap symmetric FIR lowpass has an exact constant delay of (81 - 1) / 2 = 40 samples (~0.83 ms).
     let fir_demo = FirFilter::design(
         81,
         FilterBand::Lowpass { cutoff_hz: 2_500.0 },
         FS,
         FirWindow::Kaiser { beta: 6.5 },
     )?;
+    // Causal FIR preserves pulse symmetry completely, shifting the whole pulse by +40 samples.
     let fir_causal = fir_demo.filter_causal(&input);
-    // `filter_zero_phase` compensates the 40-sample delay without double-passing the magnitude.
+    // `filter_zero_phase` removes the exact 40-sample linear-phase delay with reflection padding
+    // without running twice, so the effective magnitude stays |H| (unlike IIR `filtfilt` -> |H|^2).
     let fir_zp = fir_demo.filter_zero_phase(&input)?;
+    // Causal Elliptic IIR suppresses the 10 kHz tone with far fewer ops, but its nonlinear phase
+    // disperses the pulse into asymmetric post-ringing.
     let mut iir_causal = input.clone();
     iir_lp.streaming().process_chunk_in_place(&mut iir_causal);
 

@@ -6,7 +6,7 @@
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-Cargo workspace for the design, analysis, simulation and nonlinear optimisation of **analog filters**, **digital IIR and FIR filters**, and **real-world lossy passive LC filters and loudspeaker crossovers** in pure, safe Rust – with no C/Fortran dependencies.
+Cargo workspace for the design, analysis, simulation, measurement and nonlinear optimisation of **analog filters**, **digital IIR, FIR and FFT-convolution filters**, **multirate resamplers**, and **real-world lossy passive LC filters and loudspeaker crossovers** in pure, safe Rust – with no C/Fortran dependencies.
 
 ---
 
@@ -41,12 +41,13 @@ filter_design_lsp = "0.3"
 
 ## All examples (`examples/`)
 
-All 9 examples use [`cartesius`](https://crates.io/crates/cartesius) (GUI, `-- --browser`, `-- --save-html out.html`; LC examples additionally `-- --save-svg out.svg`).
+All 10 examples use [`cartesius`](https://crates.io/crates/cartesius) (GUI, `-- --browser`, `-- --save-html out.html`; LC examples additionally `-- --save-svg out.svg`).
 
 ### `filter_design`
 - `01_prototype_comparison` — Comparison of all 6 filter families (N = 4, f<sub>c</sub> = 1 kHz)
 - `02_band_transforms_and_filtfilt` — Mask-based design (`*ord`) for LP/HP/BP/BS & ECG test signal (`StreamingSos` vs. `filtfilt`)
 - `03_fir_windowed_sinc` — Linear-phase FIR filters (window comparison, Kaiser mask design, group delay & pulse comparison)
+- `04_real_fft_convolver_and_optimal_fir` — Optimal FIR (`remez`, `firls`, `to_minimum_phase`), `RealFftPlan` (`rfft` / `irfft_unscaled`) & streaming real-FFT `FirConvolver` benchmark
 
 ### `filter_design_lsp`
 - `01_lc_losses_and_eseries` — 50 Ω Chebyshev-I LC band-pass (ideal vs. E24 vs. losses)
@@ -60,6 +61,7 @@ All 9 examples use [`cartesius`](https://crates.io/crates/cartesius) (GUI, `-- -
 
 ```bash
 cargo run -p filter_design --example 03_fir_windowed_sinc
+cargo run --release -p filter_design --example 04_real_fft_convolver_and_optimal_fir
 cargo run -p filter_design_lsp --example 04_fourth_order_three_way_speaker_crossover
 cargo run -p filter_design_lsp --example 05_chifit_driver_and_crossover_opt -- --browser
 cargo run --release -p filter_design_measure --example 01_loudspeaker_measurement

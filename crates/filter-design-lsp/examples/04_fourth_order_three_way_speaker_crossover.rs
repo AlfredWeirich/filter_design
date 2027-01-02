@@ -54,12 +54,15 @@ const TITLE: &str = "3-Way Loudspeaker Crossover (LR4, 450 Hz / 3.5 kHz) @ 20 V_
 /// Returns an error if crossover assembly, component label lookup, AC/transient simulation,
 /// extrema search, schematic rendering, chart setup, or output dispatch fails.
 fn main() -> Result<(), Box<dyn Error>> {
+    // Construct the lossy 4th-order LR4 3-way network (all ways in normal `+ / + / +` polarity)
+    // and run an audio-band AC sweep (20 Hz .. 20 kHz, 320 log-spaced points).
     let xo = build_realistic_three_way()?;
     println!("{}", xo.to_ascii_schematic());
     let freqs = log_freq_grid(20.0, 20_000.0, 320)?;
     let sweep = xo.simulate_sweep(&freqs)?;
 
-    // Panel 1: Automatically generated schematic view embedded in the dashboard.
+    // Panel 1: Automatically generated schematic view embedded in the dashboard, showing the
+    // 4-element woofer/tweeter ladders, 8-element cascaded midrange bandpass, L-pads, and Zobels.
     let c_schematic = RawImage::try_new(
         "1. Schematic: 3-Way Loudspeaker Crossover (LR4)",
         1360,
@@ -68,6 +71,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
 
     // Panel 2: Branch voltage gains and complex acoustic sum (dB).
+    // Steep 24 dB/oct LR4 slopes minimize band overlap and keep both crossover points in phase
+    // (`360° ≡ 0°`) so normal polarity sums smoothly despite the -3 dB mid / -4.5 dB tweeter pads.
     let wf_db = sweep.way_gain_db(0)?;
     let mid_db = sweep.way_gain_db(1)?;
     let tw_db = sweep.way_gain_db(2)?;
@@ -107,6 +112,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_linked_x_group("audio");
 
     // Panel 3: Amplifier and branch RMS currents (A) plus amplifier current phase (°).
+    // Shows total amplifier current handoff across the three ways at 20 V_rms (50 W @ 8 Ω),
+    // with the secondary Y-axis tracking reactive phase lag/lead seen by the amplifier output stage.
     let i_amp = sweep.amp_current_rms_amp();
     let i_amp_phase = sweep.amp_current_phase_deg();
     let i_wf = sweep.way_current_rms_amp(0)?;
@@ -162,6 +169,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_linked_x_group("audio");
 
     // Panel 4: Internal component currents discovered dynamically by predicate lookup.
+    // Querying `stages` by component kind/label pattern avoids brittle hardcoded stage names and
+    // lets us compare filter passband inductors, shunt capacitors, Zobel dissipation paths, and
+    // L-pad series resistors on a single current-rating chart.
     let wf_stages = &xo.ways[0].filter.stages;
     let mid_stages = &xo.ways[1].filter.stages;
     let tw_stages = &xo.ways[2].filter.stages;
@@ -177,6 +187,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ),
         (
             0,
+            // Exclude the appended Zobel capacitor so we pick the ladder's main shunt capacitor.
             pick_component_label(wf_stages, |c| {
                 matches!(c, filter_design_lsp::PassiveComponent::Capacitor(cap) if !cap.label.starts_with("Zobel"))
             })?,
@@ -185,6 +196,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ),
         (
             0,
+            // Zobel current rises at high frequencies as it shunts voice-coil inductance L_e.
             pick_component_label(wf_stages, |c| c.label() == "Zobel_R")?,
             "Woofer Zobel".to_owned(),
             [239, 83, 80],
@@ -207,6 +219,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ),
         (
             2,
+            // L-pad series resistor carries full tweeter drive current and absorbs ~4.5 dB of power.
             pick_component_label(tw_stages, |c| c.label() == "LPad_Rser")?,
             "Tweeter L-Pad".to_owned(),
             [171, 71, 188],
@@ -264,6 +277,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_linked_x_group("audio");
 
     // Panel 5: Total input impedance (Ω) and thermal dissipation (W) on a secondary Y-axis.
+    // Compares the worst-case impedance dip (`Z_min`) against real power reaching the voice coils
+    // (`P_drv`) and thermal losses dissipated inside the passive crossover network (`P_loss`).
     let z_mag = sweep.total_impedance_mag_ohm();
     let p_loss = sweep.crossover_loss_watts();
     let p_drivers = sweep.drivers_power_watts();
@@ -338,11 +353,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_linked_x_group("audio");
 
     // Panel 6: Transient time-domain currents for a 6-cycle 450 Hz sine burst at 48 kHz.
+    // Driving right at the lower crossover frequency (f_c1 = 450 Hz) splits input energy across
+    // both woofer and midrange ladders. `simulate_transient` evaluates the exact frequency-domain
+    // admittances (including frequency-dependent Q and Thiele-Small resonance) via Hermitian FFT
+    // convolution, revealing initial turn-on overshoot, dynamic current sharing during the 13.3 ms
+    // burst, and post-burst reactive ringing as energy stored in L/C resonators decays to zero.
     let fs_tr = 48_000.0;
-    let n_tr = 1_200usize; // 25 ms simulation window
+    let n_tr = 1_200usize; // 25 ms simulation window (leaves ~11.7 ms tail to observe ringing)
     // Peak voltage = sqrt(2) * 20 V_rms = 28.28 V_peak.
     let burst = sine_burst(450.0, core::f64::consts::SQRT_2 * 20.0, 6, n_tr, fs_tr)?;
     let tr = xo.simulate_transient(&burst, TransientConfig::new(fs_tr)?)?;
+    // Convert time axis from seconds to milliseconds for readable transient display.
     let to_tr_series = |name: &str, data: &[f64], color: [u8; 3], width: u32| {
         Series::new(
             name,
@@ -396,10 +417,14 @@ fn main() -> Result<(), Box<dyn Error>> {
 /// # Errors
 /// Returns an error if driver parameters, LC synthesis, loss injection, or crossover assembly fails.
 fn build_realistic_three_way() -> Result<MultiWayCrossover, Box<dyn Error>> {
-    // Voltage-source drive (R_s = 0 Ω) representing a modern solid-state power amplifier.
+    // Voltage-source drive (R_s = 0 Ω into 8 Ω nominal load) models a solid-state power amplifier.
+    // Values are kept continuous (no E-series rounding) here to isolate pure 4th-order LR4 + loss
+    // + reactive-driver dynamics before adding quantization tolerances.
     let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
 
-    // Woofer branch: LR4 lowpass at 450 Hz with inductor/capacitor losses and Zobel network.
+    // Woofer branch: 4th-order LR4 lowpass (24 dB/oct) at 450 Hz (`TSeriesFirst` for high
+    // stopband input impedance), realistic inductor/capacitor losses, and Zobel compensation
+    // to cancel the woofer's 1.2 mH voice-coil inductance near and above 450 Hz.
     let woofer_drv = SpeakerDriverLoad::new(
         6.2,
         1.2e-3,
@@ -420,7 +445,9 @@ fn build_realistic_three_way() -> Result<MultiWayCrossover, Box<dyn Error>> {
     .with_load(LoadModel::SpeakerDriver(woofer_drv));
     woofer.append_zobel(wz_r, wz_c)?;
 
-    // Midrange branch: cascaded LR4 highpass (450 Hz) + lowpass (3.5 kHz), -3.0 dB L-pad, Zobel.
+    // Midrange branch: cascaded LR4 highpass (450 Hz) + lowpass (3.5 kHz) yielding 8 reactive
+    // elements, an impedance-neutral -3.0 dB L-pad for sensitivity alignment, and a Zobel network
+    // neutralizing the midrange driver's 0.35 mH inductance.
     let mid_drv = SpeakerDriverLoad::new(
         6.8,
         0.35e-3,
@@ -443,7 +470,9 @@ fn build_realistic_three_way() -> Result<MultiWayCrossover, Box<dyn Error>> {
     mid.append_lpad(3.0, 8.0)?;
     mid.append_zobel(mz_r, mz_c)?;
 
-    // Tweeter branch: LR4 highpass at 3.5 kHz with -4.5 dB impedance-neutral L-pad.
+    // Tweeter branch: 4th-order LR4 highpass (24 dB/oct) at 3.5 kHz with a -4.5 dB L-pad.
+    // The steep 4th-order slope provides strong thermal/excursion protection above the tweeter's
+    // 900 Hz resonance, while its tiny 0.05 mH voice-coil inductance needs no Zobel network.
     let tweeter_drv = SpeakerDriverLoad::new(
         6.4,
         0.05e-3,
@@ -461,7 +490,9 @@ fn build_realistic_three_way() -> Result<MultiWayCrossover, Box<dyn Error>> {
     .with_load(LoadModel::SpeakerDriver(tweeter_drv));
     tweeter.append_lpad(4.5, 8.0)?;
 
-    // All three ways use normal polarity (`+ / + / +`) because LR4 aligns phases at 360° ≡ 0°.
+    // All three ways use normal polarity (`+ / + / +`) because ideal LR4 branches sit at -180°
+    // and +180° (360° ≡ 0° in-phase) at both crossover frequencies, summing constructively with
+    // zero vertical lobe tilt. Driven at 20 V_rms (50 W @ 8 Ω) via 0.08 Ω speaker cable.
     Ok(MultiWayCrossover::three_way(
         20.0,
         0.08,

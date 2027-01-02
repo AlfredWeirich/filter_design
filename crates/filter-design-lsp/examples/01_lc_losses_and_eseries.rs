@@ -56,17 +56,24 @@ const TITLE: &str = "Filter Design - Passive LC Filter: Ideal vs. E24 vs. Losses
 /// Returns an error if ladder synthesis, E-series quantization, loss injection, AC simulation,
 /// schematic rendering, chart setup, or output dispatch fails.
 fn main() -> Result<(), Box<dyn Error>> {
-    // Classic doubly terminated 50 Ω RF/measurement system impedance.
+    // Classic doubly terminated 50 Ω RF/measurement system impedance (R_s = R_L = 50 Ω).
+    // Equal terminations allow maximum power transfer at passband peaks (S_21 = 0 dB) and,
+    // by Orchard's theorem, give zero first-order passband sensitivity to element tolerances.
     let term = TerminationSpec::DoublyTerminated {
         source_ohm: 50.0,
         load_ohm: 50.0,
     };
+    // Bandpass target covering roughly three octaves (geometric center f_0 ≈ 1.255 kHz).
     let band = FilterBand::Bandpass {
         low_hz: 450.0,
         high_hz: 3_500.0,
     };
 
-    // Synthesize the three realism tiers from the same 5th-order Chebyshev I prototype.
+    // Synthesize three progressive realism tiers from the same 5th-order Chebyshev Type I
+    // prototype (0.5 dB passband ripple). The lowpass-to-bandpass transformation doubles the
+    // element count from 5 prototype reactances to 10 elements (5 coupled LC resonator branches).
+    // `TSeriesFirst` starts the ladder with a series LC resonator so out-of-band input impedance
+    // rises toward open circuit rather than shorting the source.
     let ideal = LcFilter::design(
         FilterFamily::Chebyshev1 { ripple_db: 0.5 },
         5,
@@ -74,7 +81,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         term,
         LcTopology::TSeriesFirst,
     )?;
+    // Tier 2: Snap continuous values to IEC 60063 E24 (±5% spacing, ~±2.5% worst-case rounding).
+    // Rounding slightly detunes individual LC resonators and breaks ideal equiripple symmetry.
     let e24 = ideal.quantized(ESeries::E24)?;
+    // Tier 3: Inject parasitic losses into the quantized network:
+    // - Inductors: R_DC = 0.35 Ω (copper winding resistance, dominant at low frequency) plus
+    //   finite Q_L = 45 (frequency-dependent core/AC proximity loss).
+    // - Capacitors: ESR = 0.03 Ω plus dielectric dissipation factor tan(δ) = 0.001.
+    // Finite Q adds broadband insertion loss and rounds the sharp passband corners where
+    // group delay and stored reactive energy peak.
     let e24_lossy = e24
         .clone()
         .with_inductor_losses(0.35, Some(45.0))?
@@ -87,6 +102,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "{:<14} {:>14} {:>14} {:>9}",
         "Component", "Ideal", "E24", "Dev."
     );
+    // Walk both ladders stage-by-stage in lockstep to pair each ideal element with its E24 twin.
     for (st_id, st_e24) in ideal.stages.iter().zip(&e24.stages) {
         let mut c_id = Vec::new();
         let mut c_e24 = Vec::new();
@@ -97,7 +113,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             c_e24.push(component_value_and_unit(c));
         });
         for ((lbl, v_id, unit), (_, v_q, _)) in c_id.into_iter().zip(c_e24) {
+            // Signed percentage error shows which resonators shifted most under E24 snapping.
             let pct = 100.0 * (v_q - v_id) / v_id;
+            // Scale SI Henries -> mH and Farads -> µF for human-readable audio-band values.
             let scale = if unit == "H" { 1e3 } else { 1e6 };
             let prefix = if unit == "H" { "mH" } else { "µF" };
             println!(
@@ -109,11 +127,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    // Wideband grid for full filter skirts and a dense passband grid for ripple inspection.
+    // Use logarithmically spaced frequency grids so Bode plots have uniform density per decade:
+    // a wideband grid for full stopband skirts and a dense passband grid for ripple/corner detail.
     let freqs = log_freq_grid(100.0, 15_000.0, 320)?;
     let pass_freqs = log_freq_grid(350.0, 4_500.0, 260)?;
 
-    // Helper closure computing clamped transducer gain S_21(f) in dB.
+    // Helper closure evaluating transducer gain S_21(f) in dB (normalized to available source
+    // power, so 0 dB represents lossless conjugate match at equal 50 Ω terminations), clamped
+    // to keep deep stopband notches from compressing the Y-axis.
     let s21_series = |name: &str, f: &LcFilter, grid: &[f64], color: [u8; 3]| {
         Series::new(
             name,
@@ -128,7 +149,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         }))
     };
 
-    // Panel 1: Rasterized schematic view embedded directly inside the `cartesius` dashboard.
+    // Panel 1: Rasterized schematic view embedded directly inside the `cartesius` dashboard,
+    // making the alternating series/shunt LC resonator ladder and loss annotations immediately visible.
     let c_schematic = RawImage::try_new(
         "1. Schematic: E24 LC Bandpass (Lossy)",
         1200,
@@ -137,6 +159,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
 
     // Panel 2: Wideband transmission S_21(f) across stopbands and passband.
+    // Compares skirt steepness and passband drop across all three realism tiers; linked to
+    // group `"lc_f"` so zooming/panning in frequency stays synchronized across panels 2, 4, 5, 6.
     let c_wide = SingleChart::new("2. Transmission S₂₁(f) - Wideband")
         .series(vec![
             s21_series("Ideal (Q = ∞)", &ideal, &freqs, [102, 187, 106]),
@@ -154,6 +178,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_linked_x_group("lc_f");
 
     // Panel 3: Passband zoom exposing finite-Q corner rounding and E24 ripple perturbation.
+    // Separates two real-world degradations: E24 quantization tilts/shifts the 0.5 dB ripple
+    // peaks (blue vs. green), while finite inductor Q pulls the entire curve down and rounds
+    // off the 450 Hz and 3.5 kHz band edges (red).
     let c_zoom = SingleChart::new("3. Passband Zoom (Ripple & Insertion Loss)")
         .series(vec![
             s21_series("Ideal", &ideal, &pass_freqs, [102, 187, 106]),
@@ -170,6 +197,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_legend_position(LegendPosition::LowerLeft);
 
     // Panel 4: Input impedance magnitude |Z_in(f)| and reflection S_11(f) on a secondary Y-axis.
+    // Inside the passband, a well-matched filter hovers near 50 Ω with deep return-loss notches
+    // (S_11 << -10 dB). Outside the passband, the series-first input becomes highly reactive
+    // (|Z_in| climbs steeply, clamped at 250 Ω for readability) and reflects most incident power
+    // (S_11 -> 0 dB); finite losses prevent S_11 from reaching 0 dB and damp sharp impedance peaks.
     let zin_series = |name: &str, f: &LcFilter, color: [u8; 3]| {
         Series::new(
             name,
@@ -214,7 +245,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_linked_x_group("lc_f");
 
     // Panel 5: Thermal power dissipation per component at 10 V_rms source EMF.
-    // Resonator currents (and thus I^2 * R losses) typically peak near the passband edges.
+    // Each AC snapshot solves the ladder's exact nodal voltages and branch currents so real
+    // power loss P = Re(V * I*) = |I|^2 * R_eff(f) is tracked per element. Circulating resonator
+    // currents (and thus I^2 * R dissipation) peak sharply near the passband edges where group
+    // delay is highest; inductors typically dominate total heating over low-tan(δ) capacitors.
     let v_src = Complex64::new(10.0, 0.0);
     let labels = e24_lossy.component_labels();
     let palette = [
@@ -224,6 +258,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         [171, 71, 188],
         [102, 187, 106],
     ];
+    // Focus on the lossiest elements: inductors (`*_L`) plus the first and center resonators.
     let tracked: Vec<String> = labels
         .iter()
         .filter(|l| l.ends_with("_L") || l.starts_with("S1_") || l.starts_with("S3_"))
@@ -234,7 +269,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut loss_buckets: Vec<Vec<PointData>> = vec![Vec::with_capacity(freqs.len()); tracked.len()];
     let mut total_loss_pts = Vec::with_capacity(freqs.len());
     for &hz in &freqs {
+        // Full AC nodal simulation at this frequency yields total and per-component dissipation.
         let snap = e24_lossy.simulate_ac_hz(hz, v_src)?;
+        // Convert watts -> milliwatts for readable scaling at 10 V_rms into 50 Ω (0.5 W max avail.).
         total_loss_pts.push(PointData::new(
             hz as f32,
             (1_000.0 * snap.p_loss_components_watts) as f32,
@@ -282,6 +319,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_linked_x_group("lc_f");
 
     // Panel 6: Unwrapped transfer-function phase comparing ideal vs. lossy E24 realizations.
+    // Raw `arg(H)` wraps modulo 360°; unwrapping exposes continuous phase progression whose
+    // negative slope is group delay (τ_g = -dφ/dω). Notice how finite-Q damping slightly
+    // softens the steep phase transitions right at the 450 Hz and 3.5 kHz passband edges.
     let phase_series = |name: &str, f: &LcFilter, color: [u8; 3]| {
         let mut raw: Vec<f64> = freqs
             .iter()
@@ -316,6 +356,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_legend_position(LegendPosition::LowerLeft)
         .with_linked_x_group("lc_f");
 
+    // Arrange all six panels into a 2x3 dark-theme dashboard and export/display per CLI flags.
     let grid = MultiChart::new(vec![
         GridItem::from(c_schematic),
         GridItem::from(c_wide),
@@ -327,6 +368,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     .with_columns(3)
     .with_theme(ChartTheme::dark());
 
+    // Pre-generate the vector SVG schematic (dark theme = true) in case `--save-svg` is passed.
     let svg_opt = e24_lossy.to_svg_schematic(true);
     dispatch_output(TITLE, grid, Some(&svg_opt))
 }
@@ -366,6 +408,7 @@ fn dispatch_output(
     grid: MultiChart,
     svg: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
+    // CLI flag precedence: `--save-svg` > `--save-html` > `--browser` > native interactive GUI.
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--save-svg") {
         let path = args

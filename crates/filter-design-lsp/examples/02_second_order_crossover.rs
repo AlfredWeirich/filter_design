@@ -60,18 +60,23 @@ const TITLE: &str = "3-Way LR2 2nd-Order Crossover (12 dB/oct, Mid Inverted) @ 2
 /// Returns an error if crossover construction, AC simulation, component extrema lookup, schematic
 /// rendering, chart configuration, or output dispatch fails.
 fn main() -> Result<(), Box<dyn Error>> {
-    // Build identical lossy E24 crossovers differing only in midrange polarity.
+    // Build identical lossy E24 crossovers differing only in midrange polarity (`+ / - / +` vs.
+    // `+ / + / +`). Keeping every component value identical isolates the pure phase-summation
+    // effect of inverting the midrange driver.
     let (xo_inverted, xo_normal) = build_second_order_pair()?;
     println!("{}", xo_inverted.to_ascii_schematic());
 
-    // Print ideal resistive 2-way LR2 vs. BW2 summation reference at 500 Hz.
+    // Print ideal lossless, purely resistive 2-way LR2 vs. BW2 summation reference at 500 Hz
+    // so real-world deviations (driver impedance, losses, E24 rounding) have a clean baseline.
     print_ideal_2nd_order_reference()?;
 
+    // Sweep the full 20 Hz .. 20 kHz audio band on a 320-point logarithmic grid for both wirings.
     let freqs = log_freq_grid(20.0, 20_000.0, 320)?;
     let sweep_inv = xo_inverted.simulate_sweep(&freqs)?;
     let sweep_norm = xo_normal.simulate_sweep(&freqs)?;
 
-    // Panel 1: Automatically generated circuit schematic (L-sections, midrange inverted).
+    // Panel 1: Automatically generated circuit schematic showing the 2-element L-sections,
+    // impedance-neutral L-pads, Zobel networks, and the inverted midrange polarity marker.
     let c_schematic = RawImage::try_new(
         "1. Schematic: 3-Way LR2 2nd-Order Crossover (12 dB/oct, Mid Inverted)",
         1360,
@@ -79,13 +84,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         xo_inverted.render_schematic_rgb(1360, 880, true)?,
     )?;
 
-    // Panel 2: Branch levels and acoustic sum comparison (inverted [standard] vs. normal [null]).
+    // Panel 2: Branch voltage levels and complex acoustic sum comparison (inverted vs. normal).
+    // Note that midrange (-2.5 dB) and tweeter (-4.0 dB) sit below 0 dB due to their L-pads,
+    // while `sum_gain_db()` computes the vector sum of polarity-weighted branch voltages.
     let wf_db = sweep_inv.way_gain_db(0)?;
     let mid_db = sweep_inv.way_gain_db(1)?;
     let tw_db = sweep_inv.way_gain_db(2)?;
     let sum_inv_db = sweep_inv.sum_gain_db();
     let sum_norm_db = sweep_norm.sum_gain_db();
 
+    // Quantify passband flatness across 100 Hz .. 12 kHz (spanning both 500 Hz and 3.2 kHz
+    // crossovers) to contrast the flat allpass sum against the deep normal-polarity notches.
     let (inv_min, inv_max) = min_max_in_band(&freqs, &sum_inv_db, 100.0, 12_000.0);
     let (norm_min, norm_max) = min_max_in_band(&freqs, &sum_norm_db, 100.0, 12_000.0);
     println!("=== Acoustic Sum Comparison (100 Hz .. 12 kHz) ===");
@@ -133,6 +142,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_linked_x_group("xo2_audio");
 
     // Panel 3: Unwrapped effective branch phases and pairwise differences (0° with Mid inverted).
+    // `way_phase_deg` includes the driver's ±1 polarity sign so the midrange curve reflects its
+    // 180° flip; unwrapping removes ±180° branch-cut jumps before computing adjacent |Δφ|.
+    // Near 500 Hz and 3.2 kHz, |Δφ| approaches 0°, confirming constructive in-phase summation.
     let mut ph_wf = way_phase_deg(&xo_inverted, &sweep_inv, 0);
     let mut ph_mid = way_phase_deg(&xo_inverted, &sweep_inv, 1);
     let mut ph_tw = way_phase_deg(&xo_inverted, &sweep_inv, 2);
@@ -140,6 +152,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     unwrap_phase_deg(&mut ph_mid);
     unwrap_phase_deg(&mut ph_tw);
 
+    // Shortest angular separation in [0°, 180°] between adjacent acoustic ways.
     let diff_wm: Vec<f64> = ph_wf
         .iter()
         .zip(&ph_mid)
@@ -193,6 +206,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_linked_x_group("xo2_audio");
 
     // Panel 4: Total amplifier current, individual branch currents, and current phase (dual-Y).
+    // Reveals how the 20 V_rms amplifier's load current shifts from woofer -> midrange -> tweeter
+    // across frequency, while ∠I_amp highlights reactive phase angles that stress amplifier output
+    // stages (high current combined with large phase lag/lead increases transistor dissipation).
     let i_amp = sweep_inv.amp_current_rms_amp();
     let i_amp_phase = sweep_inv.amp_current_phase_deg();
     let i_wf = sweep_inv.way_current_rms_amp(0)?;
@@ -248,6 +264,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_linked_x_group("xo2_audio");
 
     // Panel 5: Internal 2nd-order L-section component currents (series vs. shunt elements).
+    // Series elements carry the full passband drive current (critical for inductor core saturation
+    // and wire gauge), whereas shunt elements (`S2_C` in LP, `S2_L` in HP) carry circulating
+    // reactive current that peaks sharply around each crossover frequency.
     // Note: lookup strings ("S1_L", "S2_C", ...) are synthesized schematic labels.
     let tracked: &[(usize, &str, &str, [u8; 3])] = &[
         (0, "S1_L", "Woofer S1_L (Series)", [66, 165, 245]),
@@ -309,6 +328,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_linked_x_group("xo2_audio");
 
     // Panel 6: Total input impedance magnitude |Z_in| and thermal power dissipation (dual-Y).
+    // Tracks the worst-case impedance dip (`Z_min`, which dictates amplifier current stability)
+    // alongside real power delivered to the drivers (`P_drv`) vs. heat wasted in inductor R_DC,
+    // capacitor ESR, Zobel resistors, and L-pad attenuators (`P_loss`).
     let z_mag = sweep_inv.total_impedance_mag_ohm();
     let p_loss = sweep_inv.crossover_loss_watts();
     let p_drivers = sweep_inv.drivers_power_watts();
@@ -412,15 +434,23 @@ fn main() -> Result<(), Box<dyn Error>> {
 /// Returns an error if driver parameters, LC synthesis, E24 quantization, loss injection, or
 /// network assembly fails.
 fn build_second_order_pair() -> Result<(MultiWayCrossover, MultiWayCrossover), Box<dyn Error>> {
-    // Voltage-source drive (R_s = 0 Ω) representing a modern solid-state power amplifier.
+    // Voltage-source drive (R_s = 0 Ω into 8 Ω nominal load) models a modern solid-state power
+    // amplifier whose output impedance is negligible compared to the speaker (high damping factor).
     let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
 
-    // Woofer branch: LR2 lowpass at 500 Hz with Zobel compensation for voice-coil inductance.
+    // Woofer branch: 2nd-order LR2 lowpass at 500 Hz (`TSeriesFirst` -> series L, shunt C).
+    // Series-first topology ensures high input impedance above 500 Hz so the woofer branch does
+    // not load down the midrange/tweeter branches connected in parallel across the amplifier.
+    // Driver load models voice-coil R_e = 6.4 Ω, inductance L_e = 1.0 mH, and the parallel RLC
+    // motional impedance peak at free-air resonance f_s = 36 Hz (Q_ms = 4.0, Q_es = 0.36).
     let woofer_drv = SpeakerDriverLoad::new(
         6.4,
         1.0e-3,
         Some(DriverResonance::from_thiele_small(6.4, 36.0, 4.0, 0.36)?),
     )?;
+    // Voice-coil inductance L_e makes |Z_woofer| rise with frequency, which would detune the
+    // 500 Hz lowpass. The parallel RC Zobel (R_z ≈ R_e, C_z ≈ L_e / R_e^2) cancels L_e so the
+    // filter sees a nearly constant resistive termination through the crossover region.
     let (wz_r, wz_c) = woofer_drv
         .recommended_zobel()
         .ok_or("Woofer requires inductance Le > 0 for Zobel compensation")?;
@@ -432,12 +462,15 @@ fn build_second_order_pair() -> Result<(MultiWayCrossover, MultiWayCrossover), B
         LcTopology::TSeriesFirst,
     )?
     .quantized(ESeries::E24)?
+    // Realistic air-core woofer inductor (R_DC = 0.30 Ω, Q = 45) and polypropylene capacitor.
     .with_inductor_losses(0.30, Some(45.0))?
     .with_capacitor_losses(0.025, 0.001)?
     .with_load(LoadModel::SpeakerDriver(woofer_drv));
     woofer.append_zobel(wz_r, wz_c)?;
 
-    // Midrange branch: cascaded LR2 highpass (500 Hz) + lowpass (3.2 kHz), -2.5 dB L-pad, Zobel.
+    // Midrange branch: cascaded LR2 highpass (500 Hz) + lowpass (3.2 kHz).
+    // Cascading independent HP and LP sections is standard for wideband (~2.7-octave) speaker
+    // midranges so each transition slope matches its neighboring woofer/tweeter filter cleanly.
     let mid_drv = SpeakerDriverLoad::new(
         6.6,
         0.30e-3,
@@ -458,10 +491,16 @@ fn build_second_order_pair() -> Result<(MultiWayCrossover, MultiWayCrossover), B
     .with_inductor_losses(0.20, Some(50.0))?
     .with_capacitor_losses(0.02, 0.0008)?
     .with_load(LoadModel::SpeakerDriver(mid_drv));
+    // Append an impedance-neutral -2.5 dB L-pad (series + shunt resistors) to pad down higher
+    // midrange sensitivity while preserving the 8 Ω load impedance seen by the crossover filter,
+    // followed by a Zobel network directly across the driver to flatten its 0.30 mH inductance.
     mid.append_lpad(2.5, 8.0)?;
     mid.append_zobel(mz_r, mz_c)?;
 
-    // Tweeter branch: LR2 highpass at 3.2 kHz with -4.0 dB impedance-neutral L-pad.
+    // Tweeter branch: 2nd-order LR2 highpass at 3.2 kHz (`TSeriesFirst` -> series C, shunt L).
+    // Series capacitor blocks low-frequency energy and keeps low-band input impedance high.
+    // Tweeter voice-coil inductance is tiny (0.04 mH), so no Zobel is needed; only a -4.0 dB
+    // impedance-neutral L-pad is added to level-match its sensitivity to the woofer.
     let tweeter_drv = SpeakerDriverLoad::new(
         6.2,
         0.04e-3,
@@ -480,7 +519,8 @@ fn build_second_order_pair() -> Result<(MultiWayCrossover, MultiWayCrossover), B
     .with_load(LoadModel::SpeakerDriver(tweeter_drv));
     tweeter.append_lpad(4.0, 8.0)?;
 
-    // 20 V_rms amplifier EMF with 0.08 Ω speaker-cable series resistance.
+    // Assemble parallel 3-way networks driven by a 20 V_rms amplifier (50 W into 8 Ω) through
+    // 0.08 Ω of shared speaker-cable resistance. Only midrange polarity differs between the pair.
     let xo_inverted = MultiWayCrossover::three_way(
         20.0,
         0.08,
@@ -527,11 +567,15 @@ fn print_ideal_2nd_order_reference() -> Result<(), Box<dyn Error>> {
             term,
             LcTopology::TSeriesFirst,
         )?;
+        // Evaluate complex voltage transfers at f_c = 500 Hz. For both LR2 and BW2, |Δφ| = 180°,
+        // so normal addition cancels completely (`sum_norm -> 0`), whereas polarity inversion
+        // sums in-phase: LR2 gives -6 dB + 6 dB = 0.00 dB, while BW2 gives -3 dB + 6 dB = +3.01 dB.
         let h_lp = lp.transfer_function_hz(500.0);
         let h_hp = hp.transfer_function_hz(500.0);
         let dphi = wrap_abs_deg(h_lp.arg().to_degrees() - h_hp.arg().to_degrees());
         let sum_norm = (h_lp + h_hp).norm();
         let sum_inv = (h_lp - h_hp).norm();
+        // Guard log10(0) for the exact analytical cancellation null.
         let sum_norm_db = if sum_norm < 1e-12 {
             f64::NEG_INFINITY
         } else {
@@ -559,6 +603,8 @@ fn print_ideal_2nd_order_reference() -> Result<(), Box<dyn Error>> {
 /// # Returns
 /// Vector of wrapped phase angles in degrees matching `sweep.snapshots`.
 fn way_phase_deg(xo: &MultiWayCrossover, sweep: &CrossoverSweepResult, way_idx: usize) -> Vec<f64> {
+    // Apply the branch's polarity sign (+1 or -1) to the complex voltage ratio V_load / V_amp
+    // so inverted wiring shifts the acoustic phase by 180° before phase-alignment comparison.
     let pol = xo.ways[way_idx].polarity.sign();
     sweep
         .snapshots
@@ -627,6 +673,7 @@ fn find_z_min(
     xo: &MultiWayCrossover,
     _sweep: &CrossoverSweepResult,
 ) -> Result<(f64, f64), Box<dyn Error>> {
+    // Continuous Brent refinement in ln(f) catches narrow impedance dips between discrete grid points.
     let ext = filter_design_lsp::min_total_impedance(xo, 20.0, 20_000.0, 240)?;
     Ok((ext.freq_hz, ext.value))
 }

@@ -137,19 +137,35 @@ impl Default for CliOptions {
         Self {
             mode: Mode::Sweep,
             source: Source::Simulate,
+            // 48 kHz gives a 24 kHz Nyquist limit, keeping ADC/DAC anti-aliasing
+            // filter roll-off comfortably above the 20 kHz audible upper bound.
             sample_rate_hz: 48_000,
             f_start_hz: 20.0,
             f_end_hz: 20_000.0,
+            // 1.5 s sweep balances SNR and measurement speed; 0.4 s trailing silence
+            // allows room reverberation at the sweep end to decay without truncation.
             duration_s: 1.5,
             silence_s: 0.4,
+            // -12 dBFS leaves 12 dB of digital headroom to avoid DAC inter-sample
+            // clipping, preamp overload, and excessive loudspeaker cone excursion.
             level_dbfs: -12.0,
+            // 6.0 ms reflection-free window truncates the first simulated room bounce
+            // (+6.8 ms). Trade-off: frequency resolution is limited to ~1 / 6 ms ≈ 167 Hz.
             gate_ms: 6.0,
+            // 1/6-octave smoothing suppresses narrowband comb-filter ripple while
+            // preserving driver resonances and crossover roll-off slopes.
             smooth_oct: Some(6.0),
             min_phase: false,
             white_noise: false,
+            // Order 15 => L = 2^15 - 1 = 32,767 samples (~683 ms at 48 kHz), longer
+            // than typical living-room RT60 to prevent circular time-aliasing.
             mls_order: 15,
+            // 3 periods = 1 warm-up period (discarded to establish circular steady
+            // state) + 2 measurement periods coherently averaged for +3 dB SNR.
             mls_reps: 3,
             ref_channel: false,
+            // Default 100 Ω series sense resistor acts as a quasi-constant-current
+            // source for 4–16 Ω drivers while keeping adequate ADC voltage swing.
             r_sense_ohm: Some(100.0),
             r_shunt_ohm: None,
             r_lead_ohm: 0.0,
@@ -233,6 +249,8 @@ fn parse_args() -> Result<Option<CliOptions>, Box<dyn Error>> {
     let mut opts = CliOptions::default();
     let mut i = 0;
 
+    // Optional leading subcommand selects the measurement mode; if omitted,
+    // `CliOptions::default()` keeps `Mode::Sweep` and parsing starts at index 0.
     if let Some(first) = args.first() {
         match first.as_str() {
             "-h" | "--help" => {
@@ -267,6 +285,7 @@ fn parse_args() -> Result<Option<CliOptions>, Box<dyn Error>> {
         }
     }
 
+    // Consume the value token following a flag, failing cleanly on truncated input.
     let next_val = |args: &[String], idx: &mut usize, flag: &str| -> Result<String, Box<dyn Error>> {
         *idx += 1;
         args.get(*idx)
@@ -295,6 +314,7 @@ fn parse_args() -> Result<Option<CliOptions>, Box<dyn Error>> {
             "--level" => opts.level_dbfs = next_val(&args, &mut i, flag)?.parse()?,
             "--gate-ms" => opts.gate_ms = next_val(&args, &mut i, flag)?.parse()?,
             "--smooth" => {
+                // Passing 0 (or negative) explicitly disables fractional-octave smoothing.
                 let v: f64 = next_val(&args, &mut i, flag)?.parse()?;
                 opts.smooth_oct = if v <= 0.0 { None } else { Some(v) };
             }
@@ -302,6 +322,8 @@ fn parse_args() -> Result<Option<CliOptions>, Box<dyn Error>> {
             "--white" => opts.white_noise = true,
             "--mls-order" => opts.mls_order = next_val(&args, &mut i, flag)?.parse()?,
             "--mls-reps" => opts.mls_reps = next_val(&args, &mut i, flag)?.parse()?,
+            // Series sense-resistor and low-side shunt-resistor jigs are mutually
+            // exclusive topologies, so selecting one clears the other.
             "--r-sense" => {
                 opts.r_sense_ohm = Some(next_val(&args, &mut i, flag)?.parse()?);
                 opts.r_shunt_ohm = None;
@@ -376,8 +398,13 @@ fn run_loopback(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         "=== Loopback Latency Calibration ({} Hz, {:.1} dBFS) ===",
         opts.sample_rate_hz, opts.level_dbfs
     );
+    // Measures the fixed electrical round-trip latency (DAC + cable + ADC + OS audio
+    // driver buffers) via cross-correlation so single-channel acoustic measurements
+    // can separate true acoustic time-of-flight from soundcard buffering delay.
     let cal = match opts.source {
         Source::Simulate => {
+            // Synthetic loopback: 256-sample delay (~5.33 ms @ 48 kHz), 0.8 linear gain,
+            // -80 dBFS white noise floor, deterministic RNG seed 42.
             let mut backend = SimulatedLoopbackBackend::new(256, 0.8, 1e-4, 42);
             calibrate_loopback_latency(&mut backend, opts.sample_rate_hz, opts.level_dbfs)?
         }
@@ -403,6 +430,8 @@ fn run_loopback(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         }
     };
 
+    // Sub-sample delay uses parabolic peak interpolation around the integer lag;
+    // peak correlation close to 1.0 confirms clean loopback lock without clipping/dropouts.
     println!("  Latency:          {} samples ({:.3} ms)", cal.latency_samples, cal.latency_seconds * 1e3);
     println!("  Sub-sample delay: {:.3} samples", cal.subsample_latency_samples);
     println!("  Peak correlation: {:.4}", cal.peak_correlation);
@@ -421,6 +450,8 @@ fn capture_live(
         opts.input_device.clone(),
         opts.output_device.clone(),
     );
+    // Record `extra_tail_samples` past the stimulus end so soundcard buffering latency
+    // and room decay tail are captured completely before closing the duplex stream.
     let cap = backend.play_and_record(
         stimulus,
         DuplexCaptureConfig {
@@ -439,6 +470,8 @@ fn capture_live(
             lvl.clipped
         );
     }
+    // Hard-fail on ADC clipping: even brief digital clipping injects broadband
+    // distortion that corrupts deconvolution, THD separation, and Welch coherence.
     ensure_no_clipping(&cap.recorded, -0.1)?;
     Ok(cap.recorded)
 }
@@ -451,6 +484,8 @@ fn capture_live(
 /// - Mild nonlinear cone distortion (`0.8%` 2nd harmonic + `0.35%` 3rd harmonic)
 /// - Gentle room noise floor (`-78 dBFS`)
 fn simulate_loudspeaker_room(stimulus: &[f64], fs: f64, include_distortion: bool) -> Result<Vec<f64>, Box<dyn Error>> {
+    // Band-limit the stimulus with cascaded IIR biquads to mimic a physical 2-way
+    // speaker: 24 dB/oct low-frequency roll-off at 55 Hz + 12 dB/oct tweeter roll-off at 14 kHz.
     let hp = SosFilter::design(
         FilterFamily::Butterworth,
         4,
@@ -467,11 +502,17 @@ fn simulate_loudspeaker_room(stimulus: &[f64], fs: f64, include_distortion: bool
     hp.streaming().process_chunk_in_place(&mut shaped);
     lp.streaming().process_chunk_in_place(&mut shaped);
 
+    // Acoustic arrival times (speed of sound c ≈ 343 m/s):
+    // - Direct wave arrives at 2.5 ms (~0.85 m mic distance).
+    // - First room boundary reflection arrives 6.8 ms later (~2.33 m extra path),
+    //   deliberately sitting just outside the default 6.0 ms quasi-anechoic gate.
+    // - Second reflection arrives 12.5 ms after direct sound (~4.29 m extra path).
     let direct_delay = (0.0025 * fs).round() as usize; // 2.5 ms (~0.85 m)
     let refl1_delay = direct_delay + (0.0068 * fs).round() as usize; // +6.8 ms first reflection
     let refl2_delay = direct_delay + (0.0125 * fs).round() as usize; // +12.5 ms second reflection
 
     let mut out = vec![0.0_f64; shaped.len()];
+    // Additive white noise (-80 dBFS peak) models room ambient + microphone self-noise.
     let noise = generate_white_noise(NoiseConfig::new(fs, shaped.len(), 2026))?;
     let noise_gain = 1e-4;
 
@@ -479,6 +520,10 @@ fn simulate_loudspeaker_room(stimulus: &[f64], fs: f64, include_distortion: bool
         let mut y = 0.0;
         if i >= direct_delay {
             let s = shaped[i - direct_delay];
+            // Memoryless Taylor nonlinearity on the direct acoustic path:
+            // `0.018 * s^2` creates asymmetric 2nd-order harmonic distortion (k2),
+            // `0.012 * s^3` creates symmetric 3rd-order harmonic distortion (k3)
+            // analogous to motor Bl(x) and suspension Kms(x) saturation.
             let nl = if include_distortion {
                 s + 0.018 * s * s + 0.012 * s * s * s
             } else {
@@ -486,6 +531,8 @@ fn simulate_loudspeaker_room(stimulus: &[f64], fs: f64, include_distortion: bool
             };
             y += 0.75 * nl;
         }
+        // Superimpose delayed room reflections (-9 dB inverted polarity, then -14 dB)
+        // which create realistic comb-filtering notches in ungated spectra.
         if i >= refl1_delay {
             y += -0.26 * shaped[i - refl1_delay];
         }
@@ -510,6 +557,7 @@ fn report_levels(channels: &[Vec<f64>]) -> Result<(), Box<dyn Error>> {
             lvl.clipped
         );
     }
+    // Reject captures hitting full scale (-0.1 dBFS) before analysis begins.
     ensure_no_clipping(channels, -0.1)?;
     Ok(())
 }
@@ -517,6 +565,8 @@ fn report_levels(channels: &[Vec<f64>]) -> Result<(), Box<dyn Error>> {
 /// Optionally saves channels to a 32-bit float WAV file.
 fn maybe_save_wav(path: &Option<PathBuf>, fs: u32, channels: Vec<Vec<f64>>) -> Result<(), Box<dyn Error>> {
     if let Some(p) = path {
+        // IEEE Float32 preserves full dynamic range and unnormalized IR amplitudes
+        // without fixed-point quantization noise or headroom clipping.
         let wav = WavData::new(fs, channels)?;
         write_wav_file(p, &wav, WavSampleFormat::Float32)?;
         println!("  Saved WAV: {}", p.display());
@@ -549,16 +599,22 @@ fn run_sweep(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         opts.sample_rate_hz, opts.f_start_hz, opts.f_end_hz, opts.duration_s, opts.level_dbfs
     );
 
+    // Build an exponential (log) sine sweep. Clamping f_end to 0.45 * fs stays safely
+    // below Nyquist so the Kirkeby inverse filter avoids edge instability near fs/2.
     let mut cfg = LogSweepConfig::new(fs, opts.duration_s);
     cfg.f_start_hz = opts.f_start_hz;
     cfg.f_end_hz = opts.f_end_hz.min(0.45 * fs);
     cfg.level_dbfs = opts.level_dbfs;
     let sweep = generate_log_sweep(cfg)?;
+    // Append post-sweep silence so room decay after the highest sweep frequencies
+    // settles inside the capture window instead of being truncated.
     let stimulus = sweep.with_post_silence(opts.silence_s)?;
 
     let (mic_signal, ref_signal) = match &opts.source {
         Source::Simulate => {
             println!("  Source: built-in loudspeaker + room reflection + distortion simulator");
+            // Enable nonlinear distortion here because Farina log-sweep uniquely
+            // separates harmonic impulse responses in time from the linear IR.
             let mic = simulate_loudspeaker_room(&stimulus, fs, true)?;
             report_levels(std::slice::from_ref(&mic))?;
             maybe_save_wav(&opts.out_wav, opts.sample_rate_hz, vec![mic.clone()])?;
@@ -567,6 +623,8 @@ fn run_sweep(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         Source::WavFile(path) => {
             println!("  Source: WAV file {}", path.display());
             let wav = read_wav_file(path)?;
+            // The inverse sweep is synthesized for `opts.sample_rate_hz`; any rate
+            // mismatch would warp the instantaneous frequency trajectory and ruin deconvolution.
             if wav.sample_rate_hz != opts.sample_rate_hz {
                 return Err(format!(
                     "WAV sample rate ({} Hz) differs from --fs ({} Hz); pass --fs {}",
@@ -591,6 +649,7 @@ fn run_sweep(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
                     if opts.ref_channel { "2-ch mic + loopback ref" } else { "1-ch mic" }
                 );
                 let n_ch = if opts.ref_channel { 2 } else { 1 };
+                // Add 150 ms extra capture tail to absorb OS/interface round-trip latency.
                 let tail = (0.15 * fs).round() as usize;
                 let rec = capture_live(opts, &stimulus, n_ch, tail)?;
                 maybe_save_wav(&opts.out_wav, opts.sample_rate_hz, rec.clone())?;
@@ -612,6 +671,11 @@ fn run_sweep(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         }
     };
 
+    // Farina/Kirkeby deconvolution:
+    // - 2-channel (`--ref-ch`): divides out the recorded hardware loopback reference,
+    //   canceling soundcard buffer jitter and preserving repeatable absolute acoustic phase.
+    // - 1-channel: deconvolves directly against the digital sweep, so `onset_samples`
+    //   equals soundcard latency + acoustic propagation time.
     let analysis = if let Some(ref reference) = ref_signal {
         deconvolve_sweep_with_ref(&sweep, &mic_signal, Some(reference), SweepDeconvConfig::default())?
     } else {
@@ -627,14 +691,17 @@ fn run_sweep(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
 
     let mic_cal = maybe_load_mic_cal(&opts.mic_cal_path)?;
 
-    // 1) Long ungated room window (40 ms) to show room comb-filtering for comparison.
+    // 1) Long 40 ms "in-room" window intentionally admits both early reflections
+    //    (+6.8 ms and +12.5 ms) so the magnitude plot highlights room comb filtering.
     let room_gate = GateConfig::quasi_anechoic(fs, 0.040);
     let mut frd_room = ir_to_frd(ir, room_gate, opts.f_start_hz.max(20.0), cfg.f_end_hz, false)?;
     if let Some(cal) = &mic_cal {
         frd_room = cal.compensate_frd(&frd_room)?;
     }
 
-    // 2) Quasi-anechoic time gate + optional mic calibration + smoothing -> DriverAcoustics.
+    // 2) Short quasi-anechoic gate truncates the IR before the first room reflection.
+    //    By the time-frequency uncertainty relation, a gate of length T yields
+    //    independent spectral resolution only down to f_res ≈ 1 / T (~167 Hz at 6 ms).
     let gate_s = (opts.gate_ms * 1e-3).max(0.001);
     let gate = GateConfig::quasi_anechoic(fs, gate_s);
     let f_res_hz = 1.0 / gate_s;
@@ -644,6 +711,8 @@ fn run_sweep(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
     } else {
         frd_gated_raw
     };
+    // Run the full production pipeline (gate -> mic cal -> fractional-octave smoothing
+    // -> optional Hilbert minimum-phase conversion) to obtain the exportable FRD.
     let (frd_final, _acoustics) = ir_to_driver_acoustics(
         ir,
         gate,
@@ -664,6 +733,9 @@ fn run_sweep(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         frd_final.spl_db_at_hz(1_000.0),
         frd_final.spl_db_at_hz(10_000.0),
     );
+    // In a log sweep, the n-th harmonic arrives earlier in the deconvolved IR by
+    // Δt_n = T * ln(n) / ln(f_end / f_start), allowing clean k2/k3/THD extraction.
+    // Report harmonic distortion at the bin nearest 1 kHz as a quick health check.
     if let Some(harm) = &analysis.harmonics
         && let Some((idx, _)) = harm
             .freqs_hz
@@ -686,7 +758,11 @@ fn run_sweep(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
-    // Build 2x2 cartesius dashboard.
+    // Build 2x2 cartesius dashboard:
+    //   [1] Time-domain IR + gate marker    [2] Room vs. gated/smoothed magnitude
+    //   [3] Acoustic phase                  [4] Harmonic distortion (k2, k3, THD)
+    // Slice [-2 ms, +20 ms] relative to the direct-sound peak so pre-ringing, direct
+    // arrival (t = 0), gate boundary, and early room reflections are all clearly visible.
     let pre_samples = (0.002 * fs).round() as usize;
     let post_samples = (0.020 * fs).round() as usize;
     let start = ir.onset_samples.saturating_sub(pre_samples);
@@ -702,6 +778,7 @@ fn run_sweep(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
             PointData::new(t_ms as f32, (ir.samples[idx] / peak_abs) as f32)
         })
         .collect();
+    // Vertical cursor at `gate_ms` lets the user verify the gate sits ahead of the first reflection.
     let gate_marker = vec![
         PointData::new(opts.gate_ms as f32, -1.0),
         PointData::new(opts.gate_ms as f32, 1.0),
@@ -721,6 +798,8 @@ fn run_sweep(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         .with_x_tick_format(TickFormat::unit_fixed(1, " ms"))
         .with_legend_position(LegendPosition::UpperRight);
 
+    // Resample FRD curves onto a 400-point logarithmic frequency grid so point density
+    // is visually uniform across octaves without overloading the plotter with FFT bins.
     let plot_freqs = log_freq_grid(opts.f_start_hz.max(20.0), cfg.f_end_hz, 400)?;
     let frd_line = |name: &str, curve: &FrdCurve, color: [u8; 3], width: u32| {
         Series::new(name, SeriesStyle::Line { width, color: Some(color) }).with_points(
@@ -742,6 +821,7 @@ fn run_sweep(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         .with_x_tick_format(TickFormat::si(0, "Hz"))
         .with_y_tick_format(TickFormat::unit_fixed(1, " dB"))
         .with_legend_position(LegendPosition::LowerLeft)
+        // Linking `"meas_f"` synchronizes zoom/pan across magnitude, phase, and THD panels.
         .with_linked_x_group("meas_f");
 
     let phase_series = Series::new(
@@ -757,6 +837,7 @@ fn run_sweep(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         .series(vec![phase_series])
         .log_scale(true, false)
         .try_with_x_range(opts.f_start_hz.max(20.0) as f32, cfg.f_end_hz as f32)?
+        // ±190° gives slight breathing room around wrapped ±180° phase transitions.
         .try_with_y_range(-190.0, 190.0)?
         .x_label("Frequency")
         .y_label("Phase")
@@ -772,6 +853,7 @@ fn run_sweep(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
                 harm.freqs_hz
                     .iter()
                     .zip(vals)
+                    // Clamp extreme low-SNR edge spikes to 20% so in-band distortion stays readable.
                     .map(|(&f, &p)| PointData::new(f as f32, p.clamp(0.0, 20.0) as f32)),
             )
         };
@@ -782,6 +864,8 @@ fn run_sweep(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
     let c_thd = SingleChart::new("4. Harmonic Distortion (k₂, k₃, THD)")
         .series(thd_series)
         .log_scale(true, false)
+        // Upper x-limit is f_end / 3: the highest fundamental whose 3rd harmonic still
+        // falls inside the sweep's recorded frequency band.
         .try_with_x_range(opts.f_start_hz.max(20.0) as f32, (cfg.f_end_hz / 3.0).max(1_000.0) as f32)?
         .x_label("Fundamental Frequency")
         .y_label("Distortion")
@@ -805,6 +889,8 @@ fn run_sweep(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
 /// Runs Mode 2: Dual-channel pink/white noise Welch $H_1(f)$ & coherence $\gamma^2(f)$.
 fn run_noise(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
     let fs = f64::from(opts.sample_rate_hz);
+    // Require at least 16,384 samples so Welch's overlapped FFT segments average
+    // enough frames to keep spectral variance and coherence bias low.
     let n_samples = ((opts.duration_s * fs).round() as usize).max(16_384);
     println!(
         "=== Dual-Channel {} Noise Welch H1 & Coherence ({} Hz, {} samples) ===",
@@ -813,6 +899,9 @@ fn run_noise(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         n_samples
     );
 
+    // Pink noise (-3 dB/oct, equal energy per octave) delivers uniform SNR across
+    // log-spaced audio bands and protects tweeters from excessive HF thermal power;
+    // white noise (flat PSD) is available via `--white` for uniform linear-bin SNR.
     let mut ncfg = NoiseConfig::new(fs, n_samples, 101);
     ncfg.level_dbfs = opts.level_dbfs;
     let stimulus = if opts.white_noise {
@@ -824,6 +913,8 @@ fn run_noise(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
     let (reference, recorded) = match &opts.source {
         Source::Simulate => {
             println!("  Source: built-in loudspeaker + room simulator");
+            // Disable nonlinear distortion so the linear H1 transfer function and
+            // room-reflection coherence behavior are shown cleanly.
             let rec = simulate_loudspeaker_room(&stimulus, fs, false)?;
             report_levels(std::slice::from_ref(&rec))?;
             maybe_save_wav(&opts.out_wav, opts.sample_rate_hz, vec![stimulus.clone(), rec.clone()])?;
@@ -845,8 +936,11 @@ fn run_noise(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
                 let rec = capture_live(opts, &stimulus, n_ch, 4_800)?;
                 maybe_save_wav(&opts.out_wav, opts.sample_rate_hz, rec.clone())?;
                 if opts.ref_channel && rec.len() >= 2 {
+                    // Live 2-ch convention: Ch 1 = mic (output), Ch 2 = hardware loopback (ref).
                     (rec[1].clone(), rec[0].clone())
                 } else {
+                    // Single-channel fallback uses the digital stimulus as reference;
+                    // Welch auto-delay alignment compensates the hardware loopback lag.
                     let n = stimulus.len().min(rec[0].len());
                     (stimulus[..n].to_vec(), rec[0][..n].to_vec())
                 }
@@ -858,6 +952,9 @@ fn run_noise(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         }
     };
 
+    // Welch H1 estimator: H1(f) = S_xy(f) / S_xx(f), which is unbiased in the presence
+    // of uncorrelated output (room/microphone) noise. Default `WelchConfig` aligns the
+    // bulk acoustic + interface delay before windowing to prevent delay-induced coherence loss.
     let n = reference.len().min(recorded.len());
     let h1 = estimate_h1_welch(&reference[..n], &recorded[..n], fs, WelchConfig::default())?;
     println!("  Aligned bulk delay: {} samples", h1.aligned_delay_samples);
@@ -874,6 +971,9 @@ fn run_noise(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         frd_raw.clone()
     };
 
+    // Magnitude-squared coherence γ²(f) = |S_xy|² / (S_xx * S_yy) lies in [0, 1]:
+    // values near 1.0 verify a linear, high-SNR causal transfer path; drops reveal
+    // ambient noise, nonlinear distortion, or uncompensated reverberant delay.
     let in_band: Vec<f64> = h1
         .freqs_hz
         .iter()
@@ -897,6 +997,9 @@ fn run_noise(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    // Build 3-panel (2-column) noise dashboard linked on `"noise_f"`:
+    //   [1] Raw vs. smoothed H1 magnitude   [2] Delay-aligned phase
+    //   [3] Magnitude-squared coherence γ²(f)
     let plot_freqs = log_freq_grid(f_min, f_max, 400)?;
     let c_mag = SingleChart::new("1. Welch H₁(f) Magnitude Response")
         .series(vec![
@@ -962,7 +1065,13 @@ fn run_noise(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
 /// Runs Mode 3: MLS Fast Walsh-Hadamard Transform impulse response & quasi-anechoic FRD.
 fn run_mls(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
     let fs = f64::from(opts.sample_rate_hz);
+    // Generate a binary Maximum-Length Sequence of length L = 2^m - 1. Because its
+    // periodic autocorrelation is a sharp Kronecker delta (up to a -1/L DC pedestal),
+    // circular cross-correlation recovers the room impulse response directly.
     let mls = generate_mls(opts.mls_order, opts.level_dbfs)?;
+    // At least 2 periods are required: period 1 acts as a warm-up to drive the speaker
+    // and room into periodic steady state (and is discarded by `deconvolve_mls`), while
+    // periods 2..=reps are coherently averaged to boost SNR before deconvolution.
     let reps = opts.mls_reps.max(2);
     let stimulus = mls.repeated_samples(reps)?;
     println!(
@@ -976,6 +1085,8 @@ fn run_mls(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
     let recorded = match &opts.source {
         Source::Simulate => {
             println!("  Source: built-in loudspeaker + room reflection simulator");
+            // Keep distortion disabled: unlike Farina sweeps, MLS spreads nonlinear
+            // distortion products across the entire impulse response as pseudo-noise spikes.
             let rec = simulate_loudspeaker_room(&stimulus, fs, false)?;
             report_levels(std::slice::from_ref(&rec))?;
             maybe_save_wav(&opts.out_wav, opts.sample_rate_hz, vec![rec.clone()])?;
@@ -1001,6 +1112,8 @@ fn run_mls(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         }
     };
 
+    // Discards the warm-up period, coherently averages the remaining periods, and runs
+    // the O(L log L) Fast Walsh-Hadamard Transform (FHT) to recover h(t).
     let ir = deconvolve_mls(&mls, &recorded, fs)?;
     println!(
         "  MLS FHT peak: sample {} ({:.3} ms)",
@@ -1009,6 +1122,8 @@ fn run_mls(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
     );
     maybe_save_wav(&opts.out_ir_wav, opts.sample_rate_hz, vec![ir.samples.clone()])?;
 
+    // Apply the same quasi-anechoic time gate, optional mic calibration, and smoothing
+    // pipeline used in sweep mode to produce a clean driver FRD.
     let mic_cal = maybe_load_mic_cal(&opts.mic_cal_path)?;
     let gate = GateConfig::quasi_anechoic(fs, (opts.gate_ms * 1e-3).max(0.001));
     let f_min = opts.f_start_hz.max(20.0);
@@ -1033,6 +1148,7 @@ fn run_mls(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    // Build side-by-side Magnitude & Phase dashboard with linked frequency axes `"mls_f"`.
     let plot_freqs = log_freq_grid(f_min, f_max, 400)?;
     let c_mag = SingleChart::new("1. MLS Gated Frequency Response")
         .series(vec![
@@ -1070,6 +1186,11 @@ fn run_mls(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
 /// Runs Mode 4: Two-channel loudspeaker impedance measurement (`.zma`) and optional driver fit.
 fn run_impedance(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
     let fs = f64::from(opts.sample_rate_hz);
+    // Select the electrical measurement bridge topology:
+    // - `AmplifierAndLoadNode` (voltage divider): Ch 1 = V_amp, Ch 2 = V_load across
+    //   the driver below series `R_sense`; Z = R_sense * H / (1 - H).
+    // - `VoltageAndShuntCurrent` (current shunt): Ch 1 = V_load, Ch 2 = I * R_shunt
+    //   across a low-side sense resistor; Z = R_shunt / H.
     let wiring = if let Some(r_shunt) = opts.r_shunt_ohm {
         ImpedanceWiring::VoltageAndShuntCurrent {
             r_shunt_ohm: r_shunt,
@@ -1079,6 +1200,7 @@ fn run_impedance(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
             r_sense_ohm: opts.r_sense_ohm.unwrap_or(100.0),
         }
     };
+    // Subtract known test-lead/alligator-clip resistance and correct any Ch 2 preamp gain mismatch.
     let rig = ImpedanceRigConfig {
         wiring,
         lead_resistance_ohm: opts.r_lead_ohm,
@@ -1090,15 +1212,24 @@ fn run_impedance(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
     let (ch1, ch2) = match &opts.source {
         Source::Simulate => {
             println!("  Source: simulated 8 Ω woofer (Re=6.2 Ω, fs=45 Hz, Qms=4.0, Qes=0.42, eddy LR2)");
+            // Synthesize a realistic 8 Ω woofer equivalent circuit:
+            // - Thiele-Small parallel RLC motional resonance at fs = 45 Hz (Qms = 4.0, Qes = 0.42)
+            // - Voice-coil DC resistance Re = 6.2 Ω and primary inductance Le = 0.45 mH
+            // - Parallel eddy-current branch (L2 = 0.85 mH || R2 = 12 Ω) modeling pole-piece
+            //   eddy-current losses that give the characteristic semi-inductive HF slope.
             let n = 65_536;
             let res = DriverResonance::from_thiele_small(6.2, 45.0, 4.0, 0.42)?;
             let driver = SpeakerDriverLoad::new(6.2, 0.45e-3, Some(res))?
                 .with_eddy_lr2(0.85e-3, 12.0)?;
             let mut ncfg = NoiseConfig::new(fs, n, 777);
             ncfg.level_dbfs = opts.level_dbfs;
+            // Broadband white noise excites every FFT bin equally for fast impedance estimation.
             let v_amp = generate_white_noise(ncfg)?;
             let mut spec: Vec<Complex64> = v_amp.iter().map(|&v| Complex64::new(v, 0.0)).collect();
             fft_in_place(&mut spec, false);
+            // Apply the exact complex voltage-divider or shunt transfer ratio H(jω) in the
+            // frequency domain; negative-frequency bins (k > n/2) use `h.conj()` to preserve
+            // Hermitian symmetry so the inverse FFT yields a strictly real-valued Ch 2 waveform.
             for (k, bin) in spec.iter_mut().enumerate().take(n) {
                 let ks = if k <= n / 2 { k } else { n - k };
                 let fk = (ks as f64) * fs / (n as f64);
@@ -1148,6 +1279,10 @@ fn run_impedance(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         }
     };
 
+    // 4096-point Welch frames give 11.7 Hz bin spacing at 48 kHz — fine enough to resolve
+    // narrow low-frequency woofer resonance peaks. `auto_align_delay: false` is essential:
+    // both electrical probe channels are sampled simultaneously with zero acoustic flight time,
+    // so shifting lag would corrupt the reactive impedance phase ∠Z(f).
     let welch = WelchConfig {
         segment_size: 4096,
         overlap_ratio: 0.5,
@@ -1157,6 +1292,8 @@ fn run_impedance(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
     let f_max = opts.f_end_hz.min(0.45 * fs);
     let (zma, coherence) = estimate_impedance_zma(&ch1, &ch2, fs, rig, welch, f_min, f_max)?;
 
+    // Locate the primary mechanical resonance peak (max |Z|) and print 1 kHz / 10 kHz
+    // spot values to show the voice-coil inductive impedance rise.
     let (f_peak, z_peak) = zma
         .freqs_hz()
         .iter()
@@ -1177,6 +1314,9 @@ fn run_impedance(opts: &CliOptions) -> Result<(), Box<dyn Error>> {
         println!("  Saved ZMA: {}", p.display());
     }
 
+    // Optional nonlinear least-squares fit of the measured complex Z(f) to the `EddyLr2`
+    // equivalent circuit (Re, Le, L2||R2 eddy-current network + motional RLC resonance),
+    // yielding ready-to-simulate crossover load parameters and 1σ uncertainties.
     #[cfg(feature = "fitting")]
     let fitted_driver: Option<SpeakerDriverLoad> = {
         let (_zma_fit, fit) = fit_measured_driver_impedance(
@@ -1229,6 +1369,9 @@ fn build_impedance_dashboard(
     f_min: f64,
     f_max: f64,
 ) -> Result<MultiChart, Box<dyn Error>> {
+    // 2x2 layout linked on `"imp_f"`:
+    //   [1] |Z(f)| measured (+ fitted overlay)    [2] ∠Z(f) measured (+ fitted overlay)
+    //   [3] Electrical coherence γ²(f)            [4] Re{Z} resistance & Im{Z} reactance
     let freqs = log_freq_grid(f_min, f_max, 400)?;
 
     let mut mag_series = vec![
@@ -1239,6 +1382,7 @@ fn build_impedance_dashboard(
         Series::new("Measured ∠Z(f)", SeriesStyle::Line { width: 2, color: Some([171, 71, 188]) })
             .with_points(freqs.iter().map(|&f| PointData::new(f as f32, zma.phase_deg_at_hz(f) as f32))),
     ];
+    // Overlay the parametric EddyLr2 fit when `--features fitting` produced a model.
     if let Some(drv) = fitted {
         mag_series.push(
             Series::new("Fitted |Z(f)|", SeriesStyle::Line { width: 2, color: Some([239, 83, 80]) })
@@ -1269,6 +1413,7 @@ fn build_impedance_dashboard(
         .series(phase_series)
         .log_scale(true, false)
         .try_with_x_range(f_min as f32, f_max as f32)?
+        // Passive RLC loads remain within [-90°, +90°]; ±95° adds slight margin.
         .try_with_y_range(-95.0, 95.0)?
         .x_label("Frequency")
         .y_label("Phase")
@@ -1277,6 +1422,7 @@ fn build_impedance_dashboard(
         .with_legend_position(LegendPosition::UpperRight)
         .with_linked_x_group("imp_f");
 
+    // Coherence near 1.0 confirms solid probe contact and freedom from mains hum/clipping.
     let c_coh = SingleChart::new("3. Measurement Coherence γ²(f)")
         .series(vec![
             Series::new("γ²(f)", SeriesStyle::Line { width: 2, color: Some([102, 187, 106]) })
@@ -1295,6 +1441,8 @@ fn build_impedance_dashboard(
         .with_x_tick_format(TickFormat::si(0, "Hz"))
         .with_linked_x_group("imp_f");
 
+    // Rectangular form highlights physics directly: Im{Z} = 0 marks exact resonance f_s,
+    // while Re{Z} tracks DC + motional + eddy-current losses and rising Im{Z} shows inductance.
     let c_re_im = SingleChart::new("4. Complex Impedance: Re{Z} & Im{Z}")
         .series(vec![
             Series::new("Re{Z}", SeriesStyle::Line { width: 2, color: Some([255, 167, 38]) })
@@ -1323,6 +1471,8 @@ fn build_impedance_dashboard(
 
 /// Dispatches the finished `cartesius` dashboard to GUI, browser, or static HTML file.
 fn dispatch_plot(title: &'static str, grid: MultiChart, output: &PlotOutput) -> Result<(), Box<dyn Error>> {
+    // Route rendering according to the selected output sink: headless no-op, portable
+    // self-contained HTML artifact, system browser preview, or native interactive window.
     match output {
         PlotOutput::NoPlot => Ok(()),
         PlotOutput::SaveHtml(path) => {

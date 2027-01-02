@@ -66,6 +66,8 @@ impl Lcg {
     /// # Returns
     /// Pseudo-random `f64` strictly inside `(0.0, 1.0)` (safe for `.ln()` in Box-Muller).
     fn uniform(&mut self) -> f64 {
+        // Knuth/MMIX 64-bit LCG constants; use upper 53 bits for full IEEE-754 mantissa precision
+        // and add +0.5 so the output stays strictly inside (0, 1) (never 0.0 -> safe for ln()).
         self.0 = self
             .0
             .wrapping_mul(6364136223846793005)
@@ -78,6 +80,7 @@ impl Lcg {
     /// # Returns
     /// Pseudo-random Gaussian deviate with zero mean and unit variance.
     fn normal(&mut self) -> f64 {
+        // Polar Box-Muller transform converts two independent uniform draws into an exact N(0, 1).
         let u1 = self.uniform();
         let u2 = self.uniform();
         (-2.0 * u1.ln()).sqrt() * (TAU * u2).cos()
@@ -98,12 +101,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     // ------------------------------------------------------------------------
     // Part A: Synthetic driver impedance measurement & 5-parameter chifit
     // ------------------------------------------------------------------------
+    // Ground-truth electro-mechanical woofer model: DC resistance R_e = 6.2 Ω, voice-coil
+    // inductance L_e = 1.2 mH, plus parallel RLC motional resonance at f_s = 38 Hz
+    // (derived from Thiele-Small Q_ms = 4.2, Q_es = 0.38 -> R_es, L_ces, C_mes).
     let true_res = DriverResonance::from_thiele_small(6.2, 38.0, 4.2, 0.38)?;
     let true_driver = SpeakerDriverLoad::new(6.2, 1.2e-3, Some(true_res))?;
     let meas_freqs = log_freq_grid(10.0, 20_000.0, 80)?;
     let mut rng = Lcg(20_261_226);
 
-    // Add 1.5% relative complex Gaussian noise to both real and imaginary impedance channels.
+    // Simulate a noisy impedance-analyzer sweep by adding 1.5% relative complex Gaussian noise
+    // (scaled by |Z(ω)|) independently to the real and imaginary impedance channels.
     let measurements: Vec<ImpedanceMeasurement> = meas_freqs
         .iter()
         .map(|&f| {
@@ -116,7 +123,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         })
         .collect();
 
-    // Estimate initial parameters directly from the noisy sweep and refine with Levenberg-Marquardt.
+    // Step 1: Extract a heuristic initial guess directly from the noisy sweep (DC floor -> R_e,
+    // resonance peak/bandwidth -> motional RLC, high-frequency slope -> L_e) so the non-linear
+    // solver starts inside the global basin of attraction.
+    // Step 2: Run 5-parameter complex Levenberg-Marquardt (`chifit`) to recover parameters,
+    // covariance-derived 1σ uncertainties, and reduced chi-squared (χ²_ν ≈ 1 indicates a good fit).
     let guess = guess_driver_from_measurement(&measurements)?;
     let fit = fit_driver_impedance(&measurements, &guess, DriverFitConfig::default())?;
     let p = fit.params();
@@ -151,7 +162,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     // Optimize a 2-parameter RC Zobel network against the high-frequency voice-coil inductance
-    // only (excluding the low-frequency mechanical resonance peak).
+    // only (passing `None` for resonance excludes the 38 Hz mechanical peak, which a simple RC
+    // Zobel cannot cancel; an RLC notch would be needed to flatten f_s).
     let drv_no_res = SpeakerDriverLoad::new(fit.driver.re_ohm, fit.driver.le_henry, None)?;
     let zobel = tune_zobel(&drv_no_res, 500.0, 20_000.0, 60, None)?;
     println!(
@@ -163,6 +175,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
 
     // Panel 1: Bode plot of |Z(f)| ± 1σ error bars and impedance phase ∠Z(f).
+    // Visually verifies that the 5-parameter model tracks both the sharp 38 Hz motional peak
+    // (phase zero-crossing) and the high-frequency inductive climb within measurement noise.
     let fit_freqs = log_freq_grid(10.0, 20_000.0, 240)?;
     let meas_mag_pts = measurements.iter().map(|m| {
         let z_mag = m.z.norm();
@@ -230,8 +244,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_y2_tick_format(TickFormat::unit_fixed(0, "°"))
         .with_legend_position(LegendPosition::UpperRight);
 
-    // Panel 2: Nyquist locus (Re(Z) vs. -Im(Z)), showing parallel Zobel combination:
-    // Z_total(ω) = (Z_d(ω) * Z_z(ω)) / (Z_d(ω) + Z_z(ω)).
+    // Panel 2: Nyquist locus (Re(Z) vs. -Im(Z)), plotting the classic electro-mechanical
+    // impedance circle of the f_s resonance together with the downward inductive tail (-Im(Z) < 0
+    // for +jωL_e). Connecting the tuned RC Zobel in parallel — Z_total = (Z_d * Z_z) / (Z_d + Z_z)
+    // — collapses that inductive tail back to a nearly pure resistance near Re(Z) ≈ R_e.
     let nyq_meas = measurements
         .iter()
         .map(|m| PointData::new(m.z.re as f32, (-m.z.im) as f32));
@@ -284,14 +300,23 @@ fn main() -> Result<(), Box<dyn Error>> {
     // ------------------------------------------------------------------------
     // Part B: Re-optimize 16 reactive L/C parts of a lossy E12 3-way crossover
     // ------------------------------------------------------------------------
+    // Build a coarse E12-quantized (±10% preferred values), lossy 3-way LR4 seed using the fitted
+    // woofer from Part A. Coarse quantization, inductor R_DC, and real reactive drivers introduce
+    // noticeable passband ripple and impedance dips relative to ideal textbook LR4.
     let xo_before = build_e12_three_way(&fit.driver)?;
-    // Free all 16 filter inductors and capacitors while keeping Zobel networks fixed on the loads.
+    // Expose all 16 filter inductors and capacitors as free optimization variables while keeping
+    // the driver-mounted Zobel compensation networks fixed (`!label.starts_with("Zobel")`).
     let params_lc: Vec<_> = free_params(&xo_before, ParamSelector::REACTIVE)
         .into_iter()
         .filter(|p| !p.label.starts_with("Zobel"))
         .collect();
 
-    // Target flat 0 dB sum across 150 Hz .. 8 kHz with a soft 3.0 Ω minimum impedance constraint.
+    // Configure the constrained non-linear least-squares objective (`chifit`):
+    // - Flatten complex acoustic sum to 0 dB across 150 Hz .. 8 kHz (tight σ = 0.05 dB).
+    // - Enforce a soft one-sided minimum input impedance floor |Z_in(f)| >= 3.0 Ω across the full
+    //   audio band (20 Hz .. 20 kHz) with a stiff weight (σ = 0.005 Ω) so the optimizer cannot
+    //   pull impedance dangerously low to chase flatness.
+    // - `patience = 100` lets Levenberg-Marquardt traverse flat 16-D valleys without stopping early.
     let mut cfg = CrossoverOptConfig::new(log_freq_grid(150.0, 8_000.0, 36)?);
     cfg.sum_sigma_db = 0.05;
     cfg.z_min_ohm = Some(3.0);
@@ -302,7 +327,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let opt = optimize_crossover(&xo_before, &params_lc, &cfg)?;
     let xo_after = &opt.crossover;
 
-    // Evaluate continuous passband ripple and impedance minimum before and after optimization.
+    // Evaluate continuous passband ripple and global impedance minimum (Brent-refined in ln(f))
+    // before and after optimization to verify improvements between discrete optimization nodes.
     let rip_before = sum_response_ripple(&xo_before, 150.0, 8_000.0, 140)?;
     let rip_after = sum_response_ripple(xo_after, 150.0, 8_000.0, 140)?;
     let zmin_before = min_total_impedance(&xo_before, 20.0, 20_000.0, 200)?;
@@ -321,6 +347,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         "  Impedance min (20 Hz..20 kHz): {:.2} Ω @ {:.0} Hz -> {:.2} Ω @ {:.0} Hz",
         zmin_before.value, zmin_before.freq_hz, zmin_after.value, zmin_after.freq_hz
     );
+    // Print initial -> tuned values along with relative 1σ sensitivity from the Jacobian covariance:
+    // small `rel. 1σ` means the response is highly sensitive to that part (needs tight tolerance).
     for (i, prm) in opt.params.iter().enumerate() {
         let (scale, unit) = match prm.kind {
             filter_design_lsp::ComponentKind::Inductor => (1e3, "mH"),
@@ -348,6 +376,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     let sw_after = xo_after.simulate_sweep(&opt_freqs)?;
 
     // Panel 3: Acoustic sum before vs. after optimization (linked frequency group "opt_f").
+    // Demonstrates how re-tuning the 16 reactive L/C elements absorbs E12 quantization errors,
+    // inductor resistance losses, and real driver impedance variations back toward a flat 0 dB sum.
     let c_sum = SingleChart::new("3. 3-Way Sum: E12 Textbook vs. chifit-Optimized")
         .series(vec![
             Series::new(
@@ -409,6 +439,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_linked_x_group("opt_f");
 
     // Panel 4: Total input impedance before vs. after optimization against the 3.0 Ω floor.
+    // Confirms that flattening the acoustic sum respected the amplifier-safety impedance constraint
+    // across the entire band rather than creating an unacceptably low impedance trough.
     let c_imp = SingleChart::new("4. Total Impedance Before vs. After & 3.0 Ω Floor")
         .series(vec![
             Series::new(
@@ -455,7 +487,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_legend_position(LegendPosition::UpperRight)
         .with_linked_x_group("opt_f");
 
-    // Panels 5 & 6: Before-and-after rasterized circuit schematics for side-by-side value review.
+    // Panels 5 & 6: Before-and-after rasterized circuit schematics for side-by-side inspection
+    // of how each inductor and capacitor value shifted from its E12 starting seed.
     let c_schem_before = RawImage::try_new(
         "5. Schematic BEFORE (E12 Seed Values)",
         1360,
@@ -497,9 +530,11 @@ fn main() -> Result<(), Box<dyn Error>> {
 /// Returns an error if a driver lacks voice-coil inductance for Zobel synthesis or if LC design,
 /// quantization, loss injection, or crossover assembly fails.
 fn build_e12_three_way(woofer_drv: &SpeakerDriverLoad) -> Result<MultiWayCrossover, Box<dyn Error>> {
+    // Voltage-source drive (R_s = 0 Ω into 8 Ω nominal load) representing a solid-state amplifier.
     let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
 
-    // Woofer branch: fitted driver + E12 LR4 lowpass + losses + Zobel network.
+    // Woofer branch: uses the Part-A fitted driver model with a coarse E12-quantized LR4 lowpass,
+    // realistic inductor/capacitor losses, and Zobel compensation for its 1.2 mH inductance.
     let (wz_r, wz_c) = woofer_drv
         .recommended_zobel()
         .ok_or("Woofer requires inductance Le > 0")?;
@@ -517,6 +552,7 @@ fn build_e12_three_way(woofer_drv: &SpeakerDriverLoad) -> Result<MultiWayCrossov
     woofer.append_zobel(wz_r, wz_c)?;
 
     // Midrange branch: cascaded E12 LR4 bandpass (450 Hz .. 3.5 kHz) + losses + Zobel network.
+    // No L-pad is inserted here so all three branches target a nominal 0 dB acoustic sum.
     let mid_drv = SpeakerDriverLoad::new(
         6.8,
         0.35e-3,
@@ -539,7 +575,7 @@ fn build_e12_three_way(woofer_drv: &SpeakerDriverLoad) -> Result<MultiWayCrossov
     .with_load(LoadModel::SpeakerDriver(mid_drv));
     mid.append_zobel(mz_r, mz_c)?;
 
-    // Tweeter branch: E12 LR4 highpass (3.5 kHz) + losses without an extra Zobel network.
+    // Tweeter branch: E12 LR4 highpass (3.5 kHz) + losses; tiny L_e = 0.05 mH needs no Zobel.
     let tweeter_drv = SpeakerDriverLoad::new(
         6.4,
         0.05e-3,
@@ -557,6 +593,8 @@ fn build_e12_three_way(woofer_drv: &SpeakerDriverLoad) -> Result<MultiWayCrossov
     .with_capacitor_losses(0.015, 0.0005)?
     .with_load(LoadModel::SpeakerDriver(tweeter_drv));
 
+    // Normal polarity (`+ / + / +`) across all three ways for 4th-order LR4 in-phase summation,
+    // driven at 20 V_rms through 0.08 Ω speaker-cable resistance.
     Ok(MultiWayCrossover::three_way(
         20.0,
         0.08,

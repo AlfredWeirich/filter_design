@@ -67,14 +67,17 @@ const TITLE: &str = "Filter Design - Comparison of 6 Filter Families (N = 4, fc 
 /// Returns an error if frequency-grid generation, filter synthesis, frequency evaluation,
 /// chart axis configuration, or output rendering fails.
 fn main() -> Result<(), Box<dyn Error>> {
-    // Common digital sampling rate, cutoff frequency, and evaluation grids.
+    // Common digital sampling rate (48 kHz), cutoff frequency (1 kHz), and evaluation grids.
+    // A logarithmic frequency grid gives uniform visual resolution per decade across 50 Hz .. 20 kHz.
     let fs = 48_000.0;
     let fc = 1_000.0;
     let band = FilterBand::Lowpass { cutoff_hz: fc };
     let freqs = log_freq_grid(50.0, 20_000.0, 260)?;
-    let n_step = 192usize; // 4.0 ms duration at 48 kHz
+    let n_step = 192usize; // 4.0 ms duration at 48 kHz (4 periods of a 1 kHz wave)
 
-    // Display name, filter-family specification, and RGB line color for each curve.
+    // Display name, filter-family specification, and RGB line color for each of the 6 curves.
+    // All filters share order N = 4 so the trade-off between roll-off steepness, passband
+    // ripple, group-delay peaking, and step overshoot is directly comparable.
     let families: &[(&str, FilterFamily, [u8; 3])] = &[
         ("Butterworth", FilterFamily::Butterworth, [66, 165, 245]),
         (
@@ -120,6 +123,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     for &(name, family, color) in families {
         // Synthesize pre-warped bilinear digital second-order sections (SOS).
+        // Bilinear pre-warping ensures the digital cutoff hits `fc` exactly despite tan(ω/2) warping,
+        // and factoring into biquad SOS avoids the pole-sensitivity of high-order direct forms.
         let sos = SosFilter::design(family, 4, band, fs)?;
 
         let mut mag_pts = Vec::with_capacity(freqs.len());
@@ -129,12 +134,13 @@ fn main() -> Result<(), Box<dyn Error>> {
 
         // Evaluate magnitude, wrapped phase, and analytical group delay on the log grid.
         for &f in &freqs {
-            // Clamp deep Cauer and Chebyshev II transmission zeros so chart axes remain readable.
+            // Clamp deep Cauer and Chebyshev II transmission zeros (-∞ dB) so chart axes remain readable.
             let db = sos.magnitude_db_hz(f, fs)?.clamp(-85.0, 5.0);
             mag_pts.push(PointData::new(f as f32, db as f32));
             raw_phase_deg.push(sos.phase_deg_hz(f, fs)?);
 
-            // Clamp group-delay spikes near sharp notches and convert seconds to milliseconds.
+            // Analytical group delay τ_g(ω) = -dφ/dω avoids finite-difference noise near steep edges;
+            // clamp negative/extreme spikes at exact stopband transmission zeros and convert s -> ms.
             let gd_ms = (1_000.0 * sos.group_delay_seconds(f, fs)?).clamp(-0.5, 4.0);
             if gd_ms.is_finite() {
                 max_gd_ms = max_gd_ms.max(gd_ms);
@@ -142,7 +148,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
 
-        // Remove ±180° discontinuities so the phase curve renders continuously.
+        // Remove ±180° branch-cut jumps so the cumulative phase lag renders as a smooth curve.
         unwrap_phase_deg(&mut raw_phase_deg);
         let phase_pts: Vec<PointData> = freqs
             .iter()
@@ -150,7 +156,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             .map(|(&f, ph)| PointData::new(f as f32, ph as f32))
             .collect();
 
-        // Simulate the unit step response via sample-by-sample causal streaming.
+        // Simulate the unit step response via sample-by-sample causal streaming (Direct Form II Transposed).
         // Normalizing by |H(0)| aligns even-order Chebyshev I and Elliptic responses at 1.0,
         // because their equiripple passband starts `ripple_db` (here -1 dB) below unity at DC.
         let dc_gain = sos.magnitude_hz(0.0, fs)?.max(1e-12);
@@ -164,7 +170,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             step_pts.push(PointData::new(t_ms as f32, y as f32));
         }
 
-        // Report percentage overshoot and stopband gain one octave above cutoff (2 kHz).
+        // Report peak overshoot (%) above steady state and stopband attenuation one octave above fc (2 kHz).
+        // Notice how Bessel exhibits < 1% overshoot while Elliptic reaches ~24% for much steeper roll-off.
         let overshoot_pct = ((y_max - 1.0).max(0.0)) * 100.0;
         let att_2k = sos.magnitude_db_hz(2_000.0, fs)?;
         println!(
@@ -172,6 +179,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             max_gd_ms, overshoot_pct, att_2k
         );
 
+        // Reuse the same line color across all four panels so each filter family is easy to track visually.
         let style = SeriesStyle::Line {
             width: 2,
             color: Some(color),
@@ -229,6 +237,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_y_tick_format(TickFormat::fixed(2))
         .with_legend_position(LegendPosition::LowerRight);
 
+    // Arrange all four charts in a 2x2 dark-theme dashboard; panels 1–3 share the `"proto_f"`
+    // linked X-axis group so zooming into a frequency band synchronizes magnitude, phase, and τ_g.
     let grid = MultiChart::new(vec![
         GridItem::from(c_mag),
         GridItem::from(c_phase),

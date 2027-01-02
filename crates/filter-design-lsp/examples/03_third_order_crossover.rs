@@ -59,18 +59,24 @@ const TITLE: &str = "3-Way Butterworth 3rd-Order Crossover (18 dB/oct, T-Topolog
 /// Returns an error if crossover construction, AC simulation, component extrema lookup, schematic
 /// rendering, chart configuration, or output dispatch fails.
 fn main() -> Result<(), Box<dyn Error>> {
-    // Build identical lossy E24 3rd-order crossovers differing only in midrange polarity.
+    // Build identical lossy E24 3rd-order Butterworth (18 dB/oct) crossovers differing only in
+    // midrange polarity (`+ / + / +` vs. `+ / - / +`). Unlike LR2, an ideal 2-way BW3 sums flat
+    // in BOTH polarities, but in a 3-way network the inverted midrange yields lower phase shift
+    // (1st-order vs. 2nd-order allpass) and less ripple across the adjacent band edges.
     let (xo_normal, xo_inverted) = build_third_order_pair()?;
     println!("{}", xo_inverted.to_ascii_schematic());
 
-    // Analytical purely resistive 2-way Butterworth-3 check for 90° phase quadrature at 500 Hz.
+    // Analytical purely resistive 2-way Butterworth-3 check verifying 90° phase quadrature and
+    // 0.00 dB magnitude summation for both normal and inverted polarities at 500 Hz.
     print_ideal_bw3_quadrature_check()?;
 
+    // Sweep 20 Hz .. 20 kHz on a 320-point logarithmic grid for both polarity configurations.
     let freqs = log_freq_grid(20.0, 20_000.0, 320)?;
     let sweep_norm = xo_normal.simulate_sweep(&freqs)?;
     let sweep_inv = xo_inverted.simulate_sweep(&freqs)?;
 
-    // Panel 1: Automatically generated schematic (T-sections S1 - S2 - S3, midrange inverted).
+    // Panel 1: Automatically generated schematic showing symmetric 3rd-order T-sections
+    // (`S1 - S2 - S3`), L-pads, Zobel networks, and the inverted midrange polarity symbol.
     let c_schematic = RawImage::try_new(
         "1. Schematic: 3-Way 3rd-Order Crossover (18 dB/oct, Mid Inverted)",
         1360,
@@ -78,13 +84,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         xo_inverted.render_schematic_rgb(1360, 880, true)?,
     )?;
 
-    // Panel 2: Branch voltage levels and sum comparison (inverted [standard] vs. normal).
+    // Panel 2: Branch voltage levels and complex acoustic sum (inverted [standard] vs. normal).
+    // Even though 2-way BW3 is flat either way, the 3-way midrange bandpass introduces extra
+    // phase rotation from its opposite cutoff, making the inverted midrange noticeably smoother.
     let wf_db = sweep_inv.way_gain_db(0)?;
     let mid_db = sweep_inv.way_gain_db(1)?;
     let tw_db = sweep_inv.way_gain_db(2)?;
     let sum_norm_db = sweep_norm.sum_gain_db();
     let sum_inv_db = sweep_inv.sum_gain_db();
 
+    // Measure peak-to-peak sum ripple across 100 Hz .. 12 kHz (covering both crossover bands).
     let (norm_min, norm_max) = min_max_in_band(&freqs, &sum_norm_db, 100.0, 12_000.0);
     let (inv_min, inv_max) = min_max_in_band(&freqs, &sum_inv_db, 100.0, 12_000.0);
     println!("=== Acoustic Sum Comparison (100 Hz .. 12 kHz) ===");
@@ -132,6 +141,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_linked_x_group("xo3_audio");
 
     // Panel 3: Unwrapped effective branch phases and pairwise quadrature check (Mid inverted).
+    // Ideal BW3 crosses over with |Δφ| = 90° (`-135°` LP vs. `+135°` HP) at -3.01 dB per branch,
+    // so the orthogonal vectors sum to √(0.5 + 0.5) = 1.0 (0 dB). Plotting against the 90° line
+    // shows how closely the real lossy 3-way holds quadrature across 500 Hz and 3.2 kHz.
     let mut ph_wf = way_phase_deg(&xo_inverted, &sweep_inv, 0);
     let mut ph_mid = way_phase_deg(&xo_inverted, &sweep_inv, 1);
     let mut ph_tw = way_phase_deg(&xo_inverted, &sweep_inv, 2);
@@ -139,6 +151,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     unwrap_phase_deg(&mut ph_mid);
     unwrap_phase_deg(&mut ph_tw);
 
+    // Pairwise angular difference wrapped to [0°, 180°] to check proximity to 90° quadrature.
     let diff_wm: Vec<f64> = ph_wf
         .iter()
         .zip(&ph_mid)
@@ -192,6 +205,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_linked_x_group("xo3_audio");
 
     // Panel 4: Total amplifier current, branch currents, and current phase (dual-Y).
+    // Electrical currents, input impedance, and thermal losses are identical between `sweep_norm`
+    // and `sweep_inv` because reversing a driver's +/- leads only flips its acoustic polarity
+    // without altering the electrical two-port seen by the amplifier.
     let i_amp = sweep_norm.amp_current_rms_amp();
     let i_amp_phase = sweep_norm.amp_current_phase_deg();
     let i_wf = sweep_norm.way_current_rms_amp(0)?;
@@ -247,6 +263,10 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_linked_x_group("xo3_audio");
 
     // Panel 5: T-section internal currents (input S1 vs. shunt S2 vs. driver-side output S3).
+    // In a 3rd-order T-ladder (`S1 - S2 - S3`), the input element `S1` carries the vector sum of
+    // shunt current `S2` and load current `S3`; `S2` peaks sharply near crossover resonance, while
+    // `S3` carries only the filtered driver/L-pad/Zobel current. Comparing all three guides part
+    // sizing (inductor saturation current, ESR heating, and capacitor AC current rating).
     // Note: lookup strings ("S1_L", "S2_C", "S3_L", ...) are synthesized schematic labels.
     let tracked: &[(usize, &str, &str, [u8; 3])] = &[
         (0, "S1_L", "Woofer S1_L (In)", [66, 165, 245]),
@@ -308,6 +328,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .with_linked_x_group("xo3_audio");
 
     // Panel 6: Total input impedance magnitude |Z_in| and thermal power dissipation (dual-Y).
+    // Highlights the global impedance minimum (`Z_min`) that determines amplifier current demand,
+    // alongside real driver power (`P_drv`) and crossover heat dissipation (`P_loss`).
     let z_mag = sweep_norm.total_impedance_mag_ohm();
     let p_loss = sweep_norm.crossover_loss_watts();
     let p_drivers = sweep_norm.drivers_power_watts();
@@ -407,15 +429,19 @@ fn main() -> Result<(), Box<dyn Error>> {
 /// Returns an error if driver parameters, LC synthesis, E24 quantization, loss injection, or
 /// network assembly fails.
 fn build_third_order_pair() -> Result<(MultiWayCrossover, MultiWayCrossover), Box<dyn Error>> {
-    // Voltage-source drive (R_s = 0 Ω) representing a modern solid-state power amplifier.
+    // Voltage-source drive (R_s = 0 Ω into 8 Ω nominal load) representing a solid-state amplifier
+    // with high damping factor.
     let term = TerminationSpec::VoltageSource { load_ohm: 8.0 };
 
-    // Woofer branch: BW3 T-section lowpass at 500 Hz with Zobel compensation.
+    // Woofer branch: 3rd-order BW3 T-section lowpass (`S1_L - S2_C - S3_L`) at 500 Hz.
+    // `TSeriesFirst` places an inductor at the input so the woofer presents high impedance in the
+    // midrange/tweeter passbands, and adds a steeper 18 dB/oct roll-off than 2nd order.
     let woofer_drv = SpeakerDriverLoad::new(
         6.4,
         1.0e-3,
         Some(DriverResonance::from_thiele_small(6.4, 36.0, 4.0, 0.36)?),
     )?;
+    // RC Zobel compensates the 1.0 mH voice-coil inductance so the BW3 lowpass sees ~8 Ω near f_c.
     let (wz_r, wz_c) = woofer_drv
         .recommended_zobel()
         .ok_or("Woofer requires inductance Le > 0 for Zobel compensation")?;
@@ -433,6 +459,8 @@ fn build_third_order_pair() -> Result<(MultiWayCrossover, MultiWayCrossover), Bo
     woofer.append_zobel(wz_r, wz_c)?;
 
     // Midrange branch: cascaded BW3 highpass (500 Hz) + lowpass (3.2 kHz), -2.5 dB L-pad, Zobel.
+    // Cascading independent HP and LP ladders yields clean 18 dB/oct skirts at both transitions,
+    // while the L-pad matches acoustic sensitivity without altering the filter's 8 Ω termination.
     let mid_drv = SpeakerDriverLoad::new(
         6.6,
         0.30e-3,
@@ -456,7 +484,9 @@ fn build_third_order_pair() -> Result<(MultiWayCrossover, MultiWayCrossover), Bo
     mid.append_lpad(2.5, 8.0)?;
     mid.append_zobel(mz_r, mz_c)?;
 
-    // Tweeter branch: BW3 T-section highpass at 3.2 kHz with -4.0 dB impedance-neutral L-pad.
+    // Tweeter branch: 3rd-order BW3 T-section highpass (`S1_C - S2_L - S3_C`) at 3.2 kHz.
+    // The 18 dB/oct highpass gives significantly stronger low-frequency excursion/thermal
+    // protection for the tweeter than a 2nd-order section; tiny L_e (0.04 mH) needs no Zobel.
     let tweeter_drv = SpeakerDriverLoad::new(
         6.2,
         0.04e-3,
@@ -475,7 +505,8 @@ fn build_third_order_pair() -> Result<(MultiWayCrossover, MultiWayCrossover), Bo
     .with_load(LoadModel::SpeakerDriver(tweeter_drv));
     tweeter.append_lpad(4.0, 8.0)?;
 
-    // 20 V_rms amplifier EMF with 0.08 Ω speaker-cable series resistance.
+    // 20 V_rms amplifier EMF (50 W @ 8 Ω) with 0.08 Ω shared speaker-cable resistance.
+    // Build both polarity wirings from identical components to compare acoustic summation directly.
     let xo_normal = MultiWayCrossover::three_way(
         20.0,
         0.08,
@@ -518,6 +549,9 @@ fn print_ideal_bw3_quadrature_check() -> Result<(), Box<dyn Error>> {
         term,
         LcTopology::TSeriesFirst,
     )?;
+    // Evaluate ideal complex gains at f_c = 500 Hz: both sit at -3.01 dB in 90° quadrature,
+    // so both `H_LP + H_HP` (2nd-order 360° allpass) and `H_LP - H_HP` (1st-order 180° allpass)
+    // yield exact 0.00 dB magnitude, differing only in total phase rotation and group delay.
     let h_lp = lp.transfer_function_hz(500.0);
     let h_hp = hp.transfer_function_hz(500.0);
     let sum_normal = h_lp + h_hp;

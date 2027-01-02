@@ -1,6 +1,6 @@
 [package]
 name = "filter_design"
-version = "0.4.2"
+version = "0.4.3"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/filter_design"
 readme = "README.md"
-description = "Analog ZPK prototypes, order estimation (*ord), digital IIR (SOS, StreamingSos, filtfilt), linear-phase FIR (windowed-sinc, Kaiser), and parametric EQ fitting."
+description = "Analog ZPK prototypes, order estimation (*ord), digital IIR (SOS, StreamingSos, filtfilt), linear-phase & optimal FIR (Kaiser, Remez, firls), real-FFT overlap-save convolution (RealFftPlan, FirConvolver), multirate resampling, and parametric EQ fitting."
 keywords = ["dsp", "filter", "iir", "fir", "audio"]
 categories = ["science", "multimedia::audio", "mathematics", "algorithms"]
 

@@ -8,7 +8,7 @@
 [![Rust Edition 2024](https://img.shields.io/badge/rust-edition%202024-orange.svg)](https://www.rust-lang.org/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 
-Design, analysis and optimisation of **analog filters** and **digital IIR and FIR filters** in pure, safe Rust – with no C/Fortran dependencies.
+Design, analysis and optimisation of **analog filters**, **digital IIR, FIR and FFT-convolution filters**, and **multirate resamplers** in pure, safe Rust – with no C/Fortran dependencies.
 
 > **Passive LC filters & loudspeaker crossovers:** Real-world lossy LC ladder synthesis, E-series, schematics (ASCII/SVG/`RawImage`), 2-/3-way crossover simulation and driver/crossover optimisation can be found in the companion crate [`filter_design_lsp`](https://crates.io/crates/filter_design_lsp).
 
@@ -363,11 +363,13 @@ All examples use [`cartesius`](https://crates.io/crates/cartesius) (GUI window, 
 | `01_prototype_comparison` | Comparison of all 6 filter families (N = 4, f<sub>c</sub> = 1 kHz): magnitude, unwrapped phase, group delay and normalised step response. |
 | `02_band_transforms_and_filtfilt` | Automatic mask-based design (`*ord`) for LP, HP, BP, BS plus an ECG test signal with `StreamingSos` vs. zero-phase `filtfilt`. |
 | `03_fir_windowed_sinc` | Linear-phase FIR filters (48 kHz): window comparison, Kaiser mask design (LP/HP/BP/BS @ 60 dB), group delay FIR vs. elliptic IIR and pulse comparison. |
+| `04_real_fft_convolver_and_optimal_fir` | Optimal FIR synthesis (`remez` vs. `firls` vs. Kaiser), `to_minimum_phase`, standalone `RealFftPlan` (`rfft` + `1/N`-pre-scaled kernel + `irfft_unscaled`) and streaming `FirConvolver` verification & speedup benchmark. |
 
 ```bash
 cargo run -p filter_design --example 01_prototype_comparison
 cargo run -p filter_design --example 02_band_transforms_and_filtfilt -- --browser
 cargo run -p filter_design --example 03_fir_windowed_sinc -- --save-html /tmp/fir.html
+cargo run --release -p filter_design --example 04_real_fft_convolver_and_optimal_fir
 ```
 
 ---
